@@ -499,9 +499,13 @@ class AgentSweepTest(unittest.TestCase):
         con.commit()
         con.close()
 
+        edited = self.worktree("edited-during-sizing")
+        self.commit("edited-work", edited)
+        self.age(edited, days=15)
+
         orig_size_kb = sweep_mod.size_kb
 
-        def snooze_during_size(p: Path) -> int:
+        def snooze_or_edit_during_size(p: Path) -> int:
             res = orig_size_kb(p)
             if p == raced:
                 c2 = sqlite3.connect(str(db))
@@ -511,15 +515,19 @@ class AgentSweepTest(unittest.TestCase):
                 )
                 c2.commit()
                 c2.close()
+            elif p == edited:
+                (edited / "unsaved.txt").write_text("fresh-edit\n")
             return res
 
-        sweep_mod.size_kb = snooze_during_size
+        sweep_mod.size_kb = snooze_or_edit_during_size
         try:
             report, _ = self.run_sweep(apply=True, days=10)
         finally:
             sweep_mod.size_kb = orig_size_kb
         self.assertIn("active in the last 10 days", self.line(report, f"{raced}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{edited}\t"))
         self.assertTrue(raced.exists())
+        self.assertEqual((edited / "unsaved.txt").read_text(), "fresh-edit\n")
 
     def test_unreadable_t3_db_fails_closed_and_keeps_unmerged_worktree(self) -> None:
         risky = self.worktree("snoozed-with-corrupt-db")

@@ -411,6 +411,7 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                 cols = {r[1] for r in con.execute("PRAGMA table_info(projection_threads)").fetchall()}
                 if not ({"worktree_path", "updated_at"} <= cols):
                     return None
+                has_visited = "last_visited_at" in cols
                 sel = ["worktree_path", "updated_at"]
                 for opt in ("latest_user_message_at", "snoozed_at", "snoozed_until", "last_visited_at", "thread_id", "parent_thread_id"):
                     sel.append(opt if opt in cols else "NULL")
@@ -421,8 +422,8 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                     if not add_stamp(wt_p, upd, usr, snz_at, snz_until):
                         return None
                     su = iso_epoch(snz_until) or 0.0
-                    lv = iso_epoch(visited) or 0.0
-                    if su > now or (su > 0 and lv < su) or tid in held_threads or ptid in held_threads:
+                    lv = iso_epoch(visited) if has_visited else None
+                    if su > now or (su > 0 and lv is not None and lv < su) or tid in held_threads or ptid in held_threads:
                         add_hold(wt_p, float("inf"))
 
             if "orchestration_v2_projection_threads" in tables:
@@ -478,6 +479,7 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                             payload.get("latestUserMessageAt"),
                             payload.get("snoozedAt"),
                             payload.get("snoozedUntil"),
+                            payload.get("lastSnoozeWakeAt"),
                         ):
                             return None
                         if held:
@@ -519,7 +521,7 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                         activity[f"\0hold:{gp}"] = max(activity.get(f"\0hold:{gp}", 0.0), grp_hold)
         finally:
             con.close()
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, TypeError, ValueError, sqlite3.Error):
         return None
     return activity
 
