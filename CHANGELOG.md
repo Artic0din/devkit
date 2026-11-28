@@ -1,10 +1,12 @@
----
-summary: Timeline of guardrail helper changes mirrored from Sweetistics and related repos.
----
-
 # Changelog
 
-## Unreleased
+All notable changes to this project are documented in this file.
+
+## [Unreleased]
+
+<!-- changelog:releases -->
+
+## [Earlier changes]
 
 - Extended `scripts/t3-settings-sync` to sync `~/.config/t3-pstack/models.md` (including LaunchAgent `WatchPaths`), map `projectScriptOverrides` and portable `projectSettingsOverrides` across fleet Macs by Git remote canonical key, and report `server-runtime.json` version skew.
 - Raised `scripts/agent-sweep` default `--days` retention from 5 to 10 days and included T3 Code `statev2.sqlite` thread and snooze timestamps in worktree activity checks so active or snoozed T3 worktrees are not deleted prematurely.

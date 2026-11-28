@@ -1,0 +1,417 @@
+name: Release
+
+# Releases main after CI passes on it. scripts/release-version.py picks vX.Y.Z
+# from the Conventional Commits since the latest published release (or skips
+# the release when none needs one). This workflow then reserves the tag,
+# publishes a GitHub Release with notes from scripts/generate-changelog.py, and
+# commits the technical notes directly to CHANGELOG.md on main. Run it by hand
+# to force a bump or a version, or to cut the first release. See
+# docs/RELEASING.md.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "auto = from Conventional Commits since the latest release. patch, minor or major = force that bump."
+        required: true
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional explicit X.Y.Z version override (for example 0.13.0 or 1.0.0)"
+        required: false
+        type: string
+      from_ref:
+        description: "First release only: the commit or tag the notes start after, when no release is published yet"
+        required: false
+        type: string
+
+# One release at a time, so each run sees the tag the previous one created.
+# Non-qualifying workflow_run completions (such as failed CI runs) use their own
+# group so they never displace a queued green release.
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)) && 'release' || format('release-skip-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Choose the version
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # check CI on the commit
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      previous_tag: ${{ steps.version.outputs.previous_tag }}
+      bump: ${{ steps.version.outputs.bump }}
+      target_sha: ${{ steps.target.outputs.target_sha }}
+      from_sha: ${{ steps.from.outputs.from_sha }}
+    steps:
+      - name: Resolve the commit to release
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [[ "${EVENT}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "::error::Releases are made from main."
+              exit 1
+            fi
+            echo "target_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "target_sha=${RUN_SHA}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.target.outputs.target_sha }}
+          fetch-depth: 0 # all tags and the commits since the latest one
+          persist-credentials: false
+
+      - name: Require CI to have passed on this commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+        run: |
+          # Bot CHANGELOG.md commits are marked [skip ci], so they do not trigger CI.
+          # Walk back past any single-parent commits that modified only CHANGELOG.md so manual
+          # dispatches validate the exact code tree that passed CI.
+          checked_sha="${TARGET_SHA}"
+          while true; do
+            run_state="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml \
+              --branch main --commit "${checked_sha}" --limit 1 --json status,conclusion \
+              --jq '.[0] | if . == null then "missing" elif (.conclusion // "") != "" then .conclusion else .status end')"
+            if [[ "${run_state}" == "success" ]]; then
+              exit 0
+            fi
+            parents="$(git rev-list --parents -n 1 "${checked_sha}")"
+            parent_count="$(( $(wc -w <<< "${parents}") - 1 ))"
+            changed_files="$(git diff-tree --no-commit-id --name-only -r --root "${checked_sha}")"
+            if [[ "${run_state}" == "missing" && "${parent_count}" -eq 1 && "${changed_files}" == "CHANGELOG.md" ]]; then
+              checked_sha="$(git rev-parse "${checked_sha}^")"
+              continue
+            fi
+            echo "::error::CI has not passed on ${checked_sha::9} (${run_state}). Release once it is green."
+            exit 1
+          done
+
+      - name: Choose the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump || 'auto' }}
+          VERSION: ${{ inputs.version }}
+          FROM_REF: ${{ inputs.from_ref }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+        run: |
+          # A tag without a published release was left by an unfinished run, so
+          # only published releases count as released.
+          gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+            --jq '.[] | select(.draft == false) | .tag_name' > "${RUNNER_TEMP}/published-tags.txt"
+          plan="$(python3 scripts/release-version.py next --bump "${BUMP}" --version "${VERSION}" --target "${TARGET_SHA}" \
+            --published-tags-file "${RUNNER_TEMP}/published-tags.txt")"
+          # Before the first published release the notes would span the whole history, so
+          # automatic runs wait for the one-time manual baseline release and manual runs
+          # require both an explicit version (unless recovering an unpublished tag) and from_ref.
+          if grep -qx 'previous_tag=' <<< "${plan}"; then
+            if [[ "${EVENT}" == "workflow_run" ]]; then
+              plan="${plan/should_release=true/should_release=false}"
+              {
+                echo "No release for ${TARGET_SHA::9}: DevKit has no published release yet."
+                echo
+                echo "Cut the initial v0.13.0 release once with **Run workflow** on main, setting"
+                echo "\`version\` to \`0.13.0\` and \`from_ref\` to the last commit already covered by"
+                echo "\`## [Earlier changes]\` in CHANGELOG.md. Later releases run automatically. See docs/RELEASING.md."
+              } >> "${GITHUB_STEP_SUMMARY}"
+              echo "bootstrap=true" >> "${GITHUB_OUTPUT}"
+            elif [[ "${EVENT}" == "workflow_dispatch" ]]; then
+              if [[ -z "${VERSION}" ]] && ! grep -qx 'bump=recover' <<< "${plan}"; then
+                echo "::error::DevKit has no published release yet. Set version (for example 0.13.0) and from_ref to cut the first release."
+                exit 1
+              fi
+              if [[ -z "${FROM_REF}" ]]; then
+                echo "::error::DevKit has no published release yet. Set from_ref to the last commit already covered by [Earlier changes] in CHANGELOG.md."
+                exit 1
+              fi
+            fi
+          fi
+          printf '%s\n' "${plan}" | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Resolve the first release's starting commit
+        id: from
+        if: github.event_name == 'workflow_dispatch' && inputs.from_ref != ''
+        env:
+          FROM_REF: ${{ inputs.from_ref }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+        run: |
+          if [[ -n "${PREVIOUS_TAG}" ]]; then
+            echo "::error::from_ref is only valid before the first published release."
+            exit 1
+          fi
+          if ! from_sha="$(git rev-parse --verify --quiet "${FROM_REF}^{commit}")"; then
+            echo "::error::from_ref ${FROM_REF} is not a commit or tag in this repository."
+            exit 1
+          fi
+          if [[ "${from_sha}" == "${TARGET_SHA}" ]]; then
+            echo "::error::from_ref ${FROM_REF} is the commit being released, so the notes would be empty."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${from_sha}" "${TARGET_SHA}"; then
+            echo "::error::from_ref ${FROM_REF} is not an ancestor of ${TARGET_SHA::9}."
+            exit 1
+          fi
+          echo "from_sha=${from_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Summarize
+        if: steps.version.outputs.bootstrap != 'true'
+        env:
+          SHOULD_RELEASE: ${{ steps.version.outputs.should_release }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+          FROM_SHA: ${{ steps.from.outputs.from_sha }}
+          BUMP: ${{ steps.version.outputs.bump }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+        run: |
+          since="${PREVIOUS_TAG:-${FROM_SHA::9}}"
+          if [[ "${SHOULD_RELEASE}" == "true" ]]; then
+            echo "Releasing **${TAG}** (${BUMP} bump since ${since:-the first commit}) from ${TARGET_SHA::9}." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "No release for ${TARGET_SHA::9}: it is already released, or no commit since ${since:-the first commit} is a feat, fix, perf, revert or breaking change." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+  publish:
+    name: Publish the GitHub Release
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the tag and release
+      pull-requests: read # read each merged PR's Release Notes section
+    outputs:
+      release_date: ${{ steps.notes.outputs.release_date }}
+      previous_sha: ${{ steps.notes.outputs.previous_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PREVIOUS_TAG: ${{ needs.prepare.outputs.previous_tag }}
+      FROM_SHA: ${{ needs.prepare.outputs.from_sha }}
+      TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+          fetch-depth: 0 # the commits since the previous tag, for the notes
+          persist-credentials: false
+
+      - name: Write the release notes
+        id: notes
+        run: |
+          # Release dates are Melbourne calendar dates. A retry reuses the date of the
+          # release it already published, so the release and CHANGELOG.md agree.
+          release_date="$(TZ=Australia/Melbourne date +%Y-%m-%d)"
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            body_date="$(gh release view "${TAG}" --json isDraft,body \
+              --jq 'if .isDraft then "" else ((.body // "") | [capture("^Released: (?<d>[0-9]{4}-[0-9]{2}-[0-9]{2})") | .d] | first // "") end')"
+            if [[ "${body_date}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              release_date="${body_date}"
+            fi
+          fi
+          echo "release_date=${release_date}" >> "${GITHUB_OUTPUT}"
+          previous_sha="${FROM_SHA}"
+          if [[ -n "${PREVIOUS_TAG}" ]]; then
+            previous_sha="$(git rev-parse --verify "${PREVIOUS_TAG}^{commit}")"
+          fi
+          echo "previous_sha=${previous_sha}" >> "${GITHUB_OUTPUT}"
+
+          # Each merged PR's body supplies its user-facing Release Notes. A PR that cannot be
+          # read falls back to its commit subject, so a GitHub API hiccup never blocks a release.
+          pr_notes="${RUNNER_TEMP}/pr-notes.json"
+          echo '{}' > "${pr_notes}"
+          pr_numbers="$(git log --format=%s "${previous_sha:+${previous_sha}..}${TARGET_SHA}" \
+            | sed -nE 's/.*\(#([0-9]+)\)[[:space:]]*$/\1/p' | sort -un)"
+          for pr_number in ${pr_numbers}; do
+            if pr_body="$(gh api "repos/${GH_REPO}/pulls/${pr_number}" --jq '.body // ""')"; then
+              jq --arg number "${pr_number}" --arg body "${pr_body}" '. + {($number): $body}' "${pr_notes}" > "${pr_notes}.next"
+              mv "${pr_notes}.next" "${pr_notes}"
+            else
+              echo "::warning::Could not read PR #${pr_number}; its release notes fall back to the commit subject."
+            fi
+          done
+
+          {
+            python3 scripts/generate-changelog.py release --version "${VERSION}" --date "${release_date}" \
+              ${previous_sha:+--from "${previous_sha}"} --to "${TARGET_SHA}" --pr-notes-file "${pr_notes}"
+            echo
+            echo "Full technical details in [CHANGELOG.md](https://github.com/${GH_REPO}/blob/main/CHANGELOG.md)."
+          } > "${RUNNER_TEMP}/notes.md"
+          cat "${RUNNER_TEMP}/notes.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish the release
+        env:
+          NOTES: ${{ runner.temp }}/notes.md
+        run: |
+          # Check an existing release first so an already-published retry does
+          # not fail on extra API calls.
+          release_state="missing"
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            is_draft="$(gh release view "${TAG}" --json isDraft --jq .isDraft)"
+            if [[ "${is_draft}" == "false" ]]; then
+              tag_sha="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha)"
+              if [[ "${tag_sha}" == "${TARGET_SHA}" ]]; then
+                echo "${TAG} is already published for ${TARGET_SHA::9}."
+                exit 0
+              fi
+              echo "::error::${TAG} is already published for ${tag_sha::9}, not ${TARGET_SHA::9}. Run Release on main so it plans the next version."
+              exit 1
+            fi
+            release_state="draft"
+          fi
+
+          # Reserve the tag on TARGET_SHA before any release exists. Creating
+          # the ref is atomic, so two runs can never publish one tag for two
+          # commits. A 422 means the ref exists, which is fine only when it
+          # already points at TARGET_SHA (a retry, or a run that stopped after
+          # reserving it; release-version.py plans that as bump=recover).
+          ref_status=0
+          ref_resp="$(gh api -i "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${TARGET_SHA}" 2>&1)" || ref_status=$?
+          ref_http="$(printf '%s\n' "${ref_resp}" | sed -n 's/^HTTP\/[^ ]* \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)"
+          if [[ "${ref_status}" -eq 0 ]]; then
+            echo "Reserved ${TAG} on ${TARGET_SHA::9}."
+          elif [[ "${ref_http}" != "422" ]]; then
+            echo "::error::Could not reserve tag ${TAG} (HTTP ${ref_http:-unknown}). Re-run failed jobs."
+            exit 1
+          fi
+          tag_sha="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha)"
+          if [[ "${tag_sha}" != "${TARGET_SHA}" ]]; then
+            echo "::error::Tag ${TAG} points to ${tag_sha::9}, not ${TARGET_SHA::9}. Run Release on main so it plans the next version."
+            exit 1
+          fi
+
+          # Never roll Latest backward if a newer stable release published
+          # before a retry of this job ran.
+          published_tags="$(gh api "repos/${GH_REPO}/releases" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+          latest_flag="$(python3 - "${TAG}" "${published_tags}" <<'PY'
+          import re, sys
+
+          def parse(tag: str):
+              match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              return tuple(int(part) for part in match.groups()) if match else None
+
+          current = parse(sys.argv[1])
+          has_newer = current is not None and any(
+              version > current
+              for line in sys.argv[2].splitlines()
+              if (version := parse(line.strip())) is not None
+          )
+          print("--latest=false" if has_newer else "--latest")
+          PY
+          )"
+
+          # "Re-run failed jobs" re-runs this whole job. A leftover draft gets
+          # this run's notes and is published in place.
+          if [[ "${release_state}" == "draft" ]]; then
+            gh release edit "${TAG}" --title "DevKit ${VERSION}" \
+              --notes-file "${NOTES}" --draft=false --prerelease=false "${latest_flag}"
+            echo "${TAG} is published."
+            exit 0
+          fi
+
+          # --verify-tag publishes on the reserved tag and never creates or moves one.
+          gh release create "${TAG}" --verify-tag "${latest_flag}" \
+            --title "DevKit ${VERSION}" --notes-file "${NOTES}"
+
+  changelog:
+    name: Update CHANGELOG.md on main
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the CHANGELOG.md commit to main with GITHUB_TOKEN
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PREVIOUS_SHA: ${{ needs.publish.outputs.previous_sha }}
+      TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+      RELEASE_DATE: ${{ needs.publish.outputs.release_date }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+          fetch-depth: 0 # commit history for generate-changelog.py
+          persist-credentials: false
+
+      - name: Commit the release notes to CHANGELOG.md on main
+        run: |
+          # Separate job so a transient push failure can be retried with "Re-run failed jobs"
+          # after the GitHub Release is already live. main has no ruleset, so GITHUB_TOKEN can
+          # push; docs/RELEASING.md covers switching to a deploy key if one is added. Pushes
+          # made with GITHUB_TOKEN start no workflows, and [skip ci] keeps it that way.
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          git_auth() { git -c "http.https://github.com/.extraheader=${auth_header}" "$@"; }
+          generator="${RUNNER_TEMP}/changelog-generator"
+          mkdir -p "${generator}"
+          cp scripts/generate-changelog.py scripts/release-version.py "${generator}/"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            git_auth fetch --quiet origin main
+            if git grep -qE "^## \[${VERSION//./\\.}\]" origin/main -- CHANGELOG.md 2>/dev/null; then
+              echo "CHANGELOG.md on main already records ${VERSION}."
+              exit 0
+            fi
+            git checkout --quiet -B changelog-update origin/main
+            python3 "${generator}/generate-changelog.py" update --file CHANGELOG.md --version "${VERSION}" \
+              --date "${RELEASE_DATE}" --repo "${GITHUB_REPOSITORY}" ${PREVIOUS_SHA:+--from "${PREVIOUS_SHA}"} --to "${TARGET_SHA}"
+            if git diff --quiet CHANGELOG.md; then
+              echo "CHANGELOG.md on main already records ${VERSION}."
+              exit 0
+            fi
+            git commit --quiet -m "docs(changelog): record v${VERSION} release notes" -m "[skip ci]" CHANGELOG.md
+            if git_auth push origin HEAD:main; then
+              exit 0
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "Failed to push CHANGELOG.md update to main after 3 attempts." >&2
+              exit 1
+            fi
+            echo "Push to main raced with another commit (attempt ${attempt}/3); retrying on latest main."
+          done
