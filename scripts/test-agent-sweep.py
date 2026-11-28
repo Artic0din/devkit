@@ -396,6 +396,21 @@ class AgentSweepTest(unittest.TestCase):
         self.commit("subchild-work", sub_child)
         self.age(sub_child, days=15)
 
+        lineage_child = self.worktree("subagent-running-lineage-parent")
+        self.commit("lineage-work", lineage_child)
+        self.age(lineage_child, days=15)
+
+        runtime_req_wt = self.worktree("pending-runtime-request")
+        self.commit("runtime-req-work", runtime_req_wt)
+        self.age(runtime_req_wt, days=15)
+
+        tf_primary = self.worktree("tf-primary")
+        self.commit("tf-primary-work", tf_primary)
+        self.age(tf_primary, days=15)
+        tf_companion = self.worktree("tf-companion")
+        self.commit("tf-companion-work", tf_companion)
+        self.age(tf_companion, days=15)
+
         expired = self.worktree("expired-eleven-days")
         self.commit("wip-expired", expired)
         self.age(expired, days=11)
@@ -407,8 +422,11 @@ class AgentSweepTest(unittest.TestCase):
         os.environ["AGENT_SWEEP_T3_DB"] = str(db_special)
         con = sqlite3.connect(str(db_special))
         con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
-        con.execute("CREATE TABLE orchestration_v2_projection_subagents (child_thread_id TEXT, completion_delivery_state TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, completion_delivery_state TEXT)")
         con.execute("CREATE TABLE orchestration_v2_thread_launch_workflows (worktree_path TEXT, status TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE task_folders (root TEXT, real_root TEXT, project_path TEXT, repositories_json TEXT)")
         con.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES ('t-recent', ?, NULL, ?)",
             (recent_iso, json.dumps({"id": "t-recent", "worktreePath": str(t3_active), "updatedAt": recent_iso})),
@@ -425,7 +443,29 @@ class AgentSweepTest(unittest.TestCase):
             "INSERT INTO orchestration_v2_projection_threads VALUES ('t-subchild', ?, NULL, ?)",
             (stale_iso, json.dumps({"id": "t-subchild", "parentThreadId": "t-staleparent", "worktreePath": str(sub_child), "updatedAt": stale_iso})),
         )
-        con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('t-subchild', 'pending')")
+        con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('t-staleparent', 't-subchild', 'pending')")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-runparent', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-runparent", "worktreePath": str(self.repo), "updatedAt": stale_iso})),
+        )
+        con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('t-runparent', 'running')")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-lineagechild', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-lineagechild", "lineage": {"parentThreadId": "t-runparent"}, "worktreePath": str(lineage_child), "updatedAt": stale_iso})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-rtreq', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-rtreq", "worktreePath": str(runtime_req_wt), "updatedAt": stale_iso})),
+        )
+        con.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('t-rtreq', 'pending', NULL)")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-tf', ?, NULL, ?)",
+            (recent_iso, json.dumps({"id": "t-tf", "worktreePath": str(tf_primary), "updatedAt": recent_iso})),
+        )
+        con.execute(
+            "INSERT INTO task_folders VALUES (?, ?, ?, ?)",
+            (str(tf_primary), str(tf_primary.resolve()), str(tf_primary), json.dumps([{"worktreePath": str(tf_companion)}])),
+        )
         con.execute(
             "INSERT INTO orchestration_v2_thread_launch_workflows VALUES (?, 'running', ?)",
             (str(pending_wf), stale_iso),
@@ -439,7 +479,7 @@ class AgentSweepTest(unittest.TestCase):
 
         rc = sweep_mod.main(["--apply", "--no-fetch", str(self.tmp / "projects"), str(self.wts)])
         self.assertEqual(rc, 0)
-        for kept in (snoozed, t3_active, merged_snoozed, pending_wf, sub_child):
+        for kept in (snoozed, t3_active, merged_snoozed, pending_wf, sub_child, lineage_child, runtime_req_wt, tf_primary, tf_companion):
             self.assertTrue(kept.exists(), kept)
         self.assertFalse(expired.exists())
 

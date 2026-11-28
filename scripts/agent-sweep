@@ -359,6 +359,7 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                 return None
 
             held_threads: Set[str] = set()
+            children_by_parent: Dict[str, List[str]] = {}
             if "orchestration_v2_projection_runs" in tables:
                 rcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)").fetchall()}
                 if {"thread_id", "status"} <= rcols:
@@ -366,12 +367,45 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                         if isinstance(tid, str) and tid and str(st_val or "").lower() not in TERMINAL_RUN_STATUSES:
                             held_threads.add(tid)
 
+            if "orchestration_v2_projection_runtime_requests" in tables:
+                rtcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)").fetchall()}
+                if {"thread_id", "status"} <= rtcols:
+                    rt_where = "WHERE resolved_at IS NULL" if "resolved_at" in rtcols else ""
+                    for tid, st_val in con.execute(f"SELECT thread_id, status FROM orchestration_v2_projection_runtime_requests {rt_where}"):
+                        if isinstance(tid, str) and tid and str(st_val or "").lower() not in ("resolved", "cancelled", "dismissed", "completed", "failed"):
+                            held_threads.add(tid)
+
             if "orchestration_v2_projection_subagents" in tables:
                 scols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_subagents)").fetchall()}
-                if {"child_thread_id", "completion_delivery_state"} <= scols:
-                    for ctid, dstate in con.execute("SELECT child_thread_id, completion_delivery_state FROM orchestration_v2_projection_subagents"):
-                        if isinstance(ctid, str) and ctid and str(dstate or "").lower() == "pending":
-                            held_threads.add(ctid)
+                sel_sub = [c if c in scols else "NULL" for c in ("thread_id", "child_thread_id", "completion_delivery_state")]
+                for ptid, ctid, dstate in con.execute(f"SELECT {', '.join(sel_sub)} FROM orchestration_v2_projection_subagents"):
+                    if isinstance(ctid, str) and ctid and str(dstate or "").lower() == "pending":
+                        held_threads.add(ctid)
+                    if isinstance(ptid, str) and ptid and isinstance(ctid, str) and ctid:
+                        children_by_parent.setdefault(ptid, []).append(ctid)
+
+            companion_groups: List[Set[str]] = []
+            if "task_folders" in tables:
+                tfcols = {r[1] for r in con.execute("PRAGMA table_info(task_folders)").fetchall()}
+                sel_tf = [c if c in tfcols else "NULL" for c in ("root", "real_root", "project_path", "repositories_json")]
+                for tf_root, tf_real, tf_proj, tf_repos in con.execute(f"SELECT {', '.join(sel_tf)} FROM task_folders"):
+                    grp: Set[str] = set()
+                    for raw_p in (tf_root, tf_real, tf_proj):
+                        if isinstance(raw_p, str) and raw_p.strip():
+                            grp |= _norm_paths(raw_p.strip())
+                    if isinstance(tf_repos, str) and tf_repos.strip():
+                        repos_val = json.loads(tf_repos)
+                        if isinstance(repos_val, list):
+                            for item in repos_val:
+                                if isinstance(item, str) and item.strip():
+                                    grp |= _norm_paths(item.strip())
+                                elif isinstance(item, dict):
+                                    for rk in ("worktreePath", "path", "root", "realRoot", "workspaceRoot"):
+                                        rv = item.get(rk)
+                                        if isinstance(rv, str) and rv.strip():
+                                            grp |= _norm_paths(rv.strip())
+                    if grp:
+                        companion_groups.append(grp)
 
             if "projection_threads" in tables:
                 cols = {r[1] for r in con.execute("PRAGMA table_info(projection_threads)").fetchall()}
@@ -399,15 +433,19 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                 sel = ["thread_id" if has_tid else "NULL", "updated_at", "payload_json"]
                 where = "WHERE deleted_at IS NULL" if "deleted_at" in cols else ""
                 v2_rows = []
-                children_by_parent: Dict[str, List[str]] = {}
                 for row_tid, upd, raw_json in con.execute(f"SELECT {', '.join(sel)} FROM orchestration_v2_projection_threads {where}"):
                     payload = json.loads(raw_json)
                     if not isinstance(payload, dict):
                         return None
                     tid = row_tid if isinstance(row_tid, str) and row_tid else payload.get("id")
-                    ptid = payload.get("parentThreadId")
-                    if isinstance(tid, str) and tid and isinstance(ptid, str) and ptid:
-                        children_by_parent.setdefault(ptid, []).append(tid)
+                    lineage = payload.get("lineage")
+                    parents = [payload.get("parentThreadId")]
+                    if isinstance(lineage, dict):
+                        parents.append(lineage.get("parentThreadId"))
+                    if isinstance(tid, str) and tid:
+                        for ptid in parents:
+                            if isinstance(ptid, str) and ptid:
+                                children_by_parent.setdefault(ptid, []).append(tid)
                     v2_rows.append((tid, upd, payload))
 
                 stack = list(held_threads)
@@ -430,7 +468,8 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                     lv = iso_epoch(payload.get("lastVisitedAt"))
                     if su is None or lv is None:
                         return None
-                    held = su > now or (su > 0 and lv < su) or (isinstance(tid, str) and tid in held_threads)
+                    has_pending_req = bool(payload.get("pendingRuntimeRequest"))
+                    held = su > now or (su > 0 and lv < su) or has_pending_req or (isinstance(tid, str) and tid in held_threads)
                     for p_item in paths_to_mark:
                         if not add_stamp(
                             p_item,
@@ -469,6 +508,15 @@ def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, f
                     pwhere = "WHERE workspace_root IS NOT NULL" + (" AND deleted_at IS NULL" if "deleted_at" in pcols else "")
                     for (proot,) in con.execute(f"SELECT workspace_root FROM projection_projects {pwhere}"):
                         add_hold(proot, float("inf"), prefix="\0project:")
+
+            for grp in companion_groups:
+                grp_stamp = max((activity.get(gp, 0.0) for gp in grp), default=0.0)
+                grp_hold = max((activity.get(f"\0hold:{gp}", 0.0) for gp in grp), default=0.0)
+                for gp in grp:
+                    if grp_stamp > 0:
+                        activity[gp] = max(activity.get(gp, 0.0), grp_stamp)
+                    if grp_hold > 0:
+                        activity[f"\0hold:{gp}"] = max(activity.get(f"\0hold:{gp}", 0.0), grp_hold)
         finally:
             con.close()
     except (OSError, ValueError, sqlite3.Error):
