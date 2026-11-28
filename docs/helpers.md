@@ -1,0 +1,42 @@
+---
+summary: What each DevKit helper script does, plus the fleet decisions board and provider cleanup checks.
+read_when:
+  - Running, changing or scheduling a DevKit helper script.
+  - Cleaning up a provider's skills or plugins on a fleet host.
+  - Recording a fleet setup decision.
+---
+# Helpers
+
+## Scripts
+
+- `scripts/agent-sweep`: reports agent worktrees, branches, idle `node_modules` and unavailable simulators in the shared worktree folder, `~/Metisary/Projects`, `~/Development`, `/private/tmp` and older agent worktree folders (Cursor, Codex, T3, Conductor, Orca, Emdash). `--apply` removes finished worktrees at any age (clean, and their tip is a merged PR's head or their remote branch was deleted after merging) and every worktree idle for `--days` (default 10, counting both Git activity and T3 Code thread or snooze timestamps in `statev2.sqlite`), each with its branch, uncommitted and unmerged work included, plus merged branches, scratch entries idle as long, `agent-job` folders whose job ended without cleanup (with the Colima profile and disk they recorded), and unavailable simulators. It keeps locked worktrees, ones a process works in, and ones holding nested repositories, submodules, or ignored files that are not rebuildable folders or junk such as `.DS_Store`, since those could be secrets. Tested by `scripts/test-agent-sweep.py`.
+- `scripts/agent-job`: `run [--colima] -- COMMAND` runs one agent job in its own scratch folder, `~/Metisary/Enviroment/scratch/agent-job/<id>/`, and with `--colima` its own Colima profile `agent-job-<id>`, without switching the Docker context. When the command succeeds, fails or is interrupted, it deletes that profile with its data disk, checks nothing is left, and removes the folder. A job killed before cleanup is finished by the nightly sweep once neither the job nor its command still runs; the `default` profile and any profile a job did not record are never touched, and a folder holding a Git checkout is kept. Tested by `scripts/test-agent-job.py`.
+- `scripts/agent-bin/xcodebuild`: a shim that gives agent builds without `-derivedDataPath` a DerivedData folder (Swift package clones included) outside Git worktrees: the job folder inside `agent-job run`, else `~/Metisary/Enviroment/scratch/xcode/<worktree>-<hash>/`, which the sweep removes once idle for 10 days. Target-based and default builds use scratch for products, intermediates and package clones. Explicit DerivedData and cloned-package paths outside the current and selected project or workspace worktrees are supported. For paths inside the worktree, the shim reports the scratch path to use for both the build and subsequent commands.
+- `scripts/agent-sweep-schedule`: `install` adds a LaunchAgent that runs the sweep daily at 03:30 with `--apply`, writing `~/Library/Logs/agent-sweep/YYYY-MM-DD.tsv` and `latest.tsv` and keeping 14 reports; `status`, `run` and `uninstall` do what they say. Run `agent-sweep` without `--apply` for a report that removes nothing.
+- `scripts/t3-settings-sync` copies this Mac's T3 Code settings, keybindings and `~/.config/t3-pstack/models.md` to other fleet Macs over SSH (default `ace rex`). It adds missing ACP Registry providers and syncs their enabled state, maps `projectScriptOverrides` and portable `projectSettingsOverrides` across Macs when a repository has a unique Git remote canonical key on both hosts, and reports `server-runtime.json` version skew. Existing provider launch overrides, sign-ins, unmapped or local-only project overrides, paths and microphones stay on each Mac. Run it with `--apply` to write changes and keep one `.bak-fleet-sync` per file. `install` loads a LaunchAgent that applies on watched file changes and every 15 minutes. `status` shows whether the job is loaded and where it last ran. `uninstall` removes it. Restart T3 Code to pick up desktop-only settings.
+- `scripts/agent-locations`: `install` puts every agent's worktrees in `~/Metisary/Enviroment/worktrees/<tool>/` and temp files in `~/Metisary/Enviroment/scratch/<tool>/`. Claude Code gets `CLAUDE_CODE_TMPDIR`, the `hooks/claude-worktree.py` WorktreeCreate and WorktreeRemove hooks (removal keeps a worktree with uncommitted, untracked or possibly secret ignored files), and a `hooks/claude-session-env.sh` SessionStart hook that puts `scripts/agent-bin` first on its commands' `PATH`; Cursor's and Codex's worktree folders and T3's scratch folder, which have no setting, become links into the shared folders. `status` reports drift. Scratch idle for 10 days is swept even if a long-idle Claude session still owns it. Tested by `scripts/test-agent-locations` and `hooks/test-claude-worktree.py`.
+- `scripts/docs-list.ts`: walks `docs/`, enforces `summary` and `read_when` front matter, prints onboarding summaries.
+- `scripts/browser-tools.ts`: standalone Chrome DevTools helper (`start --profile`, `nav`, `eval`, `screenshot`, `console`, `network`, `search --content`, `content`, `inspect`, `kill --all --force`); build a binary with `bun build scripts/browser-tools.ts --compile --target bun --outfile bin/browser-tools`.
+
+[Fleet verification](fleet-verification.md) compares active native and T3 catalogs, command-line versions and a fresh composer selection across hosts.
+
+## Provider cleanup
+
+Before an authorized provider cleanup, verify the requested recovery choice on that host.
+For a requested backup, pass the pre-change archive, every active registration file (including enabled plugins and marketplaces), and the installed payload paths relative to the archive root.
+Include explicit tar entries for every parent directory beneath the supplied root and preserve their permission bits.
+The preflight checks each directory and file in a requested payload subtree, including empty directories.
+For example, `scripts/provider-cleanup-check preflight --archive BACKUP.tar.gz --root SOURCE --registration plugins.json --registration marketplaces.json --payload skills` checks the live bytes against the archive without extracting it.
+Use `preflight --no-backup` only when that cleanup explicitly authorizes proceeding without a backup.
+After cleaning the first host, run `scripts/provider-cleanup-check pilot --startup '["devin","skills","list","--json"]' --catalog '["devin","skills","list","--json"]' --expect RETAINED_SKILL` with that provider's native commands and an expected usable skill.
+Run the next host's cleanup only after both checks succeed.
+When a deliberate full wipe leaves no skills, reinstall one intended skill on the pilot and demonstrate discovery before continuing.
+
+## Fleet decisions
+
+On a machine with the fleet manager installed separately, open its board with `open "$HOME/Metisary/Enviroment/manager/fleet/dashboard/Open dashboard.command"` and choose **Decisions**.
+Use **Still to do** for work awaiting installation or verification.
+When a setup decision changes, mark the old decision **Changed later** and record its replacement, reason, source, and affected machines in the board.
+For a skill, include its upstream source and which provider installs it.
+For a removal, keep an open item for each affected host or application until its absence has been checked there.
+Keep account identifiers, credentials and private machine inventories in their existing local stores.
