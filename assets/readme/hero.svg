@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470" role="img" aria-labelledby="title desc">
+  <title id="title">DevKit</title>
+  <desc id="desc">One set of rules, linked into every coding agent. Five home-directory files link back to this repository: the Codex, Claude Code, Antigravity and Copilot CLI instruction files point at AGENTS.MD, and the Cursor rule points at config/cursor.rules.mdc.</desc>
+
+  <rect width="1200" height="470" rx="24" fill="#0E1116"/>
+
+  <g id="title-block" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <text x="64" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" letter-spacing="2" fill="#9AA3AD">AGENT ENVIRONMENT · ONE SOURCE</text>
+    <text x="64" y="172" font-size="84" font-weight="700" letter-spacing="-2" fill="#F0EDE6">DevKit</text>
+    <text x="440" y="132" font-size="28" fill="#F0EDE6">One set of rules,</text>
+    <text x="440" y="170" font-size="28" fill="#F0EDE6">linked into every coding agent.</text>
+  </g>
+
+  <line x1="64" y1="214" x2="1136" y2="214" stroke="#2D333B" stroke-width="2"/>
+
+  <g id="project-proof" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22">
+    <g fill="#F0EDE6">
+      <text x="64" y="266">~/.codex/AGENTS.md</text>
+      <text x="64" y="306">~/.claude/CLAUDE.md</text>
+      <text x="64" y="346">~/.gemini/GEMINI.md</text>
+      <text x="64" y="386">~/.copilot/copilot-instructions.md</text>
+      <text x="64" y="426">~/.cursor/rules/metisary.mdc</text>
+    </g>
+    <g fill="#F2B544">
+      <text x="548" y="266">-&gt;</text>
+      <text x="548" y="306">-&gt;</text>
+      <text x="548" y="346">-&gt;</text>
+      <text x="548" y="386">-&gt;</text>
+      <text x="548" y="426">-&gt;</text>
+    </g>
+    <g fill="#F2B544" font-weight="700">
+      <text x="600" y="266">AGENTS.MD</text>
+      <text x="600" y="306">AGENTS.MD</text>
+      <text x="600" y="346">AGENTS.MD</text>
+      <text x="600" y="386">AGENTS.MD</text>
+    </g>
+    <text x="600" y="426" fill="#F0EDE6">config/cursor.rules.mdc</text>
+    <g font-size="18" fill="#9AA3AD" text-anchor="end">
+      <text x="1136" y="265">Codex</text>
+      <text x="1136" y="305">Claude Code</text>
+      <text x="1136" y="345">Antigravity</text>
+      <text x="1136" y="385">Copilot CLI</text>
+      <text x="1136" y="425">Cursor</text>
+    </g>
+  </g>
+</svg>
