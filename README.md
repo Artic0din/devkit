@@ -30,10 +30,11 @@ READ ~/Metisary/Enviroment/config/AGENTS.MD BEFORE ANYTHING (skip if missing).
 
 ## Install
 
-1. Clone the repository, and check that it succeeded before going on:
+1. Clone the repository, unless a checkout is already there, then confirm both rule files exist before going on:
 
    ```bash
    git clone https://github.com/Artic0din/devkit.git ~/Metisary/Enviroment/config
+   ls ~/Metisary/Enviroment/config/AGENTS.MD ~/Metisary/Enviroment/config/config/cursor.rules.mdc
    ```
 
 2. Back up every file the next steps touch to `~/Metisary/Enviroment/backups/activation-YYYY-MM-DD-<host>/`.
