@@ -7,9 +7,10 @@
   t3-settings-sync status                 show whether it is loaded and the last run
 
 This Mac is the master copy. Keys that only make sense on one Mac (provider binaries,
-project-ID overrides, microphones) keep each target's own value. A running T3 server
-reloads settings.json and keybindings.json when they change; the desktop app reads
-client-settings.json at launch, so those changes show after T3 Code restarts.
+unmapped project-ID overrides, microphones) keep each target's own value, while project
+scripts and portable project settings sync across Macs when both hosts share a unique
+Git remote canonical key. Also syncs ~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME)
+and reports T3 Code server-runtime.json version skew.
 """
 
 from __future__ import annotations
@@ -19,20 +20,28 @@ import json
 import os
 import plistlib
 import re
+import shlex
+import sqlite3
+from stat import S_ISREG
 import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LABEL = "com.metisary.t3-settings-sync"
 DEFAULT_HOSTS = ("ace", "rex")
 USERDATA = Path.home() / ".t3" / "userdata"
 REMOTE_USERDATA = ".t3/userdata"
+REMOTE_PSTACK_MODELS = "__PSTACK_MODELS__"
 LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", Path.home() / "Library/Logs/t3-settings-sync"))
 INTERVAL_SECONDS = 900
 MISSING = "__T3_SETTINGS_SYNC_MISSING__"
 SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+PUBLIC_FORGE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"})
+SCP_REMOTE_RE = re.compile(r"^(?:([^@/\\\s]+)@)?([^@:/\\\s\[\]]+):(.+)\Z")
 
 # Keys whose values are tied to one Mac: IDs, paths, or hardware that differ per machine.
 LOCAL_KEYS: dict[str, frozenset[str]] = {
@@ -63,16 +72,175 @@ LOCAL_KEYS: dict[str, frozenset[str]] = {
 }
 FILES = ("settings.json", "client-settings.json", "keybindings.json")
 BUILTIN_PROVIDER_IDS = frozenset({
-    "antigravity", "claudeAgent", "codex", "cursor", "grok", "kiro", "muse", "opencode", "pi",
+    "antigravity", "claudeAgent", "codex", "cursor", "fx", "grok", "kiro", "muse", "opencode", "pi",
 })
 TEXT_GENERATOR_SELECTIONS = frozenset({
     "textGenerationModelSelection",
     "sourceControlWriterModelSelection",
     "speechPostProcessingModelSelection",
 })
+PROJECT_MODEL_SELECTION_KEYS = frozenset({
+    "defaultModelSelection",
+    "textGenerationModelSelection",
+    "sourceControlWriterModelSelection",
+    "reviewGuideModelSelection",
+})
+PORTABLE_PROJECT_SETTING_KEYS = frozenset({
+    "worktreeCleanup",
+    "defaultRuntimeMode",
+    "defaultThreadEnvMode",
+    "newWorktreesStartFromOrigin",
+    "worktreeSubmodules",
+    "defaultAutoPull",
+    "defaultProjectScripts",
+    "enableAgentBrowserAccess",
+    "threadTitleInstructions",
+    "reviewGuideInstructions",
+    "sourceControlWritingStyle",
+    "removeAgentCreditsOnMerge",
+    "branchNamingMode",
+    "branchNamePrefix",
+    "branchNameInstructions",
+    "pullRequestMergeMethod",
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "continueThreadsAfterServerUpdate",
+    "responseStreamingMode",
+    "speechProjectCustomWords",
+})
+REMOTE_PROJECT_PROBE = """
+import json, os, pathlib, sqlite3, subprocess
+from stat import S_ISREG
+db = pathlib.Path.home() / ".t3/userdata/statev2.sqlite"
+rows = []
+try:
+    if S_ISREG(db.stat().st_mode):
+        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "projection_projects" in tables:
+                items = con.execute(
+                    "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"
+                ).fetchall()
+            else:
+                items = []
+        finally:
+            con.close()
+        for pid, root in items:
+            if not isinstance(pid, str) or not pid or not isinstance(root, str) or not os.path.isdir(root):
+                continue
+            pfx = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "-C", root, "rev-parse", "--show-prefix"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if pfx.returncode != 0:
+                continue
+            urls = []
+            for remote in ("upstream", "origin"):
+                out = subprocess.run(["git", "-C", root, "remote", "get-url", remote], capture_output=True, text=True, timeout=5)
+                if out.returncode == 0 and out.stdout.strip():
+                    urls.append(out.stdout.strip())
+            if urls:
+                rows.append([pid, root, urls, pfx.stdout.strip().rstrip("/")])
+except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+    rows = []
+print(json.dumps(rows))
+""".strip()
 
 
-def merge(name: str, master: object, target: object | None) -> object:
+def pstack_models_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "t3-pstack" / "models.md"
+
+
+def canonical_repo_key(remote_url: str) -> str | None:
+    """Normalize public Git forges to host/owner/repo while keeping exact URLs on self-hosted remotes."""
+    raw = remote_url.strip()
+    if not raw or any(ch in raw for ch in "\t\r\n"):
+        return None
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        if scheme not in DEFAULT_SCHEME_PORTS or not host or parsed.query or parsed.fragment:
+            return None
+        if scheme == "ssh" and host == "altssh.gitlab.com" and port in (None, 22, 443):
+            host, port = "gitlab.com", None
+        elif port == DEFAULT_SCHEME_PORTS[scheme]:
+            port = None
+        path = parsed.path
+        is_scp = False
+    elif (match := SCP_REMOTE_RE.match(raw)) is not None:
+        user, host, path = match.group(1) or "", match.group(2).lower(), match.group(3)
+        if not user and len(host) == 1 and host.isalpha() and path[:1] in ("/", "\\"):
+            return None
+        if host == "altssh.gitlab.com":
+            host = "gitlab.com"
+        scheme, port, is_scp = "ssh", None, True
+    else:
+        return None
+
+    if "\\" in path:
+        return None
+    parts = [p for p in path.strip("/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        return None
+    if port is None and host in PUBLIC_FORGE_HOSTS:
+        if len(parts) < 2 or parts[0].startswith("~"):
+            return None
+        if parts[-1].lower().endswith(".git"):
+            parts[-1] = parts[-1][:-4]
+        if not parts[-1]:
+            return None
+        return f"{host}/{'/'.join(p.lower() for p in parts)}"
+    if not parts:
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+    return f"scp://{authority}:{path}" if is_scp else f"{scheme}://{authority}{path}"
+
+
+def resolve_project_keys(rows: list[tuple] | list[list]) -> dict[str, str]:
+    """Map canonical repo key -> unique project_id, preferring primary checkouts outside /worktrees/."""
+    candidates: dict[str, list[tuple[bool, str]]] = {}
+    for row in rows:
+        if len(row) == 3:
+            pid, root, urls_or_url = row
+            urls = [urls_or_url] if isinstance(urls_or_url, str) else list(urls_or_url)
+            prefix = ""
+        elif len(row) == 4:
+            pid, root, urls, prefix = row[0], row[1], list(row[2]), str(row[3] or "")
+        else:
+            continue
+        key = next((ck for u in urls if isinstance(u, str) and (ck := canonical_repo_key(u))), None)
+        if not key:
+            continue
+        full_key = f"{key}#{prefix.strip('/')}" if prefix.strip("/") else key
+        is_primary = "/worktrees/" not in root.replace("\\", "/")
+        candidates.setdefault(full_key, []).append((is_primary, pid))
+
+    resolved: dict[str, str] = {}
+    for key, entries in candidates.items():
+        primaries = [pid for is_primary, pid in entries if is_primary]
+        pool = primaries if primaries else [pid for _, pid in entries]
+        if len(set(pool)) == 1:
+            resolved[key] = pool[0]
+    return resolved
+
+
+def merge(
+    name: str,
+    master: object,
+    target: object | None,
+    master_projects: dict[str, str] | None = None,
+    target_projects: dict[str, str] | None = None,
+) -> object:
     """Master's shared keys win; the target keeps its local keys and any model
     selection pointing at a provider instance the target does not have."""
     if not isinstance(master, dict):
@@ -96,7 +264,69 @@ def merge(name: str, master: object, target: object | None) -> object:
                     result[key] = fallback
                 else:
                     result.pop(key, None)
+        if master_projects and target_projects:
+            merge_project_overrides(master, target, result, master_projects, target_projects)
     return result
+
+
+def merge_project_overrides(
+    master: dict,
+    target: dict,
+    result: dict,
+    master_projects: dict[str, str],
+    target_projects: dict[str, str],
+) -> None:
+    """Copy projectScriptOverrides and portable projectSettingsOverrides across matched canonical keys."""
+    master_scripts = defined(master, "projectScriptOverrides")
+    scripts_out = dict(defined(target, "projectScriptOverrides"))
+    master_settings = defined(master, "projectSettingsOverrides")
+    settings_out = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in defined(target, "projectSettingsOverrides").items()
+    }
+    for canonical_key, master_pid in master_projects.items():
+        target_pid = target_projects.get(canonical_key)
+        if not target_pid:
+            continue
+        if master_pid in master_scripts and isinstance(master_scripts[master_pid], list):
+            scripts_out[target_pid] = master_scripts[master_pid]
+        else:
+            scripts_out.pop(target_pid, None)
+
+        source_cfg = master_settings.get(master_pid)
+        source_dict = source_cfg if isinstance(source_cfg, dict) else {}
+        existing_raw = settings_out.get(target_pid)
+        existing_dict = existing_raw if isinstance(existing_raw, dict) else {}
+        merged_cfg = {
+            k: v for k, v in existing_dict.items()
+            if k not in PORTABLE_PROJECT_SETTING_KEYS and k not in PROJECT_MODEL_SELECTION_KEYS
+        }
+        for k in PORTABLE_PROJECT_SETTING_KEYS:
+            if k in source_dict:
+                merged_cfg[k] = source_dict[k]
+        for k in PROJECT_MODEL_SELECTION_KEYS:
+            if k not in source_dict:
+                continue
+            val = source_dict[k]
+            if val is None or (isinstance(val, dict) and portable(k, val.get("instanceId"), master, result)):
+                merged_cfg[k] = val
+            elif k in existing_dict:
+                fb = existing_dict[k]
+                if fb is None or (isinstance(fb, dict) and portable(k, fb.get("instanceId"), target, result)):
+                    merged_cfg[k] = fb
+        if merged_cfg:
+            settings_out[target_pid] = merged_cfg
+        else:
+            settings_out.pop(target_pid, None)
+
+    if scripts_out:
+        result["projectScriptOverrides"] = scripts_out
+    else:
+        result.pop("projectScriptOverrides", None)
+    if settings_out:
+        result["projectSettingsOverrides"] = settings_out
+    else:
+        result.pop("projectSettingsOverrides", None)
 
 
 def defined(settings: dict, group: str) -> dict:
@@ -179,32 +409,118 @@ def ssh(host: str, command: str, stdin: str | None = None) -> subprocess.Complet
     return subprocess.run([*SSH, host, command], input=stdin, capture_output=True, text=True, timeout=60)
 
 
-def read_remote(host: str, name: str) -> object | None:
-    path = f"{REMOTE_USERDATA}/{name}"
-    out = ssh(host, f"if [ -e {path} ]; then cat {path}; else echo {MISSING}; fi")
+def remote_path_expr(path: str) -> str:
+    if path == REMOTE_PSTACK_MODELS:
+        return (
+            'x="${XDG_CONFIG_HOME:-}"; '
+            '[ -z "$x" ] && command -v launchctl >/dev/null 2>&1 && x=$(launchctl getenv XDG_CONFIG_HOME 2>/dev/null || true); '
+            'case "$x" in "~"*) x="$HOME${x#"~"}" ;; esac; '
+            'p="${x:-$HOME/.config}/t3-pstack/models.md"'
+        )
+    return f"p={shlex.quote(path)}"
+
+
+def read_remote_raw(host: str, path: str) -> str | None:
+    expr = remote_path_expr(path)
+    out = ssh(host, f'{expr}; if [ -e "$p" ]; then cat "$p"; else echo {MISSING}; fi')
     if out.returncode != 0:
         raise ConnectionError(out.stderr.strip() or f"ssh exit {out.returncode}")
-    # An existing but empty or cut-off file fails to parse, so the host is skipped rather than overwritten.
-    return None if out.stdout.strip() == MISSING else json.loads(out.stdout)
+    return None if out.stdout.strip() == MISSING else out.stdout
 
 
-def write_remote(host: str, name: str, value: object) -> None:
-    body = json.dumps(value, indent=2) + "\n"
-    size = len(body.encode())
-    # Resolve a symlinked file so the link survives. The first backup is kept, and a failed backup
-    # aborts the write. A per-upload temp file, size check and rename stop a cut-off or overlapping
-    # upload from replacing the file; the original file mode is kept.
+def read_remote(host: str, name: str) -> object | None:
+    raw = read_remote_raw(host, f"{REMOTE_USERDATA}/{name}")
+    return None if raw is None else json.loads(raw)
+
+
+def write_remote_raw(host: str, path: str, body: str) -> None:
+    size = len(body.encode("utf-8"))
+    expr = remote_path_expr(path)
     command = (
-        f"p={REMOTE_USERDATA}/{name}; [ -L \"$p\" ] && p=$(readlink -f \"$p\"); "
-        f"if [ -e \"$p\" ] && [ ! -e \"$p.bak-fleet-sync\" ]; then "
-        f"cp -p \"$p\" \"$p.bak-tmp\" && mv \"$p.bak-tmp\" \"$p.bak-fleet-sync\" || {{ rm -f \"$p.bak-tmp\"; exit 1; }}; fi; "
-        f"t=$(mktemp \"$p.sync-XXXXXX\") || exit 1; "
-        f"{{ cat > \"$t\" && [ \"$(wc -c < \"$t\" | tr -d ' ')\" = {size} ] "
-        f"&& {{ [ ! -e \"$p\" ] || chmod \"$(stat -f %Lp \"$p\")\" \"$t\"; }} && mv \"$t\" \"$p\"; }} || {{ rm -f \"$t\"; exit 1; }}"
+        f'{expr}; mkdir -p "$(dirname "$p")" || exit 1; '
+        f'[ -L "$p" ] && p=$(readlink -f "$p"); '
+        f'if [ -e "$p" ] && [ ! -e "$p.bak-fleet-sync" ]; then '
+        f'cp -p "$p" "$p.bak-tmp" && mv "$p.bak-tmp" "$p.bak-fleet-sync" || {{ rm -f "$p.bak-tmp"; exit 1; }}; fi; '
+        f't=$(mktemp "$p.sync-XXXXXX") || exit 1; '
+        f'{{ cat > "$t" && [ "$(wc -c < "$t" | tr -d \' \')" = {size} ] '
+        f'&& {{ [ ! -e "$p" ] || chmod "$(stat -f %Lp "$p")" "$t"; }} && mv "$t" "$p"; }} || {{ rm -f "$t"; exit 1; }}'
     )
     out = ssh(host, command, body)
     if out.returncode != 0:
         raise OSError(out.stderr.strip() or f"write failed: ssh exit {out.returncode}")
+
+
+def write_remote(host: str, name: str, value: object) -> None:
+    write_remote_raw(host, f"{REMOTE_USERDATA}/{name}", json.dumps(value, indent=2) + "\n")
+
+
+def probe_local_projects() -> dict[str, str]:
+    db = USERDATA / "statev2.sqlite"
+    try:
+        if not S_ISREG(db.stat().st_mode):
+            return {}
+        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "projection_projects" not in tables:
+                return {}
+            items = con.execute("SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL").fetchall()
+        finally:
+            con.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    rows: list[tuple[str, str, list[str], str]] = []
+    for pid, root in items:
+        if not isinstance(pid, str) or not pid or not isinstance(root, str) or not os.path.isdir(root):
+            continue
+        try:
+            pfx = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "-C", root, "rev-parse", "--show-prefix"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if pfx.returncode != 0:
+                continue
+            urls = []
+            for remote in ("upstream", "origin"):
+                out = subprocess.run(["git", "-C", root, "remote", "get-url", remote], capture_output=True, text=True, timeout=5)
+                if out.returncode == 0 and out.stdout.strip():
+                    urls.append(out.stdout.strip())
+            if urls:
+                rows.append((pid, root, urls, pfx.stdout.strip().rstrip("/")))
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return resolve_project_keys(rows)
+
+
+def probe_remote_projects(host: str) -> dict[str, str]:
+    out = ssh(host, "/usr/bin/python3 -I -", REMOTE_PROJECT_PROBE)
+    if out.returncode != 0:
+        return {}
+    try:
+        rows = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return {}
+    return resolve_project_keys(rows) if isinstance(rows, list) else {}
+
+
+def runtime_version(doc: object) -> str | None:
+    if not isinstance(doc, dict):
+        return None
+    for key in ("serverVersion", "version"):
+        val = doc.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def local_server_version() -> str | None:
+    rt = USERDATA / "server-runtime.json"
+    if not rt.exists():
+        return None
+    try:
+        return runtime_version(json.loads(rt.read_text()))
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def changed_keys(before: object | None, after: object) -> list[str]:
@@ -224,13 +540,18 @@ def sync(hosts: list[str], apply: bool) -> int:
 
 def sync_locked(hosts: list[str], apply: bool) -> int:
     masters = {name: json.loads((USERDATA / name).read_text()) for name in FILES if (USERDATA / name).exists()}
+    models_file = pstack_models_path()
+    master_models = models_file.read_text() if models_file.exists() else None
+    master_projects = probe_local_projects() if "settings.json" in masters else {}
+    master_ver = local_server_version()
     failures = 0
     lines: list[str] = []
     for host in hosts:
         try:
+            target_projects = probe_remote_projects(host) if master_projects else {}
             for name, master in masters.items():
                 current = read_remote(host, name)
-                wanted = merge(name, master, current)
+                wanted = merge(name, master, current, master_projects, target_projects)
                 diff = changed_keys(current, wanted)
                 if not diff:
                     if not apply:
@@ -240,6 +561,22 @@ def sync_locked(hosts: list[str], apply: bool) -> int:
                     write_remote(host, name, wanted)
                 verb = "updated" if apply else "would update"
                 lines.append(f"{host}\t{name}\t{verb} {len(diff)}: {', '.join(diff)}")
+            if master_models is not None:
+                remote_models = read_remote_raw(host, REMOTE_PSTACK_MODELS)
+                if remote_models == master_models:
+                    if not apply:
+                        lines.append(f"{host}\tmodels.md\tin sync")
+                else:
+                    if apply:
+                        write_remote_raw(host, REMOTE_PSTACK_MODELS, master_models)
+                    verb = "updated" if apply else "would update"
+                    lines.append(f"{host}\tmodels.md\t{verb} 1: (whole file)")
+            if master_ver is not None:
+                remote_ver = runtime_version(read_remote(host, "server-runtime.json"))
+                if remote_ver and remote_ver != master_ver:
+                    lines.append(f"{host}\tserver-runtime.json\tversion skew: master={master_ver} {host}={remote_ver}")
+                elif not apply and remote_ver == master_ver:
+                    lines.append(f"{host}\tserver-runtime.json\tin sync ({master_ver})")
         except (ConnectionError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
             failures += 1
             lines.append(f"{host}\tunreachable or failed: {error}")
@@ -260,11 +597,12 @@ def install(hosts: list[str]) -> int:
     log = str(LOGS / "launchd.log")
     plist = plist_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
+    watch_paths = [*(str(USERDATA / name) for name in FILES), str(pstack_models_path())]
     with plist.open("wb") as handle:
         plistlib.dump({
             "Label": LABEL,
             "ProgramArguments": ["/usr/bin/python3", "-I", str(script), "--apply", *hosts],
-            "WatchPaths": [str(USERDATA / name) for name in FILES],
+            "WatchPaths": watch_paths,
             "StartInterval": INTERVAL_SECONDS,
             "RunAtLoad": True,
             "LowPriorityIO": True,
