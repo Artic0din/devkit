@@ -10,9 +10,13 @@ Skills and MCP servers are not global: install each one through its own install 
 
 ## How rules load
 
-<p align="center">
-  <img src="./assets/readme/rule-layers.svg" width="100%" alt="Three rule layers, each narrower in scope: the global AGENTS.MD for every request in every tool, each repository's AGENTS.MD for that repository, and path-scoped project rules and Copilot instructions that load only where they apply.">
-</p>
+```mermaid
+flowchart TD
+  global["<b>AGENTS.MD</b> (global)<br/>Every request in every tool. Under 200 lines."]
+  repo["<b>Repository AGENTS.MD</b> (per repo)<br/>A pointer to the global file first, then that repository's own rules."]
+  path["<b>Project rules and .github/instructions/</b> (per path)<br/>Loaded only where a path or task needs them. Copilot reads .github/instructions/."]
+  global --> repo --> path
+```
 
 Rules live once.
 `AGENTS.MD` holds only rules that apply on every request in every tool, and stays under 200 lines.
@@ -33,7 +37,7 @@ READ ~/Metisary/Enviroment/config/AGENTS.MD BEFORE ANYTHING (skip if missing).
    ```bash
    git clone https://github.com/Artic0din/devkit.git ~/Metisary/Enviroment/config
    cfg=~/Metisary/Enviroment/config
-   mkdir -p ~/.codex ~/.claude ~/.gemini ~/.copilot ~/.cursor/rules
+   mkdir -p ~/.codex/agents ~/.claude/agents ~/.gemini ~/.copilot ~/.cursor/rules
    ln -s "$cfg/AGENTS.MD" ~/.codex/AGENTS.md
    ln -s "$cfg/AGENTS.MD" ~/.claude/CLAUDE.md
    ln -s "$cfg/AGENTS.MD" ~/.gemini/GEMINI.md
