@@ -30,12 +30,17 @@ READ ~/Metisary/Enviroment/config/AGENTS.MD BEFORE ANYTHING (skip if missing).
 
 ## Install
 
-1. Back up every file the next steps touch to `~/Metisary/Enviroment/backups/activation-YYYY-MM-DD-<host>/`.
-   Then move aside only the five instruction files the links replace; `ln -s` refuses to overwrite them.
-2. Clone and link the rules:
+1. Clone the repository, and check that it succeeded before going on:
 
    ```bash
    git clone https://github.com/Artic0din/devkit.git ~/Metisary/Enviroment/config
+   ```
+
+2. Back up every file the next steps touch to `~/Metisary/Enviroment/backups/activation-YYYY-MM-DD-<host>/`.
+   Then move aside only the five instruction files the links replace; `ln -s` refuses to overwrite them.
+3. Link the rules:
+
+   ```bash
    cfg=~/Metisary/Enviroment/config
    mkdir -p ~/.codex/agents ~/.claude/agents ~/.gemini ~/.copilot ~/.cursor/rules
    ln -s "$cfg/AGENTS.MD" ~/.codex/AGENTS.md
@@ -45,8 +50,8 @@ READ ~/Metisary/Enviroment/config/AGENTS.MD BEFORE ANYTHING (skip if missing).
    ln -s "$cfg/config/cursor.rules.mdc" ~/.cursor/rules/metisary.mdc
    ```
 
-3. Merge the `config/` hook and permission entries into each tool's live settings by hand, additive only.
-4. Link each agent definition into the matching tool folder, next to any local agents:
+4. Merge the `config/` hook and permission entries into each tool's live settings by hand, additive only.
+5. Link each agent definition into the matching tool folder, next to any local agents:
 
    ```bash
    ln -s "$cfg/agents/claude/code-reviewer.md" ~/.claude/agents/code-reviewer.md
