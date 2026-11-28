@@ -246,6 +246,10 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(sync.canonical_repo_key("git@github.com:Plaintext-Lab/Pulse.git"), "github.com/plaintext-lab/pulse")
         self.assertEqual(sync.canonical_repo_key("ssh://git@github.com:22/Artic0din/devkit/"), "github.com/artic0din/devkit")
         self.assertEqual(sync.canonical_repo_key("ssh://git@altssh.gitlab.com:443/org/repo.git"), "gitlab.com/org/repo")
+        self.assertNotEqual(
+            sync.canonical_repo_key("alice@git.internal:app.git"),
+            sync.canonical_repo_key("bob@git.internal:app.git"),
+        )
         self.assertIsNone(sync.canonical_repo_key("file://localhost/tmp/mirror/Molt.git"))
         self.assertIsNone(sync.canonical_repo_key("/tmp/local-bare.git"))
         self.assertIsNone(sync.canonical_repo_key(""))
@@ -361,6 +365,26 @@ class SyncAndInstallTest(unittest.TestCase):
             self.assertIn("WatchPaths", plist)
             self.assertIn("settings.json</string>", plist)
             self.assertIn("t3-pstack/models.md</string>", plist)
+            self.assertIn("EnvironmentVariables", plist)
+            self.assertIn(f"{tmp}/xdg</string>", plist)
+
+    def test_probe_local_projects_reads_sqlite_and_git_checkout(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            userdata = tmp_path / "userdata"
+            userdata.mkdir()
+            repo = tmp_path / "Molt"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/Artic0din/Molt.git"], check=True)
+            con = sqlite3.connect(str(userdata / "statev2.sqlite"))
+            con.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+            con.execute("INSERT INTO projection_projects VALUES ('p-molt', ?, NULL)", (str(repo),))
+            con.commit()
+            con.close()
+            with patch.object(sync, "USERDATA", userdata):
+                self.assertEqual(sync.probe_local_projects(), {"github.com/artic0din/molt": "p-molt"})
 
 
 if __name__ == "__main__":

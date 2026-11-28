@@ -168,6 +168,7 @@ def canonical_repo_key(remote_url: str) -> str | None:
             return None
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").lower()
+        user = parsed.username or ""
         if scheme not in DEFAULT_SCHEME_PORTS or not host or parsed.query or parsed.fragment:
             return None
         if scheme == "ssh" and host == "altssh.gitlab.com" and port in (None, 22, 443):
@@ -203,6 +204,8 @@ def canonical_repo_key(remote_url: str) -> str | None:
         return None
     host_fmt = f"[{host}]" if ":" in host else host
     authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+    if scheme == "ssh" and user:
+        authority = f"{user}@{authority}"
     return f"scp://{authority}:{path}" if is_scp else f"{scheme}://{authority}{path}"
 
 
@@ -306,13 +309,17 @@ def merge_project_overrides(
                 merged_cfg[k] = source_dict[k]
         for k in PROJECT_MODEL_SELECTION_KEYS:
             if k not in source_dict:
+                if k in existing_dict:
+                    fb = existing_dict[k]
+                    if isinstance(fb, dict) and not portable(k, fb.get("instanceId"), master, result):
+                        merged_cfg[k] = fb
                 continue
             val = source_dict[k]
             if val is None or (isinstance(val, dict) and portable(k, val.get("instanceId"), master, result)):
                 merged_cfg[k] = val
             elif k in existing_dict:
                 fb = existing_dict[k]
-                if fb is None or (isinstance(fb, dict) and portable(k, fb.get("instanceId"), target, result)):
+                if fb is None or isinstance(fb, dict):
                     merged_cfg[k] = fb
         if merged_cfg:
             settings_out[target_pid] = merged_cfg
@@ -493,7 +500,10 @@ def probe_local_projects() -> dict[str, str]:
 
 
 def probe_remote_projects(host: str) -> dict[str, str]:
-    out = ssh(host, "/usr/bin/python3 -I -", REMOTE_PROJECT_PROBE)
+    try:
+        out = ssh(host, "/usr/bin/python3 -I -", REMOTE_PROJECT_PROBE)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     if out.returncode != 0:
         return {}
     try:
@@ -542,7 +552,11 @@ def sync_locked(hosts: list[str], apply: bool) -> int:
     masters = {name: json.loads((USERDATA / name).read_text()) for name in FILES if (USERDATA / name).exists()}
     models_file = pstack_models_path()
     master_models = models_file.read_text() if models_file.exists() else None
-    master_projects = probe_local_projects() if "settings.json" in masters else {}
+    settings_master = masters.get("settings.json")
+    has_project_overrides = isinstance(settings_master, dict) and bool(
+        defined(settings_master, "projectScriptOverrides") or defined(settings_master, "projectSettingsOverrides")
+    )
+    master_projects = probe_local_projects() if has_project_overrides else {}
     master_ver = local_server_version()
     failures = 0
     lines: list[str] = []
@@ -572,7 +586,10 @@ def sync_locked(hosts: list[str], apply: bool) -> int:
                     verb = "updated" if apply else "would update"
                     lines.append(f"{host}\tmodels.md\t{verb} 1: (whole file)")
             if master_ver is not None:
-                remote_ver = runtime_version(read_remote(host, "server-runtime.json"))
+                try:
+                    remote_ver = runtime_version(read_remote(host, "server-runtime.json"))
+                except (OSError, json.JSONDecodeError):
+                    remote_ver = None
                 if remote_ver and remote_ver != master_ver:
                     lines.append(f"{host}\tserver-runtime.json\tversion skew: master={master_ver} {host}={remote_ver}")
                 elif not apply and remote_ver == master_ver:
@@ -598,18 +615,22 @@ def install(hosts: list[str]) -> int:
     plist = plist_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
     watch_paths = [*(str(USERDATA / name) for name in FILES), str(pstack_models_path())]
+    plist_doc: dict[str, object] = {
+        "Label": LABEL,
+        "ProgramArguments": ["/usr/bin/python3", "-I", str(script), "--apply", *hosts],
+        "WatchPaths": watch_paths,
+        "StartInterval": INTERVAL_SECONDS,
+        "RunAtLoad": True,
+        "LowPriorityIO": True,
+        "Nice": 10,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        plist_doc["EnvironmentVariables"] = {"XDG_CONFIG_HOME": str(Path(xdg).expanduser())}
     with plist.open("wb") as handle:
-        plistlib.dump({
-            "Label": LABEL,
-            "ProgramArguments": ["/usr/bin/python3", "-I", str(script), "--apply", *hosts],
-            "WatchPaths": watch_paths,
-            "StartInterval": INTERVAL_SECONDS,
-            "RunAtLoad": True,
-            "LowPriorityIO": True,
-            "Nice": 10,
-            "StandardOutPath": log,
-            "StandardErrorPath": log,
-        }, handle)
+        plistlib.dump(plist_doc, handle)
     if os.environ.get("T3_SETTINGS_SYNC_NO_LAUNCHCTL"):
         print(f"wrote {plist}")
         return 0
