@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import fcntl
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
-import subprocess
 import shutil
+import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -34,6 +36,9 @@ class AgentSweepTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["AGENT_SWEEP_SKIP_SIMULATORS"] = "1"
+        self.prev_t3_db = os.environ.get("AGENT_SWEEP_T3_DB")
+        os.environ["AGENT_SWEEP_T3_DB"] = str(self.tmp / "statev2.sqlite")
+        self.addCleanup(self._restore_t3_db)
         self.remote = self.tmp / "remote.git"
         sh(self.tmp, "git", "init", "-q", "--bare", "-b", "main", str(self.remote))
         self.repo = self.tmp / "projects" / "app"
@@ -46,7 +51,6 @@ class AgentSweepTest(unittest.TestCase):
         sh(self.repo, "git", "remote", "set-head", "origin", "main")
         self.wts = self.tmp / "worktrees"
         self.wts.mkdir()
-        self.squashed = ""
         fake = self.tmp / "fake-gh"
         # Answers only a merged-PR query, so a sweep asking for other states would see nothing.
         fake.write_text('#!/bin/sh\ncase "$*" in *"--state merged"*) printf \'[{"headRefOid":"%s","headRefName":"%s","headRepository":{"name":"app"},"headRepositoryOwner":{"login":"o"}}]\' "$(cat "$0.sha" 2>/dev/null)" "$(cat "$0.name" 2>/dev/null)";; *) echo "[]";; esac\n')
@@ -55,6 +59,12 @@ class AgentSweepTest(unittest.TestCase):
         # GitHub-looking fetch URL so the PR lookup runs; pushes still go to the local bare repo.
         sh(self.repo, "git", "remote", "set-url", "origin", "https://github.com/o/app.git")
         sh(self.repo, "git", "remote", "set-url", "--push", "origin", str(self.remote))
+
+    def _restore_t3_db(self) -> None:
+        if self.prev_t3_db is None:
+            os.environ.pop("AGENT_SWEEP_T3_DB", None)
+        else:
+            os.environ["AGENT_SWEEP_T3_DB"] = self.prev_t3_db
 
     def commit(self, msg: str, where: Path | None = None) -> str:
         where = where or self.repo
@@ -174,7 +184,7 @@ class AgentSweepTest(unittest.TestCase):
         sh(self.repo, "git", "worktree", "add", "-q", str(on_main), "main")
 
         report, _ = self.run_sweep(apply=True, days=14)
-        self.assertIn("active in the last 14 days", self.line(report, str(fresh)))  # a fresh worktree is not finished
+        self.assertIn("active in the last 14 days", self.line(report, str(fresh)))
         report, _ = self.run_sweep(apply=True)
         self.assertIn("ignored file local.env", self.line(report, str(secret)))
         self.assertIn("ignored file build", self.line(report, str(plain)))
@@ -211,12 +221,30 @@ class AgentSweepTest(unittest.TestCase):
     def test_scratch_idle_entries_removed(self) -> None:
         scratch = self.tmp / "scratch"
         old = time.time() - 30 * 86400
-        stale, fresh, nested = scratch / "t3" / "stale-job", scratch / "t3" / "fresh-job", scratch / "claude" / "claude-501" / "proj"
-        for f in (stale / "out.png", fresh / "out.png", nested / "old-session" / "x", nested / "new-session" / "y"):
+        stale = scratch / "t3" / "stale-job"
+        fresh = scratch / "t3" / "fresh-job"
+        snoozed_scratch = scratch / "t3" / "snoozed-job"
+        reg_proj = scratch / "t3" / "registered-proj"
+        nested = scratch / "claude" / "claude-501" / "proj"
+        for f in (stale / "out.png", fresh / "out.png", snoozed_scratch / "notes.md", reg_proj / "f.txt",
+                  nested / "old-session" / "x", nested / "new-session" / "y"):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x")
-        for p in (stale / "out.png", stale, nested / "old-session" / "x", nested / "old-session"):
+        for p in (stale / "out.png", stale, snoozed_scratch / "notes.md", snoozed_scratch,
+                  reg_proj / "f.txt", reg_proj, nested / "old-session" / "x", nested / "old-session"):
             os.utime(p, (old, old))
+        future_iso = datetime.fromtimestamp(time.time() + 5 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        stale_iso = datetime.fromtimestamp(old, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        con = sqlite3.connect(os.environ["AGENT_SWEEP_T3_DB"])
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        con.execute("INSERT INTO projection_projects VALUES ('p-reg', ?, NULL)", (str(reg_proj),))
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+            (stale_iso, json.dumps({"worktreePath": str(snoozed_scratch), "updatedAt": stale_iso, "snoozedUntil": future_iso})),
+        )
+        con.commit()
+        con.close()
         buf = io.StringIO()
         sweep_mod.sweep([self.wts], False, 14, False, out=buf, scratch=scratch)
         self.assertIn("\tremove\t", self.line(buf.getvalue(), str(stale)))
@@ -225,7 +253,7 @@ class AgentSweepTest(unittest.TestCase):
         sweep_mod.sweep([self.wts], True, 14, False, out=io.StringIO(), scratch=scratch)
         self.assertFalse(stale.exists())
         self.assertFalse((nested / "old-session").exists())
-        for kept in (fresh, nested / "new-session"):
+        for kept in (fresh, snoozed_scratch, reg_proj, nested / "new-session"):
             self.assertTrue(kept.exists(), kept)
 
     def test_jobs_follow_their_lock_not_their_age(self) -> None:
@@ -246,7 +274,7 @@ class AgentSweepTest(unittest.TestCase):
                 os.utime(f, (old, old))
         held = os.open(running / "job.lock", os.O_RDWR)
         self.addCleanup(os.close, held)
-        fcntl.flock(held, fcntl.LOCK_EX)  # what a live agent-job runner holds
+        fcntl.flock(held, fcntl.LOCK_EX)
         derived = scratch / "xcode" / "App-12345678" / "DerivedData" / "Build"
         derived.mkdir(parents=True)
         for f in (derived, derived.parent, derived.parent.parent):
@@ -263,8 +291,6 @@ class AgentSweepTest(unittest.TestCase):
         self.assertFalse((scratch / "xcode" / "App-12345678").exists(), "idle DerivedData scratch kept")
 
     def test_worktree_reached_through_link_counts_as_inside(self) -> None:
-        # What agent-locations does: the app made a worktree in its own folder, which was then
-        # moved into the shared root and replaced by a link, so git still records the old path.
         app_dir = self.tmp / "app-folder"
         linked = app_dir / "via-link"
         sh(self.repo, "git", "worktree", "add", "-q", "-b", "via-link", str(linked), "main")
@@ -274,12 +300,11 @@ class AgentSweepTest(unittest.TestCase):
         report, _ = self.run_sweep(apply=True)
         self.assertIn("\tremove\t", self.line(report, str(linked)))
         self.assertFalse((self.wts / "via-link").exists())
+
     def test_removes_worktrees_when_main_checkout_is_outside_roots(self) -> None:
-        # Only the worktree folder is scanned, so the sweep finds the repository through one of
-        # its linked worktrees; removal must still run from the main checkout.
         first, second = self.worktree("first"), self.worktree("second")
         real = sweep_mod.find_repos
-        sweep_mod.find_repos = lambda roots: [first]  # the scan reached the repo through "first"
+        sweep_mod.find_repos = lambda roots: [first]
         self.addCleanup(setattr, sweep_mod, "find_repos", real)
         buf = io.StringIO()
         sweep_mod.sweep([self.wts], True, 0, False, out=buf)
@@ -288,18 +313,17 @@ class AgentSweepTest(unittest.TestCase):
         self.assertFalse(second.exists())
 
     def test_merged_worktree_removed_even_when_fresh(self) -> None:
-        done = self.worktree("done-today")  # squash-merged PR from this branch
+        done = self.worktree("done-today")
         tip = self.commit("finished", done)
         Path(os.environ["AGENT_SWEEP_GH"] + ".sha").write_text(tip)
         Path(os.environ["AGENT_SWEEP_GH"] + ".name").write_text("done-today")
-        stacked = self.wts / "stacked"  # new branch on that merged tip, nothing committed
+        stacked = self.wts / "stacked"
         sh(self.repo, "git", "worktree", "add", "-q", "-b", "stacked", str(stacked), tip)
-        gone = self.worktree("branch-deleted")  # merged, then its own remote branch was deleted
+        gone = self.worktree("branch-deleted")
         self.commit("landed", gone)
-        # Push by remote name: before Git 2.56, a push to a URL never creates origin/<branch>.
         sh(gone, "git", "push", "-q", "-u", "origin", "branch-deleted")
         sh(self.repo, "git", "merge", "-q", "--ff-only", "branch-deleted")
-        inherited = self.wts / "inherited"  # tracks another branch that is gone
+        inherited = self.wts / "inherited"
         sh(self.repo, "git", "worktree", "add", "-q", "--track", "-b", "inherited", str(inherited), "origin/branch-deleted")
         dirty = self.worktree("finished-but-editing")
         self.commit("pr-work", dirty)
@@ -310,8 +334,8 @@ class AgentSweepTest(unittest.TestCase):
         sh(self.repo, "git", "push", "-q", "origin", "main", ":branch-deleted", ":finished-but-editing")
         sh(self.repo, "git", "fetch", "-q", "--prune", str(self.remote), "+refs/heads/*:refs/remotes/origin/*")
         (dirty / "notes.txt").write_text("wip")
-        fresh = self.worktree("just-started")  # tip still on main, but no work has landed
-        fresh_gone = self.worktree("pushed-then-deleted")  # own upstream gone, but no commits of its own
+        fresh = self.worktree("just-started")
+        fresh_gone = self.worktree("pushed-then-deleted")
         sh(fresh_gone, "git", "push", "-q", "-u", "origin", "pushed-then-deleted")
         sh(self.repo, "git", "push", "-q", "origin", ":pushed-then-deleted")
         sh(self.repo, "git", "fetch", "-q", "--prune", str(self.remote), "+refs/heads/*:refs/remotes/origin/*")
@@ -343,6 +367,204 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("merged-PR lookup failed", self.line(report, "github\twarning"))
         self.assertIn("not proven merged", self.line(report, "app:maybe"))
         self.assertIn("maybe", sh(self.repo, "git", "branch", "--format=%(refname:short)").split())
+
+    def test_default_idle_days_and_t3_holds_preserve_active_worktrees(self) -> None:
+        self.assertEqual(sweep_mod.DEFAULT_IDLE_DAYS, 10)
+        snoozed = self.worktree("snoozed-six-days")
+        self.commit("wip-snoozed", snoozed)
+        self.age(snoozed, days=6)
+
+        t3_active = self.worktree("git-old-t3-recent")
+        self.commit("wip-t3-active", t3_active)
+        self.age(t3_active, days=15)
+
+        merged_snoozed = self.worktree("merged-but-snoozed")
+        self.commit("merged-snoozed-work", merged_snoozed)
+        sh(merged_snoozed, "git", "push", "-q", "-u", "origin", "merged-but-snoozed")
+        sh(self.repo, "git", "merge", "-q", "--ff-only", "merged-but-snoozed")
+        sh(self.repo, "git", "push", "-q", "origin", "main", ":merged-but-snoozed")
+        sh(self.repo, "git", "fetch", "-q", "--prune", str(self.remote), "+refs/heads/*:refs/remotes/origin/*")
+
+        pending_wf = self.worktree("merged-pending-launch-wf")
+        self.commit("wf-work", pending_wf)
+        sh(pending_wf, "git", "push", "-q", "-u", "origin", "merged-pending-launch-wf")
+        sh(self.repo, "git", "merge", "-q", "--ff-only", "merged-pending-launch-wf")
+        sh(self.repo, "git", "push", "-q", "origin", "main", ":merged-pending-launch-wf")
+        sh(self.repo, "git", "fetch", "-q", "--prune", str(self.remote), "+refs/heads/*:refs/remotes/origin/*")
+
+        sub_child = self.worktree("subagent-pending-delivery")
+        self.commit("subchild-work", sub_child)
+        self.age(sub_child, days=15)
+
+        lineage_child = self.worktree("subagent-running-lineage-parent")
+        self.commit("lineage-work", lineage_child)
+        self.age(lineage_child, days=15)
+
+        runtime_req_wt = self.worktree("pending-runtime-request")
+        self.commit("runtime-req-work", runtime_req_wt)
+        self.age(runtime_req_wt, days=15)
+
+        tf_primary = self.worktree("tf-primary")
+        self.commit("tf-primary-work", tf_primary)
+        self.age(tf_primary, days=15)
+        tf_companion = self.worktree("tf-companion")
+        self.commit("tf-companion-work", tf_companion)
+        self.age(tf_companion, days=15)
+
+        expired = self.worktree("expired-eleven-days")
+        self.commit("wip-expired", expired)
+        self.age(expired, days=11)
+
+        recent_iso = datetime.fromtimestamp(time.time() - 2 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        stale_iso = datetime.fromtimestamp(time.time() - 12 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        future_iso = datetime.fromtimestamp(time.time() + 3 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        db_special = self.tmp / "t3?state#v2.sqlite"
+        os.environ["AGENT_SWEEP_T3_DB"] = str(db_special)
+        con = sqlite3.connect(str(db_special))
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, completion_delivery_state TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_thread_launch_workflows (worktree_path TEXT, status TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE task_folders (root TEXT, real_root TEXT, project_path TEXT, repositories_json TEXT)")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-recent', ?, NULL, ?)",
+            (recent_iso, json.dumps({"id": "t-recent", "worktreePath": str(t3_active), "updatedAt": recent_iso})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-msnooze', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-msnooze", "worktreePath": str(merged_snoozed), "updatedAt": stale_iso, "snoozedUntil": future_iso})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-staleparent', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-staleparent", "worktreePath": str(self.repo), "updatedAt": stale_iso})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-subchild', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-subchild", "parentThreadId": "t-staleparent", "worktreePath": str(sub_child), "updatedAt": stale_iso})),
+        )
+        con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('t-staleparent', 't-subchild', 'pending')")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-runparent', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-runparent", "worktreePath": str(self.repo), "updatedAt": stale_iso})),
+        )
+        con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('t-runparent', 'running')")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-lineagechild', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-lineagechild", "lineage": {"parentThreadId": "t-runparent"}, "worktreePath": str(lineage_child), "updatedAt": stale_iso})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-rtreq', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-rtreq", "worktreePath": str(runtime_req_wt), "updatedAt": stale_iso})),
+        )
+        con.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('t-rtreq', 'pending', NULL)")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-tf', ?, NULL, ?)",
+            (recent_iso, json.dumps({"id": "t-tf", "worktreePath": str(tf_primary), "updatedAt": recent_iso})),
+        )
+        con.execute(
+            "INSERT INTO task_folders VALUES (?, ?, ?, ?)",
+            (str(tf_primary), str(tf_primary.resolve()), str(tf_primary), json.dumps([{"worktreePath": str(tf_companion)}])),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_thread_launch_workflows VALUES (?, 'running', ?)",
+            (str(pending_wf), stale_iso),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t-exp', ?, NULL, ?)",
+            (stale_iso, json.dumps({"id": "t-exp", "worktreePath": str(expired), "updatedAt": stale_iso})),
+        )
+        con.commit()
+        con.close()
+
+        rc = sweep_mod.main(["--apply", "--no-fetch", str(self.tmp / "projects"), str(self.wts)])
+        self.assertEqual(rc, 0)
+        for kept in (snoozed, t3_active, merged_snoozed, pending_wf, sub_child, lineage_child, runtime_req_wt, tf_primary, tf_companion):
+            self.assertTrue(kept.exists(), kept)
+        self.assertFalse(expired.exists())
+
+    def test_recheck_after_sizing_keeps_newly_snoozed_or_edited_worktree(self) -> None:
+        raced = self.worktree("snoozed-during-sizing")
+        self.commit("raced-work", raced)
+        self.age(raced, days=15)
+        stale_iso = datetime.fromtimestamp(time.time() - 15 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        future_iso = datetime.fromtimestamp(time.time() + 2 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        db = Path(os.environ["AGENT_SWEEP_T3_DB"])
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+            (stale_iso, json.dumps({"worktreePath": str(raced), "updatedAt": stale_iso})),
+        )
+        con.commit()
+        con.close()
+
+        edited = self.worktree("edited-during-sizing")
+        self.commit("edited-work", edited)
+        self.age(edited, days=15)
+
+        orig_size_kb = sweep_mod.size_kb
+
+        def snooze_or_edit_during_size(p: Path) -> int:
+            res = orig_size_kb(p)
+            if p == raced:
+                c2 = sqlite3.connect(str(db))
+                c2.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+                    (stale_iso, json.dumps({"worktreePath": str(raced), "updatedAt": stale_iso, "snoozedUntil": future_iso})),
+                )
+                c2.commit()
+                c2.close()
+            elif p == edited:
+                (edited / "unsaved.txt").write_text("fresh-edit\n")
+            return res
+
+        sweep_mod.size_kb = snooze_or_edit_during_size
+        try:
+            report, _ = self.run_sweep(apply=True, days=10)
+        finally:
+            sweep_mod.size_kb = orig_size_kb
+        self.assertIn("active in the last 10 days", self.line(report, f"{raced}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{edited}\t"))
+        self.assertTrue(raced.exists())
+        self.assertEqual((edited / "unsaved.txt").read_text(), "fresh-edit\n")
+
+    def test_unreadable_t3_db_fails_closed_and_keeps_unmerged_worktree(self) -> None:
+        risky = self.worktree("snoozed-with-corrupt-db")
+        self.commit("unpushed-commit", risky)
+        self.age(risky, days=15)
+        (risky / "dirty.txt").write_text("unsaved")
+        (risky / "node_modules" / "pkg").mkdir(parents=True)
+        db = Path(os.environ["AGENT_SWEEP_T3_DB"])
+
+        db.write_bytes(b"corrupt sqlite header")
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
+        self.assertIn("T3 thread activity could not be checked", self.line(report, f"{risky}\t"))
+        self.assertTrue(risky.exists())
+        self.assertTrue((risky / "node_modules").exists())
+
+        db.unlink()
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL)")
+        con.commit()
+        con.close()
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
+        self.assertTrue(risky.exists())
+
+        db.unlink()
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+            ("2026-01-01T00:00:00Z", json.dumps({"worktreePath": str(risky), "updatedAt": "2026-01-01T00:00:00Z", "snoozedUntil": "not-an-iso-date"})),
+        )
+        con.commit()
+        con.close()
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
+        self.assertTrue(risky.exists())
 
 
 if __name__ == "__main__":
