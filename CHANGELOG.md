@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 
 ## [Earlier changes]
 
+- Redesigned the README around an SVG hero of the rule links and a Mermaid rule-layer diagram, added copyable install commands, and moved the full helper reference to `docs/helpers.md` and the rename guide to `docs/repository-rename.md`.
 - Extended `scripts/t3-settings-sync` to sync `~/.config/t3-pstack/models.md` (including LaunchAgent `WatchPaths`), map `projectScriptOverrides` and portable `projectSettingsOverrides` across fleet Macs by Git remote canonical key, and report `server-runtime.json` version skew.
 - Raised `scripts/agent-sweep` default `--days` retention from 5 to 10 days and included T3 Code `statev2.sqlite` thread and snooze timestamps in worktree activity checks so active or snoozed T3 worktrees are not deleted prematurely.
 - Expanded T3 Code operational guidance in `docs/agent-operations.md` to cover deferred synthesis across three-or-more async reviewer panels, reactive wakeup instead of wait/status polling, `t3_thread_read` cross-thread references, `existing_worktree` context resets, requested `t3_thread_launch` + `t3_thread_send` multi-repo waves, and immediate `link_pull_request` calls after PR creation or takeover.
