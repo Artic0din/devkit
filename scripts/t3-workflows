@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""t3-workflows: link DevKit T3 Code durable workflows into ~/.t3/workflows/.
+
+  t3-workflows install [--dry-run] [--force]   link workflows/t3/*.ts into T3 workflows dir
+  t3-workflows status                          show link and local .config status
+  t3-workflows uninstall [--dry-run]           remove only symlinks pointing into DevKit
+
+Local machine-private configuration lives in <T3CODE_WORKFLOWS>/.config/<name>.json
+(a dotfolder ignored by T3 Code's workflow loader) and is never read, printed, or
+deleted by this script.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import sys
+from typing import Iterator
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SOURCE_DIR = REPO_ROOT / "workflows" / "t3"
+BACKUP_SUFFIX = ".bak-devkit"
+
+
+def target_workflows_dir() -> Path:
+    env_dir = os.environ.get("T3CODE_WORKFLOWS", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".t3" / "workflows"
+
+
+def source_workflow_files() -> list[Path]:
+    if not SOURCE_DIR.is_dir():
+        return []
+    return sorted(
+        p for p in SOURCE_DIR.iterdir()
+        if p.is_file() and p.suffix == ".ts" and not p.name.startswith(".")
+    )
+
+
+def is_devkit_symlink(dest: Path, expected_source: Path) -> bool:
+    if not dest.is_symlink():
+        return False
+    try:
+        return dest.resolve() == expected_source.resolve()
+    except OSError:
+        return False
+
+
+def choose_backup_path(dest: Path) -> Path:
+    base = dest.with_name(dest.name + BACKUP_SUFFIX)
+    if not base.is_symlink() and not base.exists():
+        return base
+    index = 2
+    while True:
+        candidate = dest.with_name(f"{dest.name}{BACKUP_SUFFIX}.{index}")
+        if not candidate.is_symlink() and not candidate.exists():
+            return candidate
+        index += 1
+
+
+@contextmanager
+def install_lock(dest_dir: Path) -> Iterator[None]:
+    lock_path = dest_dir / ".t3-workflows.lock"
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    sources = source_workflow_files()
+    if not sources:
+        print(f"No DevKit workflows found under {SOURCE_DIR}", file=sys.stderr)
+        return 1
+
+    dest_dir = target_workflows_dir()
+    config_dir = dest_dir / ".config"
+
+    if args.dry_run:
+        return _apply_install(sources, dest_dir, args)
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with install_lock(dest_dir):
+        if not config_dir.is_symlink():
+            config_dir.mkdir(parents=True, exist_ok=True)
+            if not config_dir.is_symlink() and config_dir.is_dir():
+                try:
+                    os.chmod(config_dir, 0o700)
+                except OSError:
+                    pass
+        return _apply_install(sources, dest_dir, args)
+
+
+def _apply_install(sources: list[Path], dest_dir: Path, args: argparse.Namespace) -> int:
+    rc = 0
+    for src in sources:
+        dest = dest_dir / src.name
+        if is_devkit_symlink(dest, src):
+            print(f"ok       {src.name} (already linked)")
+            continue
+
+        if dest.is_symlink() or dest.exists():
+            if not args.force:
+                kind = "symlink" if dest.is_symlink() else "file"
+                print(
+                    f"conflict {src.name}: existing {kind} at {dest} (re-run with --force to back up and replace)",
+                    file=sys.stderr,
+                )
+                rc = 1
+                continue
+
+            backup = choose_backup_path(dest)
+            if args.dry_run:
+                print(f"would    back up {dest} -> {backup} and link {src.name} -> {src}")
+                continue
+            dest.rename(backup)
+            dest.symlink_to(src)
+            print(f"linked   {src.name} -> {src} (previous entry backed up to {backup.name})")
+            continue
+
+        if args.dry_run:
+            print(f"would    link {dest} -> {src}")
+            continue
+
+        dest.symlink_to(src)
+        print(f"linked   {src.name} -> {src}")
+
+    return rc
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    sources = source_workflow_files()
+    dest_dir = target_workflows_dir()
+    config_dir = dest_dir / ".config"
+    managed_names = {p.name for p in sources}
+
+    drifted = False
+    for src in sources:
+        dest = dest_dir / src.name
+        cfg_file = config_dir / f"{src.stem}.json"
+        cfg_state = "configured" if cfg_file.is_file() else "unconfigured"
+
+        if is_devkit_symlink(dest, src):
+            link_state = "linked"
+        elif dest.is_symlink():
+            link_state = f"wrong-target ({os.readlink(dest)})"
+            drifted = True
+        elif dest.exists():
+            link_state = "unmanaged-file"
+            drifted = True
+        else:
+            link_state = "missing"
+            drifted = True
+
+        print(f"{src.name:28s}  {link_state:16s}  config={cfg_state}")
+
+    extras: list[str] = []
+    if dest_dir.is_dir():
+        for entry in sorted(dest_dir.iterdir()):
+            if entry.name.startswith(".") or entry.name in managed_names:
+                continue
+            if entry.suffix == ".ts":
+                extras.append(entry.name)
+    if extras:
+        print(f"user workflows (untouched): {', '.join(extras)}")
+
+    return 1 if drifted else 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    dest_dir = target_workflows_dir()
+    if not dest_dir.is_dir():
+        print(f"nothing to remove ({dest_dir} does not exist)")
+        return 0
+
+    if args.dry_run:
+        return _apply_uninstall(dest_dir, args)
+    with install_lock(dest_dir):
+        return _apply_uninstall(dest_dir, args)
+
+
+def _apply_uninstall(dest_dir: Path, args: argparse.Namespace) -> int:
+    managed = {src.name: src for src in source_workflow_files()}
+    removed = 0
+    for name, src in managed.items():
+        entry = dest_dir / name
+        if is_devkit_symlink(entry, src):
+            if args.dry_run:
+                print(f"would    remove {entry}")
+            else:
+                entry.unlink()
+                print(f"removed  {entry}")
+            removed += 1
+
+    if removed == 0:
+        print("no DevKit workflow symlinks found")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="t3-workflows",
+        description="Install, inspect, or uninstall DevKit T3 Code workflow symlinks.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_install = sub.add_parser("install", help="Symlink DevKit workflows into T3 workflows dir")
+    p_install.add_argument("--dry-run", action="store_true", help="Print actions without writing")
+    p_install.add_argument(
+        "--force",
+        action="store_true",
+        help=f"Back up conflicting entries to *{BACKUP_SUFFIX} before symlinking",
+    )
+    p_install.set_defaults(func=cmd_install)
+
+    p_status = sub.add_parser("status", help="Show symlink and local .config presence")
+    p_status.set_defaults(func=cmd_status)
+
+    p_uninstall = sub.add_parser("uninstall", help="Remove only symlinks pointing into DevKit")
+    p_uninstall.add_argument("--dry-run", action="store_true", help="Print actions without removing")
+    p_uninstall.set_defaults(func=cmd_uninstall)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
