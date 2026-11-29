@@ -446,6 +446,8 @@ const ScannerResultSchema = Schema.Struct({
       runId: Schema.String,
     })
   ),
+  // "owner/name#123" for issues skipped this tick because their label lookup failed.
+  deferred: Schema.Array(Schema.String),
 });
 
 const hostLeasesEntry = store.entry("rfa/host-leases", HostLeasesSchema);
@@ -3376,6 +3378,7 @@ const readyForAgentScanner = workflow(
         );
 
         const dispatched: Array<{ repo: string; issueNumber: number; key: string; runId: string }> = [];
+        const deferred: string[] = [];
 
         for (const repoConfig of repoList) {
           const enrolledEntry = store.entry(`rfa/enrolled-at/${repoConfig.repo}`, Schema.String);
@@ -3503,6 +3506,7 @@ const readyForAgentScanner = workflow(
                 labelInfo = fetchReadyLabelInfo(repoConfig.repo, candidate.number);
               } catch {
                 // Defer just this issue to the next tick; don't abort the scan or treat it as unlabelled.
+                deferred.push(`${repoConfig.repo}#${candidate.number}`);
                 continue;
               }
               const effectiveAt = labelInfo.labeledAt ?? candidate.createdAt;
@@ -3578,12 +3582,17 @@ const readyForAgentScanner = workflow(
         return {
           scannedRepos: repoList.length,
           dispatched,
+          deferred,
         };
       })
     );
 
     if (result.dispatched.length === 0) {
-      return yield* skip("no eligible ready-for-agent issues to dispatch");
+      return yield* skip(
+        result.deferred.length > 0
+          ? `nothing dispatched; label lookup failed for ${result.deferred.join(", ")} (retrying next tick)`
+          : "no eligible ready-for-agent issues to dispatch"
+      );
     }
 
     return result;

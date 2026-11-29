@@ -148,7 +148,7 @@ Example `~/.t3/workflows/.config/ready-for-agent-worker.json`:
 
 `localPath` must exist at the same path on the T3 server machine and on every host; the worker checks it over SSH on the claimed host before implementing.
 Each run reads this file once, so later edits apply to new runs only.
-Host `environmentId`s and repository slugs must be unique, and `localPath` must not contain quotes, backslashes, `$` or backticks.
+Host `environmentId`s and repository slugs must be unique, and `localPath` must be absolute or start with `~/` and must not contain quotes, backslashes, `$` or backticks.
 To run one issue by hand, start `ready-for-agent-worker` with `{"repo": "owner/name", "issueNumber": 123, "manual": true}`; `manual` lets it run without the `ready-for-agent` label, and `"skipTrustGate": true` also skips the check that `ownerLogin` wrote or labelled the issue.
 `requiredCiChecks` lists GitHub Actions job names as they appear on a pull request's checks.
 Leave out jobs that do not run on worker branches, such as push-only workflows filtered to branch names without `/`.
