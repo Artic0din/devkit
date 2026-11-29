@@ -17,10 +17,14 @@ import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-MARKER_RE = re.compile(r"^<!-- agent-triage status=(\w+)(?: outcome=([\w-]+))?")
+OUTCOMES = ("needs-info", "ready-for-agent", "ready-for-human", "duplicate", "wontfix")
+_OUTCOME_PATTERN = "|".join(re.escape(outcome) for outcome in OUTCOMES)
+MARKER_RE = re.compile(
+    rf"^<!-- agent-triage status=(?:(done) outcome=({_OUTCOME_PATTERN})"
+    rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?|(failed)) -->(?:\r?\n|$)"
+)
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
-OUTCOMES = ("needs-info", "ready-for-agent", "ready-for-human", "duplicate", "wontfix")
 ROLES = ("pending",) + OUTCOMES
 TYPES = ("bug", "feature", "maintenance", "other")
 RECENT_ISSUE_LIMIT = 300
@@ -129,11 +133,27 @@ class GitHub:
     def remove_label(self, number: int, label: str) -> None:
         self._api("DELETE", f"repos/{self.repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}")
 
-    def create_comment(self, number: int, body: str) -> None:
-        self._api("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
+    def create_comment(self, number: int, body: str) -> Optional[Dict[str, Any]]:
+        return self._api("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
     def update_comment(self, comment_id: int, body: str) -> None:
         self._api("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
+
+    def delete_comment(self, comment_id: int) -> None:
+        self._api("DELETE", f"repos/{self.repo}/issues/comments/{comment_id}")
+
+
+def marker_logins(env: Dict[str, str]) -> Set[str]:
+    """GitHub logins trusted to own automated triage marker comments (case-insensitive)."""
+    raw = env.get("TRIAGE_MARKER_LOGINS", "")
+    parsed = {item.strip().lower() for item in raw.split(",") if item.strip()}
+    return parsed or {BOT_LOGIN.lower()}
+
+
+def comment_on_failure_enabled(env: Dict[str, str]) -> bool:
+    """Whether failed triage runs publish a failure comment on GitHub."""
+    raw = env.get("TRIAGE_COMMENT_ON_FAILURE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def label_map(env: Dict[str, str]) -> Dict[str, str]:
@@ -154,24 +174,57 @@ def label_names(issue: Dict[str, Any]) -> Set[str]:
     return {label["name"] for label in issue.get("labels", [])}
 
 
-def find_marker(comments: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def parse_marker(body: str) -> Tuple[Optional[str], Optional[str], bool]:
+    match = MARKER_RE.match(body)
+    if not match:
+        return None, None, False
+    if match.group(1):
+        return "done", match.group(2), False
+    if match.group(3):
+        return "applying", match.group(4), bool(match.group(5))
+    return "failed", None, False
+
+
+def find_marker(
+    comments: List[Dict[str, Any]],
+    trusted_logins: Optional[Set[str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    raw_trusted = trusted_logins if trusted_logins is not None else {BOT_LOGIN}
+    trusted = {login.lower() for login in raw_trusted}
     for comment in comments:
-        match = MARKER_RE.match(comment.get("body") or "")
-        if match and (comment.get("user") or {}).get("login") == BOT_LOGIN:
-            return comment, match.group(1)
+        status, _, _ = parse_marker(comment.get("body") or "")
+        login = ((comment.get("user") or {}).get("login") or "").lower()
+        if status and login in trusted:
+            return comment, status
     return None, None
 
 
-def finish_interrupted(gh: GitHub, number: int, labels: Dict[str, str], have: Set[str],
-                       comments: List[Dict[str, Any]]) -> bool:
-    """Remove a leftover pending label when the decision present is this automation's own recorded outcome."""
-    comment, status = find_marker(comments)
-    if status != "done" or labels["pending"] not in have:
+def finish_interrupted(
+    gh: GitHub,
+    number: int,
+    labels: Dict[str, str],
+    have: Set[str],
+    comments: List[Dict[str, Any]],
+    trusted_logins: Optional[Set[str]] = None,
+) -> bool:
+    """Finish an interrupted applying-comment promotion or leftover pending-label removal."""
+    comment, status = find_marker(comments, trusted_logins)
+    if status not in ("done", "applying"):
         return False
-    outcome = MARKER_RE.match(comment["body"]).group(2)  # type: ignore[index, union-attr]
+    needs_promotion = status == "applying"
+    needs_pending_removal = labels["pending"] in have
+    if not needs_promotion and not needs_pending_removal:
+        return False
+    body = comment["body"]  # type: ignore[index]
+    _, outcome, _ = parse_marker(body)
     if outcome not in OUTCOMES or have & outcome_labels(labels) != {labels[outcome]}:
         return False
-    gh.remove_label(number, labels["pending"])
+    if needs_promotion:
+        header_end = body.index(" -->") + len(" -->")
+        finalised = f"<!-- agent-triage status=done outcome={outcome} -->" + body[header_end:]
+        gh.update_comment(comment["id"], finalised)  # type: ignore[index]
+    if needs_pending_removal:
+        gh.remove_label(number, labels["pending"])
     return True
 
 
@@ -204,7 +257,14 @@ def sanitise(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def gate(gh: GitHub, number: int, labels: Dict[str, str], run_url: str = "") -> Tuple[bool, str]:
+def gate(
+    gh: GitHub,
+    number: int,
+    labels: Dict[str, str],
+    run_url: str = "",
+    trusted_logins: Optional[Set[str]] = None,
+    comment_on_failure: bool = True,
+) -> Tuple[bool, str]:
     issue = gh.issue(number)
     if "pull_request" in issue:
         return False, f"#{number} is a pull request; triage labels apply to issues only"
@@ -215,26 +275,31 @@ def gate(gh: GitHub, number: int, labels: Dict[str, str], run_url: str = "") -> 
     have = label_names(gh.issue(number))
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins):
             return False, f"#{number} finished an interrupted label change"
         return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-    _, status = find_marker(comments)
+    _, status = find_marker(comments, trusted_logins)
     if status == "done" and labels["pending"] not in have:
         return False, f"#{number} was triaged and its outcome label was removed by a person"
     if labels["pending"] not in have:
         gh.add_labels(number, [labels["pending"]])
         if labels["pending"] not in label_names(gh.issue(number)):
             reason = f"the `{labels['pending']}` label was not applied; create it in the repository (adoption step 4)"
-            record_failure(gh, number, labels, reason, run_url)
+            if comment_on_failure:
+                record_failure(gh, number, labels, reason, run_url, trusted_logins)
             raise LabelNotApplied(reason)
     return True, f"#{number} is pending triage"
 
 
-def build_context(gh: GitHub, number: int) -> Dict[str, Any]:
+def build_context(
+    gh: GitHub,
+    number: int,
+    trusted_logins: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
     """Issue data for the model, redacted so pasted secrets never leave GitHub."""
     issue = gh.issue(number)
     all_comments = gh.comments(number)
-    triage_comment, _ = find_marker(all_comments)
+    triage_comment, _ = find_marker(all_comments, trusted_logins)
     comments: List[Dict[str, Any]] = []
     budget = MAX_COMMENT_CONTEXT_CHARS
     human = [c for c in all_comments if c is not triage_comment]
@@ -331,9 +396,16 @@ def is_issue(gh: GitHub, number: int) -> bool:
         return False
 
 
-def render_done(result: Dict[str, Any], labels: Dict[str, str], playbook: str) -> str:
+def render_done(
+    result: Dict[str, Any],
+    labels: Dict[str, str],
+    playbook: str,
+    status: str = "done",
+    is_new: bool = False,
+) -> str:
+    suffix = " new=1" if status == "applying" and is_new else ""
     lines = [
-        f"<!-- agent-triage status=done outcome={result['outcome']} -->",
+        f"<!-- agent-triage status={status} outcome={result['outcome']}{suffix} -->",
         f"**Automated triage:** `{labels[result['outcome']]}` · type: {result['type']}",
         "",
         result["summary"],
@@ -361,20 +433,41 @@ def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
     ])
 
 
-def upsert_marker(gh: GitHub, number: int, existing: Optional[Dict[str, Any]], body: str) -> None:
+def upsert_marker(
+    gh: GitHub,
+    number: int,
+    existing: Optional[Dict[str, Any]],
+    body: str,
+) -> Optional[Dict[str, Any]]:
     if existing:
         gh.update_comment(existing["id"], body)
-    else:
-        gh.create_comment(number, body)
+        return None
+    return gh.create_comment(number, body)
 
 
-def record_failure(gh: GitHub, number: int, labels: Dict[str, str], reason: str, run_url: str) -> None:
-    marker, _ = find_marker(gh.comments(number))
+def record_failure(
+    gh: GitHub,
+    number: int,
+    labels: Dict[str, str],
+    reason: str,
+    run_url: str,
+    trusted_logins: Optional[Set[str]] = None,
+) -> None:
+    marker, _ = find_marker(gh.comments(number), trusted_logins)
     upsert_marker(gh, number, marker, render_failed(reason, number, labels["pending"], run_url))
 
 
-def apply(gh: GitHub, number: int, labels: Dict[str, str], raw_result: str,
-          triage_job: str, run_url: str, playbook: str) -> int:
+def apply(
+    gh: GitHub,
+    number: int,
+    labels: Dict[str, str],
+    raw_result: str,
+    triage_job: str,
+    run_url: str,
+    playbook: str,
+    trusted_logins: Optional[Set[str]] = None,
+    comment_on_failure: bool = True,
+) -> int:
     issue = gh.issue(number)
     if issue.get("state") != "open":
         print(f"#{number} was closed during this run; leaving it alone.")
@@ -383,18 +476,25 @@ def apply(gh: GitHub, number: int, labels: Dict[str, str], raw_result: str,
     comments = gh.comments(number)
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins):
             print(f"#{number} finished an interrupted label change.")
         else:
             print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
         return 0
-    existing, _ = find_marker(comments)
+    existing, existing_status = find_marker(comments, trusted_logins)
+    existing_is_new = parse_marker(existing.get("body") or "")[2] if existing else False
     try:
         if triage_job != "success":
             raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
         result = validate_result(raw_result, gh, number)
     except ValueError as error:
-        upsert_marker(gh, number, existing, render_failed(str(error), number, labels["pending"], run_url))
+        if comment_on_failure:
+            upsert_marker(gh, number, existing, render_failed(str(error), number, labels["pending"], run_url))
+        elif existing and existing_status == "applying" and existing_is_new:
+            try:
+                gh.delete_comment(existing["id"])
+            except subprocess.CalledProcessError:
+                pass
         if labels["pending"] not in have:
             gh.add_labels(number, [labels["pending"]])
         print(f"::error::Triage of #{number} failed: {error}")
@@ -404,18 +504,44 @@ def apply(gh: GitHub, number: int, labels: Dict[str, str], raw_result: str,
     if decided:
         print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
         return 0
-    upsert_marker(gh, number, existing, render_done(result, labels, playbook))
-    # Outcome before removing pending: a partial failure leaves a decision the gate respects.
-    try:
-        gh.add_labels(number, [labels[result["outcome"]]])
-    except subprocess.CalledProcessError:
-        pass  # The write may have landed before the response was lost; the read below decides.
-    # GitHub also silently drops a label the repository lacks, so only a confirmed label counts.
-    if labels[result["outcome"]] not in label_names(gh.issue(number)):
-        reason = f"the `{labels[result['outcome']]}` label could not be applied; check that it exists"
-        record_failure(gh, number, labels, reason, run_url)
-        print(f"::error::Triage of #{number} failed: {reason}")
-        return 1
+    done_body = render_done(result, labels, playbook)
+    if comment_on_failure:
+        upsert_marker(gh, number, existing, done_body)
+        # Outcome before removing pending: a partial failure leaves a decision the gate respects.
+        try:
+            gh.add_labels(number, [labels[result["outcome"]]])
+        except subprocess.CalledProcessError:
+            pass  # The write may have landed before the response was lost; the read below decides.
+        # GitHub also silently drops a label the repository lacks, so only a confirmed label counts.
+        if labels[result["outcome"]] not in label_names(gh.issue(number)):
+            reason = f"the `{labels[result['outcome']]}` label could not be applied; check that it exists"
+            record_failure(gh, number, labels, reason, run_url, trusted_logins)
+            print(f"::error::Triage of #{number} failed: {reason}")
+            return 1
+    else:
+        # Mark the comment as applying until the outcome label is confirmed, and tag brand-new
+        # comments with new=1 so retries can delete disposable writes without ever deleting a prior comment.
+        is_new_comment = existing is None or existing_is_new
+        applying_body = render_done(result, labels, playbook, status="applying", is_new=is_new_comment)
+        created = upsert_marker(gh, number, existing, applying_body)
+        target_comment_id = existing["id"] if existing else (created["id"] if created and "id" in created else None)
+        try:
+            gh.add_labels(number, [labels[result["outcome"]]])
+        except subprocess.CalledProcessError:
+            pass
+        if labels[result["outcome"]] not in label_names(gh.issue(number)):
+            reason = f"the `{labels[result['outcome']]}` label could not be applied; check that it exists"
+            try:
+                if existing and existing_status != "applying":
+                    gh.update_comment(existing["id"], existing.get("body") or "")
+                elif is_new_comment and target_comment_id is not None:
+                    gh.delete_comment(target_comment_id)
+            except subprocess.CalledProcessError:
+                pass
+            print(f"::error::Triage of #{number} failed: {reason}")
+            return 1
+        if target_comment_id is not None:
+            gh.update_comment(target_comment_id, done_body)
     if labels["pending"] in have:
         gh.remove_label(number, labels["pending"])
     print(f"#{number} triaged as {result['outcome']}.")
@@ -444,15 +570,21 @@ def main(argv: Sequence[str]) -> int:
     if not args.repo or not args.issue:
         parser.error("--repo and --issue are required")
     gh = GitHub(args.repo)
+    env = dict(os.environ)
     try:
-        labels = label_map(dict(os.environ))
+        labels = label_map(env)
     except ValueError as error:
         print(f"::error::{error}")
         return 2
+    trusted_logins = marker_logins(env)
+    comment_on_failure = comment_on_failure_enabled(env)
 
     if args.command == "gate":
         try:
-            run, reason = gate(gh, args.issue, labels, os.environ.get("TRIAGE_RUN_URL", ""))
+            run, reason = gate(
+                gh, args.issue, labels, env.get("TRIAGE_RUN_URL", ""),
+                trusted_logins=trusted_logins, comment_on_failure=comment_on_failure,
+            )
         except (LabelNotApplied, TooManyComments) as error:
             print(f"::error::{error}")
             return 1
@@ -461,14 +593,16 @@ def main(argv: Sequence[str]) -> int:
         return 0
     if args.command == "context":
         with open(args.out, "w", encoding="utf-8") as handle:
-            json.dump(build_context(gh, args.issue), handle, indent=1)
+            json.dump(build_context(gh, args.issue, trusted_logins=trusted_logins), handle, indent=1)
         return 0
     return apply(
         gh, args.issue, labels,
-        raw_result=os.environ.get("TRIAGE_RESULT", ""),
-        triage_job=os.environ.get("TRIAGE_JOB", ""),
-        run_url=os.environ.get("TRIAGE_RUN_URL", ""),
+        raw_result=env.get("TRIAGE_RESULT", ""),
+        triage_job=env.get("TRIAGE_JOB", ""),
+        run_url=env.get("TRIAGE_RUN_URL", ""),
         playbook=args.playbook,
+        trusted_logins=trusted_logins,
+        comment_on_failure=comment_on_failure,
     )
 
 

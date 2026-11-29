@@ -70,9 +70,12 @@ class FakeGitHub:
         self.writes.append(f"remove {number} {label}")
         self.issues[number]["labels"] = [x for x in self.issues[number]["labels"] if x["name"] != label]
 
-    def create_comment(self, number: int, body: str) -> None:
+    def create_comment(self, number: int, body: str) -> Dict[str, Any]:
         self.writes.append(f"comment {number}")
-        self.add_comment(number, body, BOT)
+        comment = {"id": self.next_comment_id, "body": body, "user": {"login": BOT}}
+        self.comment_store[number].append(comment)
+        self.next_comment_id += 1
+        return json.loads(json.dumps(comment))
 
     def update_comment(self, comment_id: int, body: str) -> None:
         self.writes.append(f"update {comment_id}")
@@ -80,6 +83,11 @@ class FakeGitHub:
             for comment in comments:
                 if comment["id"] == comment_id:
                     comment["body"] = body
+
+    def delete_comment(self, comment_id: int) -> None:
+        self.writes.append(f"delete {comment_id}")
+        for number, comments in self.comment_store.items():
+            self.comment_store[number] = [c for c in comments if c["id"] != comment_id]
 
 
 def result(outcome: str = "ready-for-agent", kind: str = "bug", questions: Optional[List[str]] = None,
@@ -619,6 +627,271 @@ class ContextTests(unittest.TestCase):
         gh.add_comment(1, "<!-- agent-triage status=done --> repro: run twice", "reporter")
         bodies = [c["body"] for c in triage.build_context(gh, 1)["issue"]["comments"]]
         self.assertEqual(len(bodies), 1)
+
+
+class LocalRunnerTests(unittest.TestCase):
+    def test_marker_logins_env_parsing(self) -> None:
+        self.assertEqual(triage.marker_logins({}), {BOT.lower()})
+        self.assertEqual(triage.marker_logins({"TRIAGE_MARKER_LOGINS": " , "}), {BOT.lower()})
+        self.assertEqual(
+            triage.marker_logins({"TRIAGE_MARKER_LOGINS": f"{BOT}, Artic0din , "}),
+            {BOT.lower(), "artic0din"},
+        )
+
+    def test_comment_on_failure_env_parsing(self) -> None:
+        self.assertTrue(triage.comment_on_failure_enabled({}))
+        self.assertTrue(triage.comment_on_failure_enabled({"TRIAGE_COMMENT_ON_FAILURE": "1"}))
+        for off in ("0", "false", "False", "no", "OFF"):
+            with self.subTest(value=off):
+                self.assertFalse(triage.comment_on_failure_enabled({"TRIAGE_COMMENT_ON_FAILURE": off}))
+
+    def test_configured_owner_login_is_trusted_case_insensitively_while_strangers_are_not(self) -> None:
+        trusted = triage.marker_logins({"TRIAGE_MARKER_LOGINS": f"{BOT}, artic0din"})
+        gh = FakeGitHub()
+        gh.add_issue(1, ["bug"])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=wontfix -->", "Artic0din")
+        self.assertFalse(triage.gate(gh, 1, LABELS, trusted_logins=trusted)[0])
+
+        gh.add_issue(2, ["needs-triage", "ready-for-agent"])
+        gh.add_comment(2, "<!-- agent-triage status=done outcome=ready-for-agent -->", "ARTIC0DIN")
+        self.assertFalse(triage.gate(gh, 2, LABELS, trusted_logins=trusted)[0])
+        self.assertEqual(gh.labels_of(2), ["ready-for-agent"])
+
+        gh.add_issue(3, [])
+        gh.add_comment(3, "<!-- agent-triage status=done outcome=wontfix -->", "reporter")
+        self.assertTrue(triage.gate(gh, 3, LABELS, trusted_logins=trusted)[0])
+
+    def test_incomplete_maintainer_markers_are_ignored(self) -> None:
+        trusted = {BOT, "Artic0din"}
+        malformed = (
+            "<!-- agent-triage status=done -->\nmaintainer note",
+            "<!-- agent-triage status=done outcome=ready-for-agent\nnot closed",
+            "<!-- agent-triage status=done outcome=unknown -->",
+            "<!-- agent-triage status=weird -->",
+        )
+        for idx, body in enumerate(malformed, 1):
+            with self.subTest(body=body):
+                gh = FakeGitHub()
+                gh.add_issue(idx, [])
+                gh.add_comment(idx, body, "Artic0din")
+                self.assertTrue(triage.gate(gh, idx, LABELS, trusted_logins=trusted)[0])
+                context = triage.build_context(gh, idx, trusted_logins=trusted)
+                self.assertEqual([c["body"] for c in context["issue"]["comments"]], [body])
+
+        gh = FakeGitHub()
+        gh.add_issue(9, ["needs-triage", "ready-for-agent"])
+        gh.add_comment(9, "<!-- agent-triage status=done outcome=ready-for-agent", "Artic0din")
+        self.assertFalse(triage.gate(gh, 9, LABELS, trusted_logins=trusted)[0])
+        self.assertEqual(gh.labels_of(9), ["needs-triage", "ready-for-agent"])
+
+    def test_context_and_apply_recognise_configured_marker_login_case_insensitively(self) -> None:
+        trusted = triage.marker_logins({"TRIAGE_MARKER_LOGINS": f"{BOT}, artic0din"})
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=needs-info -->\nold", "Artic0din")
+        gh.add_comment(1, "extra detail", "reporter")
+        context = triage.build_context(gh, 1, trusted_logins=trusted)
+        self.assertEqual([c["body"] for c in context["issue"]["comments"]], ["extra detail"])
+        self.assertEqual(
+            triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                         trusted_logins=trusted, comment_on_failure=False),
+            0,
+        )
+        self.assertEqual(len(gh.comments(1)), 2)
+        self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=ready-for-agent -->"))
+        self.assertNotIn("comment 1", gh.writes)
+
+    def test_no_failure_comment_in_gate_on_missing_pending_label(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"bug"}
+        gh.add_issue(1, [])
+        with self.assertRaises(triage.LabelNotApplied):
+            triage.gate(gh, 1, LABELS, comment_on_failure=False)
+        self.assertEqual(gh.comments(1), [])
+
+    def test_no_failure_comment_in_apply_on_invalid_result(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, [])
+        self.assertEqual(
+            triage.apply(gh, 1, LABELS, "not json", "success", "", "the global playbook", comment_on_failure=False),
+            1,
+        )
+        self.assertEqual(gh.labels_of(1), ["needs-triage"])
+        self.assertEqual(gh.comments(1), [])
+
+    def test_no_failure_comment_rolls_back_new_done_comment_when_label_fails(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage"}
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(
+            triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                         comment_on_failure=False),
+            1,
+        )
+        self.assertEqual(gh.labels_of(1), ["needs-triage"])
+        self.assertEqual(gh.comments(1), [])
+
+    def test_no_failure_comment_restores_prior_marker_when_label_fails(self) -> None:
+        trusted = {BOT, "Artic0din"}
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage"}
+        gh.add_issue(1, ["needs-triage"])
+        original = "<!-- agent-triage status=done outcome=needs-info -->\nprevious triage"
+        gh.add_comment(1, original, "Artic0din")
+        self.assertEqual(
+            triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                         trusted_logins=trusted, comment_on_failure=False),
+            1,
+        )
+        self.assertEqual(gh.labels_of(1), ["needs-triage"])
+        self.assertEqual(len(gh.comments(1)), 1)
+        self.assertEqual(gh.comments(1)[0]["body"], original)
+
+    def test_failed_delete_rollback_stays_distinguishable_and_recovers_on_retry(self) -> None:
+        for next_mode in ("still-missing-label", "invalid-result", "succeeds"):
+            with self.subTest(next_mode=next_mode):
+                gh = FakeGitHub()
+                gh.repo_labels = {"needs-triage"}
+                gh.add_issue(1, [])
+                real_delete = gh.delete_comment
+
+                def fail_delete(comment_id: int) -> None:
+                    raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+                gh.delete_comment = fail_delete  # type: ignore[method-assign]
+                self.assertEqual(
+                    triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                 comment_on_failure=False),
+                    1,
+                )
+                self.assertEqual(len(gh.comments(1)), 1)
+                self.assertTrue(
+                    gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=applying outcome=ready-for-agent new=1 -->")
+                )
+                # Even without needs-triage, an applying comment never fools gate into skipping.
+                self.assertTrue(triage.gate(gh, 1, LABELS, comment_on_failure=False)[0])
+                gh.delete_comment = real_delete  # type: ignore[method-assign]
+
+                if next_mode == "still-missing-label":
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                     comment_on_failure=False),
+                        1,
+                    )
+                    self.assertEqual(gh.comments(1), [])
+                elif next_mode == "invalid-result":
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, "bad", "success", "", "the global playbook",
+                                     comment_on_failure=False),
+                        1,
+                    )
+                    self.assertEqual(gh.comments(1), [])
+                else:
+                    gh.repo_labels = None
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                     comment_on_failure=False),
+                        0,
+                    )
+                    self.assertEqual(gh.labels_of(1), ["ready-for-agent"])
+                    self.assertEqual(len(gh.comments(1)), 1)
+                    self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=ready-for-agent -->"))
+
+    def test_failed_restore_rollback_preserves_existing_comment_id_across_retries(self) -> None:
+        trusted = {BOT, "Artic0din"}
+        for next_mode in ("still-missing-label", "invalid-result", "succeeds"):
+            with self.subTest(next_mode=next_mode):
+                gh = FakeGitHub()
+                gh.repo_labels = {"needs-triage"}
+                gh.add_issue(1, ["needs-triage"])
+                gh.add_comment(1, "<!-- agent-triage status=done outcome=needs-info -->\nold", "Artic0din")
+                original_id = gh.comments(1)[0]["id"]
+                real_update = gh.update_comment
+                calls = {"n": 0}
+
+                def fail_second_update(comment_id: int, body: str) -> None:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise subprocess.CalledProcessError(1, ["gh", "api"])
+                    real_update(comment_id, body)
+
+                gh.update_comment = fail_second_update  # type: ignore[method-assign]
+                self.assertEqual(
+                    triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                 trusted_logins=trusted, comment_on_failure=False),
+                    1,
+                )
+                self.assertTrue(
+                    gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=applying outcome=ready-for-agent -->")
+                )
+                gh.update_comment = real_update  # type: ignore[method-assign]
+
+                if next_mode == "still-missing-label":
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                     trusted_logins=trusted, comment_on_failure=False),
+                        1,
+                    )
+                    self.assertEqual([c["id"] for c in gh.comments(1)], [original_id])
+                    self.assertTrue(
+                        gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=applying outcome=ready-for-agent -->")
+                    )
+                elif next_mode == "invalid-result":
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, "bad", "success", "", "the global playbook",
+                                     trusted_logins=trusted, comment_on_failure=False),
+                        1,
+                    )
+                    self.assertEqual([c["id"] for c in gh.comments(1)], [original_id])
+                    self.assertTrue(
+                        gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=applying outcome=ready-for-agent -->")
+                    )
+                else:
+                    gh.repo_labels = None
+                    self.assertEqual(
+                        triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                     trusted_logins=trusted, comment_on_failure=False),
+                        0,
+                    )
+                    self.assertEqual(gh.labels_of(1), ["ready-for-agent"])
+                    self.assertEqual([c["id"] for c in gh.comments(1)], [original_id])
+                    self.assertTrue(
+                        gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=ready-for-agent -->")
+                    )
+
+    def test_interrupted_promotion_from_applying_finishes_with_or_without_pending_label(self) -> None:
+        for retry in ("gate", "apply"):
+            for initial_labels in (["needs-triage"], []):
+                with self.subTest(retry=retry, initial_labels=initial_labels):
+                    gh = FakeGitHub()
+                    gh.add_issue(1, list(initial_labels))
+                    real_update = gh.update_comment
+
+                    def fail_promotion(comment_id: int, body: str) -> None:
+                        raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+                    gh.update_comment = fail_promotion  # type: ignore[method-assign]
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                     comment_on_failure=False)
+                    self.assertTrue(
+                        gh.comments(1)[0]["body"].startswith(
+                            "<!-- agent-triage status=applying outcome=ready-for-agent new=1 -->"
+                        )
+                    )
+                    gh.update_comment = real_update  # type: ignore[method-assign]
+                    if retry == "gate":
+                        self.assertFalse(triage.gate(gh, 1, LABELS, comment_on_failure=False)[0])
+                    else:
+                        self.assertEqual(
+                            triage.apply(gh, 1, LABELS, result("ready-for-agent"), "success", "", "the global playbook",
+                                         comment_on_failure=False),
+                            0,
+                        )
+                    self.assertEqual(gh.labels_of(1), ["ready-for-agent"])
+                    self.assertTrue(
+                        gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=ready-for-agent -->")
+                    )
 
 
 if __name__ == "__main__":

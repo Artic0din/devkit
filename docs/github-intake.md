@@ -68,21 +68,29 @@ flowchart LR
   pending --> agent[Claude reads the issue, recent issues and the repo]
   agent --> apply{Valid result?}
   apply -- yes --> done[One comment + outcome label, needs-triage removed]
-  apply -- no --> failed[One failure comment, needs-triage kept, run fails]
+  apply -- no --> failed[Needs-triage kept, run fails; Actions posts failure comment]
 ```
 
 The agent job has read-only permissions and no shell, write, or network tools.
 It returns a structured result, and [`scripts/issue-triage.py`](../scripts/issue-triage.py) validates it and makes every write.
 
-- **Idempotent:** each issue has at most one triage comment, found by a hidden marker from `github-actions[bot]` and updated in place.
+- **Idempotent:** each issue has at most one triage comment, found by a hidden marker from a trusted login (`github-actions[bot]` by default, or comma-separated logins in `TRIAGE_MARKER_LOGINS`, matched case-insensitively) and updated in place.
   Runs for the same issue are serialised, and an issue that already has a decision label is skipped.
 - **Human decisions win:** if a person sets a decision label before or during a run, nothing is overwritten.
   To re-triage, remove the decision label, add `needs-triage`, and run the workflow manually.
-- **No false success:** a missing secret or label, agent failure, or invalid result leaves `needs-triage`, posts a failure comment with the run link, and fails the run.
+- **No false success:** a missing secret or label, agent failure, or invalid result leaves `needs-triage` and fails the run.
+  In GitHub Actions, it posts a failure comment with the run link; local runners can set `TRIAGE_COMMENT_ON_FAILURE=0` to keep failure diagnostics in the local orchestrator instead of commenting on GitHub.
+  When failure comments are disabled, the comment is written with `status=applying` until the outcome label is confirmed and then promoted to `status=done`; if the label write fails, the script attempts to roll back the comment, and if rollback also fails, the `status=applying` marker lets subsequent retries recognise and clean up or finish the incomplete write rather than treating it as a completed decision.
   Retry by re-running the failed jobs or running the workflow manually with the issue number.
   If a GitHub write itself fails, the run fails; a retry finishes a half-applied label change without overriding a different human decision.
 - **Untrusted input:** issue text is redacted before it reaches the model and is passed as data, with older comments dropped past a size budget; agent text is redacted, stripped of HTML, images, and hidden markers, and has `@` mentions neutralised before posting.
 - **No side effects:** triage never closes issues, opens issues or PRs, or edits code.
+
+### Local T3 workflow runner
+
+For owned repositories, local T3 Code workflows (`~/.t3/workflows/issue-triage.ts`) can drive [`scripts/issue-triage.py`](../scripts/issue-triage.py) directly instead of running GitHub Actions.
+Each local run isolates the read-only investigator inside a clean `git archive` snapshot of the default branch (omitting `.git/` and ignored local secret files), passes `TRIAGE_MARKER_LOGINS` to include the maintainer login alongside `github-actions[bot]`, and sets `TRIAGE_COMMENT_ON_FAILURE=0` so failures pause inside T3 Workflows without posting failure comments to GitHub.
+Do not enable both the GitHub Actions workflow and the local T3 workflow for the same repository.
 
 Duplicate detection compares the 300 most recent issues; older duplicates need a person.
 An issue with more than 3,000 comments fails the gate with a message asking for manual triage.
