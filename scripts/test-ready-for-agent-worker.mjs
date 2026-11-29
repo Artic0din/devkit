@@ -491,6 +491,7 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
     /repos\[1\]\.repo duplicates "example-owner\/example"/
   );
   bad((c) => (c.repos[0].localPath = "~/Projects/O'Brien"), /repos\[0\]\.localPath must not contain quotes/);
+  bad((c) => (c.repos[0].localPath = "Projects/example"), /repos\[0\]\.localPath must be absolute or start with ~\//);
   bad((c) => (c.repos[0].localPath = "~/Projects/$(rm -rf x)"), /repos\[0\]\.localPath must not contain quotes/);
   bad((c) => (c.repos[0].requiredTools = ["gh; rm -rf x"]), /repos\[0\]\.requiredTools must be plain command names/);
   // Spaces stay legal: the path is double-quoted inside the preflight command.

@@ -205,6 +205,8 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
     repoSlugs.add(repo);
     // Both values are interpolated into the quoted host preflight shell command.
     const localPath = expandHome(readString(r, "localPath", where));
+    // Absolute only: a relative path would depend on the remote shell's cwd and CDPATH.
+    if (!path.isAbsolute(localPath)) invalidConfig(`${where}.localPath`, "must be absolute or start with ~/");
     if (/['"\\$`\r\n]/.test(localPath)) {
       invalidConfig(`${where}.localPath`, "must not contain quotes, backslashes, $, backticks or newlines");
     }
@@ -2146,6 +2148,7 @@ function buildQuotaFallbackBrief(
     `6. Capture the created comment's GraphQL \`node_id\` from the \`gh api\` JSON output and return \`{ passed, environmentBlocked, headSha, coveredChecks, commentId, summary }\`.`,
     `7. If any check actually failed locally, return \`passed: false\`, \`environmentBlocked: false\`, with exact failure details (do NOT post a passing evidence comment).`,
     `8. If a check could not run because of this environment rather than the code (missing tool, service, credentials or network), return \`passed: false\`, \`environmentBlocked: true\`, and say what is missing; do not change code.`,
+    `   A confirmed code failure in any check wins: return \`environmentBlocked: false\` with that failure, and list the checks that could not run in \`summary\`.`,
   ].join("\n");
 }
 
