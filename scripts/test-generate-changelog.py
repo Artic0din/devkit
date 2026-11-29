@@ -650,27 +650,25 @@ class CheckPrReleaseNotesTest(unittest.TestCase):
         self.assertEqual(1, len(discarded))
         self.assertIn("discarded", discarded[0])
         # Single-commit PR whose PR title and commit headline imply different SemVer bumps or categories.
-        self.assertTrue(
-            changelog.check_pr_release_notes(
-                "feat(fleet): add skew report",
-                pr_body("## Release Notes\n\n### New\n\n- See version skew across hosts."),
-                commits=[Commit("fix(fleet): add skew report")],
-            )
+        drift_mismatch = changelog.check_pr_release_notes(
+            "feat(fleet): add skew report",
+            pr_body("## Release Notes\n\n### Fixed\n\n- Report version skew accurately."),
+            commits=[Commit("fix(fleet): add skew report")],
         )
-        self.assertTrue(
-            changelog.check_pr_release_notes(
-                "perf(ci): cache bundle check",
-                "",
-                commits=[Commit("fix(ci): cache bundle check")],
-            )
+        self.assertEqual(1, len(drift_mismatch))
+        self.assertIn("Single-commit PRs squash with the commit headline", drift_mismatch[0])
+        perf_vs_fix = changelog.check_pr_release_notes(
+            "perf(ci): cache bundle check",
+            "",
+            commits=[Commit("fix(ci): cache bundle check")],
         )
-        self.assertTrue(
-            changelog.check_pr_release_notes(
-                "chore(repo): tidy",
-                "",
-                commits=[Commit("feat(fleet): add skew report")],
-            )
+        self.assertTrue(any("Single-commit PRs squash with the commit headline" in err for err in perf_vs_fix))
+        chore_vs_feat = changelog.check_pr_release_notes(
+            "chore(repo): tidy",
+            "",
+            commits=[Commit("feat(fleet): add skew report")],
         )
+        self.assertTrue(any("Single-commit PRs squash with the commit headline" in err for err in chore_vs_feat))
         # Equivalent non-releasing or patch types with identical release effects remain allowed.
         self.assertEqual(
             [],
@@ -1339,6 +1337,7 @@ class ReleaseWorkflowPrepareTest(unittest.TestCase):
         prepare_block = extract_job_block(workflow_text, "prepare")
         self.version_script = extract_step_run(prepare_block, "Choose the version")
         self.from_script = extract_step_run(prepare_block, "Resolve the first release's starting commit")
+        self.ancestry_script = extract_step_run(prepare_block, "Verify target commit is on main")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1412,33 +1411,58 @@ class ReleaseWorkflowPrepareTest(unittest.TestCase):
         run, outputs, summary = self.choose("workflow_run")
         self.assertEqual(0, run.returncode, run.stderr)
         self.assertEqual("false", outputs["should_release"])
+        self.assertEqual("false", outputs["has_published"])
         self.assertEqual("", outputs["previous_tag"])
         self.assertEqual("true", outputs["bootstrap"])
-        self.assertIn("v0.13.0", summary)
         self.assertIn("`from_ref`", summary)
 
         run, outputs, _ = self.choose("workflow_dispatch")
         self.assertEqual(1, run.returncode)
         self.assertIn("Set version (for example 0.13.0) and from_ref", run.stdout)
-        self.assertEqual({}, outputs)
+        self.assertEqual({"has_published": "false"}, outputs)
 
         run, outputs, _ = self.choose("workflow_dispatch", "0.13.0")
         self.assertEqual(1, run.returncode)
         self.assertIn("Set from_ref", run.stdout)
-        self.assertEqual({}, outputs)
+        self.assertEqual({"has_published": "false"}, outputs)
 
         run, outputs, summary = self.choose("workflow_dispatch", "0.13.0", self.base)
         self.assertEqual(0, run.returncode, run.stderr)
         self.assertEqual(
-            {"should_release": "true", "version": "0.13.0", "tag": "v0.13.0", "previous_tag": "", "bump": "explicit"}, outputs
+            {
+                "has_published": "false",
+                "should_release": "true",
+                "version": "0.13.0",
+                "tag": "v0.13.0",
+                "previous_tag": "",
+                "bump": "explicit",
+            },
+            outputs,
         )
         self.assertEqual("", summary)
+
+        # An unpublished RC tag must not bypass the first-release gate.
+        self.git("tag", "v0.13.0-rc.1", self.base)
+        run, outputs, _ = self.choose("workflow_run")
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertEqual("false", outputs["has_published"])
+        self.assertEqual("false", outputs["should_release"])
+        self.assertEqual("true", outputs["bootstrap"])
+        self.git("tag", "-d", "v0.13.0-rc.1")
 
         self.git("tag", "v0.13.0", self.target)
         run, outputs, _ = self.choose("workflow_dispatch", "", self.base)
         self.assertEqual(0, run.returncode, run.stderr)
         self.assertEqual(
-            {"should_release": "true", "version": "0.13.0", "tag": "v0.13.0", "previous_tag": "", "bump": "recover"}, outputs
+            {
+                "has_published": "false",
+                "should_release": "true",
+                "version": "0.13.0",
+                "tag": "v0.13.0",
+                "previous_tag": "",
+                "bump": "recover",
+            },
+            outputs,
         )
 
     def test_automatic_runs_release_after_the_baseline(self):
@@ -1449,11 +1473,21 @@ class ReleaseWorkflowPrepareTest(unittest.TestCase):
         run, outputs, _ = self.choose("workflow_run")
         self.assertEqual(0, run.returncode, run.stderr)
         self.assertEqual(
-            {"should_release": "true", "version": "0.13.1", "tag": "v0.13.1", "previous_tag": "v0.13.0", "bump": "patch"}, outputs
+            {
+                "has_published": "true",
+                "should_release": "true",
+                "version": "0.13.1",
+                "tag": "v0.13.1",
+                "previous_tag": "v0.13.0",
+                "bump": "patch",
+            },
+            outputs,
         )
 
     def test_from_ref_resolves_only_before_the_first_release(self):
-        resolve = lambda ref, previous="": self.step(self.from_script, FROM_REF=ref, PREVIOUS_TAG=previous, TARGET_SHA=self.target)
+        resolve = lambda ref, has_published="false": self.step(
+            self.from_script, FROM_REF=ref, HAS_PUBLISHED=has_published, TARGET_SHA=self.target
+        )
         run, outputs, _ = resolve(self.base[:12])
         self.assertEqual(0, run.returncode, run.stderr)
         self.assertEqual({"from_sha": self.base}, outputs)
@@ -1461,17 +1495,32 @@ class ReleaseWorkflowPrepareTest(unittest.TestCase):
         self.git("checkout", "--quiet", "-b", "side", self.base)
         self.git("commit", "--quiet", "--allow-empty", "-m", "chore: side branch")
         side = self.git("rev-parse", "HEAD")
-        for ref, previous, message in (
-            (self.base, "v0.13.0", "only valid before the first published release"),
-            (self.target, "", "is the commit being released"),
-            (side, "", "is not an ancestor"),
-            ("no-such-ref", "", "is not a commit or tag"),
+        for ref, has_published, message in (
+            (self.base, "true", "only valid before the first published release"),
+            (self.target, "false", "is the commit being released"),
+            (side, "false", "is not an ancestor"),
+            ("no-such-ref", "false", "is not a commit or tag"),
         ):
-            with self.subTest(ref=ref, previous=previous):
-                run, outputs, _ = resolve(ref, previous)
+            with self.subTest(ref=ref, has_published=has_published):
+                run, outputs, _ = resolve(ref, has_published)
                 self.assertEqual(1, run.returncode)
                 self.assertIn(message, run.stdout)
                 self.assertEqual({}, outputs)
+
+    def test_target_must_be_ancestor_of_origin_main(self):
+        origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", "--initial-branch=main", str(origin)], env=self.env, check=True)
+        self.git("remote", "add", "origin", str(origin))
+        self.git("push", "--quiet", "origin", "main")
+        run, _, _ = self.step(self.ancestry_script, GH_TOKEN="stub", TARGET_SHA=self.target)
+        self.assertEqual(0, run.returncode, run.stderr)
+
+        self.git("checkout", "--quiet", "-b", "rewritten", self.base)
+        self.git("commit", "--quiet", "--allow-empty", "-m", "feat(release): detached commit")
+        detached = self.git("rev-parse", "HEAD")
+        run, _, _ = self.step(self.ancestry_script, GH_TOKEN="stub", TARGET_SHA=detached)
+        self.assertEqual(1, run.returncode)
+        self.assertIn("no longer on main", run.stdout)
 
 
 if __name__ == "__main__":
