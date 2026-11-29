@@ -144,7 +144,7 @@ A close, a reopen, a changed decision, category, or `needs-triage` label, anothe
    An issue the default branch already lists opens no PR.
    The branch is keyed to the issue, so a later investigation that names the concept differently reuses the same PR.
    An open or merged PR is reused as it is, and triage never commits to it.
-   This issue's own run listed the issue before opening the PR, so an open PR whose record no longer lists it was edited by a person: the triage fails and keeps `needs-triage`, making no write to the PR, its branch, or the issue's labels.
+   This issue's own run listed the issue before opening the PR, so an open PR whose record no longer lists it, or that deletes the record, was edited by a person: the triage fails and keeps `needs-triage`, making no write to the PR, its branch, or the issue's labels.
    Like any failed triage, it posts a failure comment unless `TRIAGE_COMMENT_ON_FAILURE=0`, which the local T3 workflow sets.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
    A branch that never got a PR is an interrupted run's, and is reused, gaining the record only if it lacks it, while its one change from the default branch is this record in commits this script made.

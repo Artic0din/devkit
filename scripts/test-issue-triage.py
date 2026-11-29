@@ -171,8 +171,9 @@ class FakeGitHub:
 
     def pull_files(self, number: int) -> List[str]:
         pull = next(p for p in self.pulls if p["number"] == number)
-        head = self.branches.get(pull["head"], {})
-        return sorted(path for path, content in head.items() if self.branches["main"].get(path) != content) \
+        head, main = self.branches.get(pull["head"], {}), self.branches["main"]
+        # GitHub lists a file the pull request deletes too.
+        return sorted(path for path in set(head) | set(main) if head.get(path) != main.get(path)) \
             if pull["merged_at"] is None else pull["merged_files"]
 
     def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
@@ -1390,6 +1391,28 @@ class SkillFormatTests(unittest.TestCase):
         self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put "))])
         self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
         self.assertEqual(len(gh.pulls), 1)
+
+    def stops_without_writes(self, gh: FakeGitHub, message: str) -> None:
+        """The next apply fails with `message` and writes nothing: no branch, label, comment, or close."""
+        branch_before = dict(gh.branches[OOS_BRANCH])
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual(out.getvalue(), f"::error::Triage of #1 failed: {message}\n")
+        self.assertEqual((gh.writes[writes_before:], gh.branches[OOS_BRANCH]), ([], branch_before))
+        self.assertEqual((gh.labels_of(1), gh.comments(1), gh.issues[1]["state"]), (["needs-triage"], [], "open"))
+
+    def test_an_open_pull_request_that_deletes_the_record_stops_triage(self) -> None:
+        # Review 8: the files API lists a deleted record, whose missing file skipped the check for a person's edit.
+        gh = skill_issue()
+        gh.branches["main"][OOS_PATH] = OOS_CONTENT.replace("- #1: Dark mode\n", "- #9: other\n")
+        gh.repo_labels = {"needs-triage", "bug", "enhancement"}
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        gh.repo_labels = None
+        del gh.branches[OOS_BRANCH][OOS_PATH]
+        self.assertEqual(gh.pull_files(50), [OOS_PATH])
+        self.stops_without_writes(gh, "https://github.com/o/r/pull/50 no longer lists #1; a person edited it")
 
     def test_merged_pull_request_is_reused_without_branch_writes(self) -> None:
         gh = self.first_run_opens_the_pull_request_but_fails()

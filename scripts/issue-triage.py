@@ -1293,10 +1293,9 @@ def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, A
         else:
             # Reused as it stands: a person may be reviewing or editing it, or has already merged it.
             path = proposed_record(gh, pull)
-            current = gh.file_on_branch(path, branch) if pull.get("state") == "open" else None
-            # This issue's own run listed it before opening the pull request, so a record without it now is
-            # a person's edit, and putting the line back would undo their decision.
-            if current is not None and not listed(current):
+            # This issue's own run listed it before opening the pull request, so a record without it now, or
+            # none at all, is a person's edit, and putting the line back would undo their decision.
+            if pull.get("state") == "open" and not listed(gh.file_on_branch(path, branch)):
                 raise ValueError(f"{pull['html_url']} no longer lists #{number}; a person edited it")
     except subprocess.CalledProcessError as error:
         detail = log_text(error.stderr or "") or f"gh exited with status {error.returncode}"
