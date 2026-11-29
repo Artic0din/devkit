@@ -1515,6 +1515,12 @@ class ReleaseWorkflowPrepareTest(unittest.TestCase):
         run, _, _ = self.step(self.ancestry_script, GH_TOKEN="stub", TARGET_SHA=self.target)
         self.assertEqual(0, run.returncode, run.stderr)
 
+        # Older green commits remain eligible after main advances.
+        self.git("commit", "--quiet", "--allow-empty", "-m", "chore: advance main")
+        self.git("push", "--quiet", "origin", "main")
+        run, _, _ = self.step(self.ancestry_script, GH_TOKEN="stub", TARGET_SHA=self.target)
+        self.assertEqual(0, run.returncode, run.stderr)
+
         self.git("checkout", "--quiet", "-b", "rewritten", self.base)
         self.git("commit", "--quiet", "--allow-empty", "-m", "feat(release): detached commit")
         detached = self.git("rev-parse", "HEAD")

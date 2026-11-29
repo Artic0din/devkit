@@ -183,6 +183,18 @@ All notable changes to this project are documented in this file.
 
 ## [Earlier changes]
 
+- Route intentional Team restarts through one coordinator session on Stable, preserving explicit deployment approval and holding restarts while the coordinator is unidentified or unavailable.
+
+- Require Peter's explicit approval for each Team server deployment and keep automatic deployment disabled, preserving scoped incident repair without an automatic follow-up upgrade.
+
+- Correct the OpenClaw deployment account to `services@openclaw.org`.
+
+- Corrected browser relay timeout recovery to persist canonical controls, distinguish per-step and total startup deadlines, require HTTP base URLs for explicit overrides, explain the 0.13.10 discovery fallback, and verify saved relay-only policy across daemon respawns.
+
+- Pin macOS release credential runners to system Bash so the shared tmux server's PATH cannot select an incompatible shell.
+
+- Fixed false macOS signing-canary failures on long signature reports while preserving Apple trust and Developer ID authority checks.
+
 - Run the Codex direct-route preflight regression suite in CI with a clean environment and temporary HOME, covering private-home auth delivery and secret-safe failures without live credentials.
 
 - Make Codex Keychain helper guidance independent of private reviewer HOME paths and add a secret-safe `--private-home` delivery diagnostic without changing reviewer isolation or provider selection.

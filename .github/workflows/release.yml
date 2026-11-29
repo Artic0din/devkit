@@ -167,8 +167,8 @@ jobs:
                 echo "No release for ${TARGET_SHA::9}: DevKit has no published release yet."
                 echo
                 echo "Cut the initial release once with **Run workflow** on main, setting"
-                echo "\`version\` and \`from_ref\` to the last commit already covered by"
-                echo "\`## [Earlier changes]\` in CHANGELOG.md. Later releases run automatically. See docs/RELEASING.md."
+                echo "\`version\` and setting \`from_ref\` to the last commit already covered by"
+                echo "CHANGELOG.md. Later releases run automatically. See docs/RELEASING.md."
               } >> "${GITHUB_STEP_SUMMARY}"
               echo "bootstrap=true" >> "${GITHUB_OUTPUT}"
             elif [[ "${EVENT}" == "workflow_dispatch" ]]; then
@@ -177,7 +177,7 @@ jobs:
                 exit 1
               fi
               if [[ -z "${FROM_REF}" ]]; then
-                echo "::error::DevKit has no published release yet. Set from_ref to the last commit already covered by [Earlier changes] in CHANGELOG.md."
+                echo "::error::DevKit has no published release yet. Set from_ref to the last commit already covered by CHANGELOG.md."
                 exit 1
               fi
             fi
