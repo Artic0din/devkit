@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("issue_triage", Path(__file__).with_name("issue-triage.py"))
 assert SPEC and SPEC.loader
@@ -892,6 +895,45 @@ class LocalRunnerTests(unittest.TestCase):
                     self.assertTrue(
                         gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=ready-for-agent -->")
                     )
+
+    def test_main_forwards_marker_logins_and_comment_on_failure_env(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"bug"}
+        gh.add_issue(1, ["bug"])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=wontfix -->", "Artic0din")
+        gh.add_issue(2, [])
+        gh.add_issue(3, ["needs-triage"])
+        gh.add_comment(3, "<!-- agent-triage status=done outcome=needs-info -->\nold", "Artic0din")
+        gh.add_comment(3, "extra detail", "reporter")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "github-output.txt")
+            ctx_path = os.path.join(tmp, "context.json")
+            base_env = {
+                "TRIAGE_MARKER_LOGINS": f"{BOT}, artic0din",
+                "TRIAGE_COMMENT_ON_FAILURE": "0",
+                "GITHUB_OUTPUT": out_path,
+            }
+            with mock.patch.object(triage, "GitHub", return_value=gh):
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    # Issue #1: trusted Artic0din done marker with pending absent skips cleanly.
+                    self.assertEqual(triage.main(["gate", "--repo", "o/r", "--issue", "1"]), 0)
+                    self.assertIn("run=false", Path(out_path).read_text(encoding="utf-8"))
+
+                    # Issue #2: missing pending label fails without posting a GitHub failure comment.
+                    self.assertEqual(triage.main(["gate", "--repo", "o/r", "--issue", "2"]), 1)
+                    self.assertEqual(gh.comments(2), [])
+
+                    # Issue #3: context excludes Artic0din marker comment, and invalid apply leaves no failure comment.
+                    self.assertEqual(triage.main(["context", "--repo", "o/r", "--issue", "3", "--out", ctx_path]), 0)
+                    ctx = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
+                    self.assertEqual([c["body"] for c in ctx["issue"]["comments"]], ["extra detail"])
+
+                apply_env = {**base_env, "TRIAGE_JOB": "success", "TRIAGE_RESULT": "not json"}
+                with mock.patch.dict(os.environ, apply_env, clear=False):
+                    self.assertEqual(triage.main(["apply", "--repo", "o/r", "--issue", "3"]), 1)
+                    self.assertEqual(len(gh.comments(3)), 2)
+                    self.assertNotIn("status=failed", gh.comments(3)[0]["body"])
 
 
 if __name__ == "__main__":
