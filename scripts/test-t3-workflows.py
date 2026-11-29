@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 from pathlib import Path
@@ -166,8 +168,9 @@ class T3WorkflowDefinitionsTest(unittest.TestCase):
         for f in files:
             text = f.read_text(encoding="utf-8")
             for pattern, label in forbidden_patterns:
-                self.assertIsNone(
-                    re.search(pattern, text),
+                # Boolean only: a failure message must never echo the matched secret.
+                self.assertFalse(
+                    re.search(pattern, text) is not None,
                     f"{f.relative_to(REPO_ROOT)} contains forbidden {label}",
                 )
 
@@ -312,6 +315,7 @@ const treeOf = (repoPath) => {
 };
 helpers.plainTree = treeOf(process.env.PLAIN_TREE_REPO);
 helpers.execTree = treeOf(process.env.EXEC_TREE_REPO);
+helpers.deletePy = modules["dockhand-git-deploy"].buildDeletePy(process.env.DELETE_ROOT, ".deployed-sha");
 helpers.bashArray = modules["silo-contract-sync"].parseBashArray(
   'X=1\nSELECTED=(\n  # comment\n  one "two" \'three\'\n  four # trailing\n)\n',
   "SELECTED"
@@ -369,6 +373,8 @@ console.log(
             exec_repo = make_git_repo(Path(tmp) / "exec", {"run.sh": ("#!/bin/sh\n", 0o755)})
             env["PLAIN_TREE_REPO"] = str(plain_repo)
             env["EXEC_TREE_REPO"] = str(exec_repo)
+            delete_root = Path(tmp) / "delete-root"
+            env["DELETE_ROOT"] = str(delete_root)
 
             res = subprocess.run(
                 [runner, str(harness_path), *wf_files],
@@ -399,6 +405,17 @@ console.log(
             # Executable modes cannot be reproduced by the writers, so they are rejected up front.
             self.assertIn("Unsupported Git entry run.sh (mode 100755", helpers["execTree"]["error"])
             self.assertEqual(helpers["bashArray"], ["one", "two", "three", "four"])
+
+            # Delete script: an emptied directory goes even with a leftover cache; a live directory keeps its cache.
+            for rel in ("foo/__init__.py", "foo/__pycache__/x.pyc", "bar/a.py", "bar/b.py", "bar/__pycache__/a.pyc"):
+                (delete_root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (delete_root / rel).write_text("", encoding="utf-8")
+            paths_arg = base64.b64encode(gzip.compress(json.dumps({"paths": ["foo/__init__.py", "bar/b.py"]}).encode())).decode()
+            deleted = subprocess.run(["python3", "-c", helpers["deletePy"], paths_arg], capture_output=True, text=True, check=False)
+            self.assertEqual(deleted.returncode, 0, deleted.stderr)
+            self.assertFalse((delete_root / "foo").exists())
+            self.assertTrue((delete_root / "bar" / "__pycache__" / "a.pyc").exists())
+            self.assertFalse((delete_root / "bar" / "b.py").exists())
 
             for manual_name in ("dockhand-git-deploy", "silo-contract-sync"):
                 self.assertTrue(payload["results"][manual_name]["threw"], manual_name)

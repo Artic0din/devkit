@@ -39,6 +39,8 @@ Polls a Git remote branch every 15 minutes (`dockhand-git-deploy-poll`) and depl
 Every tracked entry in the target commit must be a regular `100644` file.
 An executable, symlink, or submodule anywhere in the tree aborts the deploy before any file is written.
 
+The idle check treats every process except PID 1 as active work, so the target's application must run as PID 1 (no separate init or supervisor process).
+
 Example `~/.t3/workflows/.config/dockhand-git-deploy.json`:
 
 ```json

@@ -26,6 +26,7 @@ const MAX_BATCH_B64_BYTES = 40_000;
 const MAX_CHUNK_RAW_BYTES = 24_000;
 const MAX_IDLE_WAIT_ATTEMPTS = 36;
 const STARTUP_LOG_WAIT_ATTEMPTS = 20;
+const START_ATTEMPTS = 3;
 
 interface ServiceImportProbeConfig {
   module: string;
@@ -655,13 +656,27 @@ async function applyChunkedLargeFile(
   return calls;
 }
 
-async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly string[]): Promise<void> {
-  if (relPaths.length === 0) return;
-  const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ paths: relPaths }), "utf8")).toString("base64");
-  const py = [
+// Retries only `docker start`: a stopped target must not stay down because of one transient failure.
+async function startTargetContainer(cfg: DockhandDeployConfig): Promise<void> {
+  let lastError = "";
+  for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
+    try {
+      const res = await dockhandExec(cfg, cfg.dockhandContainer, ["timeout", "30", "docker", "start", cfg.targetContainer]);
+      if (res.exitCode === 0) return;
+      lastError = `exit ${res.exitCode}: ${res.stderr.slice(0, 400)}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < START_ATTEMPTS) await new Promise((r) => setTimeout(r, 10_000));
+  }
+  throw new Error(`docker start failed after ${START_ATTEMPTS} attempts (${lastError})`);
+}
+
+function buildDeletePy(remoteTargetDir: string, stampFile: string): string {
+  return [
     "import base64, gzip, json, os, shutil, sys",
-    `root = ${JSON.stringify(cfg.remoteTargetDir)}`,
-    `stamp_name = ${JSON.stringify(cfg.stampFile)}`,
+    `root = ${JSON.stringify(remoteTargetDir)}`,
+    `stamp_name = ${JSON.stringify(stampFile)}`,
     "data = json.loads(gzip.decompress(base64.b64decode(sys.argv[1])).decode('utf-8'))",
     "for rel in data['paths']:",
     "    if rel == stamp_name:",
@@ -686,6 +701,12 @@ async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly s
     "        cur = os.path.dirname(cur)",
     "print('OK')",
   ].join("\n");
+}
+
+async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly string[]): Promise<void> {
+  if (relPaths.length === 0) return;
+  const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ paths: relPaths }), "utf8")).toString("base64");
+  const py = buildDeletePy(cfg.remoteTargetDir, cfg.stampFile);
 
   const res = await dockhandExec(cfg, cfg.targetContainer, [cfg.remotePython, "-c", py, payload]);
   if (res.exitCode !== 0) {
@@ -1085,8 +1106,7 @@ const dockhandGitDeployWorkflow = workflow(
 
         const restarted = yield* step(
           "restart-container",
-          // Safe to retry: a stopped target is started and an already-completed restart is reused.
-          { returns: RestartResultSchema, retry: { times: 2, schedule: Schedule.exponential("10 seconds") } },
+          { returns: RestartResultSchema },
           Effect.tryPromise(async () => {
             const cfg = requireConfig();
             if (targetConfigFingerprint(cfg) !== plan.configFingerprint) {
@@ -1110,18 +1130,7 @@ const dockhandGitDeployWorkflow = workflow(
             } else if (current.status !== "running") {
               // Start even if the branch advanced: the verified plan target is on disk and
               // a stopped container blocks every later poll. The next poll deploys the newer tip.
-              const startRes = await dockhandExec(cfg, cfg.dockhandContainer, [
-                "timeout",
-                "30",
-                "docker",
-                "start",
-                cfg.targetContainer,
-              ]);
-              if (startRes.exitCode !== 0) {
-                throw new Error(
-                  `docker start failed for stopped container (exit ${startRes.exitCode}): ${startRes.stderr.slice(0, 400)}`
-                );
-              }
+              await startTargetContainer(cfg);
             } else {
               const guard = await checkTargetStillCurrent(
                 cfg,
@@ -1149,27 +1158,27 @@ const dockhandGitDeployWorkflow = workflow(
                 );
               }
 
-              const stopRes = await dockhandExec(cfg, cfg.dockhandContainer, [
-                "timeout",
-                "30",
-                "docker",
-                "stop",
-                "-t",
-                "15",
-                cfg.targetContainer,
-              ]);
-              if (stopRes.exitCode !== 0) {
-                throw new Error(`docker stop failed (exit ${stopRes.exitCode}): ${stopRes.stderr.slice(0, 400)}`);
+              let stopError: string | null = null;
+              try {
+                const stopRes = await dockhandExec(cfg, cfg.dockhandContainer, [
+                  "timeout",
+                  "30",
+                  "docker",
+                  "stop",
+                  "-t",
+                  "15",
+                  cfg.targetContainer,
+                ]);
+                if (stopRes.exitCode !== 0) {
+                  stopError = `exit ${stopRes.exitCode}: ${stopRes.stderr.slice(0, 400)}`;
+                }
+              } catch (err) {
+                stopError = err instanceof Error ? err.message : String(err);
               }
-              const startRes = await dockhandExec(cfg, cfg.dockhandContainer, [
-                "timeout",
-                "30",
-                "docker",
-                "start",
-                cfg.targetContainer,
-              ]);
-              if (startRes.exitCode !== 0) {
-                throw new Error(`docker start failed (exit ${startRes.exitCode}): ${startRes.stderr.slice(0, 400)}`);
+              // Start even after a failed stop: the stop may have landed, and starting a running container is a no-op.
+              await startTargetContainer(cfg);
+              if (stopError) {
+                throw new Error(`docker stop failed (${stopError}); target was started again`);
               }
             }
 
@@ -1568,5 +1577,5 @@ const pollDockhandGitDeployWorkflow = workflow(
   })
 );
 
-export { dockhandGitDeployWorkflow, pollDockhandGitDeployWorkflow, listExpectedTree };
+export { dockhandGitDeployWorkflow, pollDockhandGitDeployWorkflow, listExpectedTree, buildDeletePy };
 export default dockhandGitDeployWorkflow;
