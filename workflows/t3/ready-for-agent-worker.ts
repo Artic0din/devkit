@@ -2966,7 +2966,9 @@ const readyForAgentWorker = workflow(
                     const blockedReason =
                       fallback.outcome === "failed"
                         ? fallback.reason
-                        : `validated ${fallback.value.headSha}, but the head is ${snapshot.headRefOid}`;
+                        : fallback.value.headSha !== snapshot.headRefOid
+                          ? `validated ${fallback.value.headSha}, but the head is ${snapshot.headRefOid}`
+                          : `validation environment blocked: ${fallback.value.summary}`;
                     const fallbackAsk = yield* ask(`quota-fallback-blocked-${cycle}`, {
                       kind: "worker-blocked",
                       title: `Local quota validation could not finish on ${repoConfig.shortName} PR #${pr.prNumber}`,
