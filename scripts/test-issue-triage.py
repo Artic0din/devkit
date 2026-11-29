@@ -1303,6 +1303,21 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.issues[1]["state"], "open")
                 self.assertEqual(gh.writes, [])
 
+    def test_success_line_is_one_line_in_skill_format_and_unchanged_in_playbook(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_apply(gh, 1, result(summary="Two\nlines.")), 0)
+        self.assertEqual(out.getvalue(), "#1 triaged as ready-for-agent.\n")
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, skill_result(summary="::error::x\n::warning::y  ##[error]z")), 0)
+        self.assertEqual(out.getvalue(),
+                         "#1 triaged as ready-for-agent: :​:error::x ::warning::y #​#[error]z\n")
+
     def test_main_applies_the_skill_format(self) -> None:
         gh = FakeGitHub()
         gh.add_issue(1, ["needs-triage"])

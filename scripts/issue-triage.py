@@ -572,6 +572,13 @@ def validate_skill_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
     return clean
 
 
+def log_text(text: str) -> str:
+    """Agent text as one log line that a CI runner cannot read as a workflow command."""
+    line = re.sub(r"^::", ":\u200b:", " ".join(text.split()))
+    # Actions still parses the legacy "##[command]" form anywhere in a line.
+    return line.replace("##[", "#\u200b#[")
+
+
 def is_issue(gh: GitHub, number: int) -> bool:
     try:
         return "pull_request" not in gh.issue(number)
@@ -813,7 +820,7 @@ def apply(
         gh.close_issue(number)
     if labels["pending"] in have:
         gh.remove_label(number, labels["pending"])
-    print(f"#{number} triaged as {result['outcome']}: {result['summary']}")
+    print(spec.success_line(number, result))
     return 0
 
 
@@ -829,6 +836,7 @@ class TriageFormat(NamedTuple):
     label_changes: Callable[[Dict[str, Any], Dict[str, str]], Tuple[List[str], List[str]]]
     # Outcomes that close the issue as not planned once applied.
     closing: FrozenSet[str]
+    success_line: Callable[[int, Dict[str, Any]], str]
 
 
 FORMATS: Dict[str, TriageFormat] = {
@@ -839,6 +847,8 @@ FORMATS: Dict[str, TriageFormat] = {
         render=render_done,
         label_changes=lambda result, labels: ([labels[result["outcome"]]], []),
         closing=frozenset(),
+        # The shared Actions workflow's log line; kept as it was.
+        success_line=lambda number, result: f"#{number} triaged as {result['outcome']}.",
     ),
     "skill": TriageFormat(
         schema=SKILL_RESULT_SCHEMA,
@@ -851,6 +861,7 @@ FORMATS: Dict[str, TriageFormat] = {
             [labels[c] for c in SKILL_CATEGORIES if c != result["category"]],
         ),
         closing=frozenset(state for state, entry in SKILL_STATES.items() if entry.closes),
+        success_line=lambda number, result: f"#{number} triaged as {result['outcome']}: {log_text(result['summary'])}",
     ),
 }
 
