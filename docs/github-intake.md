@@ -78,7 +78,8 @@ It returns a structured result, and [`scripts/issue-triage.py`](../scripts/issue
   Runs for the same issue are serialised, and an issue that already has a decision label is skipped.
 - **Human decisions win:** if a person sets a decision label before or during a run, nothing is overwritten.
   `apply` checks the same rules as `gate`, so a retried or repeated `apply` also leaves alone an issue that a person closed or whose outcome label they removed.
-  It repeats one check before each write, counting its own writes, so a person's close or decision label in the middle of `apply` stops every write after it.
+  Every write, in `gate` and `apply` alike, goes through one check that reads the issue again first and counts the run's own writes, so a person's close or decision label stops every write after it.
+  The check and the write are two requests, so a change that lands between them is not seen.
   In the playbook format, leaving alone an issue whose outcome label a maintainer removed is the one behaviour change since the skill format was added: `apply` used to triage it again and restore the label.
   To re-triage, remove the decision label, add `needs-triage`, and run the workflow manually.
 - **No false success:** a missing secret or label, agent failure, or invalid result leaves `needs-triage` and fails the run.
@@ -115,13 +116,16 @@ The model returns plain fields that mirror the skill's templates, and the script
 
 `apply` checks the result against that same schema, including unknown fields, plus the per-state rules, and fails with a message that names the field and never echoes its value.
 Every string then goes through one publication escaper that ignores context: invisible characters are removed, secrets redacted, the skill's AI disclaimer dropped, whitespace joined to one line, `!` before `[` removed so no image loads, every `<` escaped so no HTML or marker survives, and every `@` broken so nobody is pinged.
+A field that starts a line or a list item also has a leading block marker escaped with a backslash, so a heading, list, quote, table row, fence, rule, setext underline, or link definition stays plain text.
 Inside inline code a `<` then shows as `&lt;`, which is accepted.
 Text that is empty once published is refused, and an interface name may not contain a backtick, since the script sets names in code spans.
-The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that mention the reporter, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
+The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that name the reporter without pinging them, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
 
-`context --expect-out <file>` also writes the issue as the investigation saw it: its decision and `needs-triage` labels, its triage comment's id and status, its reopen count, and the newest comment id.
-`apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before the PR, the comment, each label, and the close, counting its own writes.
-A close, a reopen, a changed decision or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
+`context --expect-out <file>` also writes the issue as the investigation saw it: its decision, `needs-triage`, and category labels, its triage comment's id and status, its reopen count, and the newest comment id.
+`apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting its own writes.
+A retry reuses that expectation, so a category label already as the result sets it counts as the run's own write.
+Recovery of an interrupted run, in `gate` or `apply`, and the gate's own label changes check the issue as they first read it in the same way.
+A close, a reopen, a changed decision, category, or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
 `apply` then does this, in order:
 
 1. For `rejected-enhancement`, records the issue in `.out-of-scope/<concept>.md` through a PR from the branch `triage/out-of-scope-<issue>` to the default branch, and links the file and PR from the comment.
@@ -129,6 +133,7 @@ A close, a reopen, a changed decision or `needs-triage` label, or another triage
    An issue the default branch already lists opens no PR.
    The branch is keyed to the issue, so a later investigation that names the concept differently reuses the same PR.
    An open PR is reused with any edits a person made, and gains this issue's line if it lacks it; a merged one is reused as it is.
+   The PR is read again just before that commit, so one a person closed meanwhile gets no commit.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
    A leftover branch that never got a PR is reset to the default branch first.
    The PR body holds only the issue number, the path, and the published title, decision, and reason, with closing keywords broken, so merging it closes nothing.
@@ -150,7 +155,7 @@ It has no `duplicate` role, so a `duplicate` label never blocks it.
 The local workflow reads a repository's `docs/agents/triage-labels.md` table from GitHub's default branch, when present, and passes each mapped role as a `TRIAGE_LABEL_<ROLE>` override.
 T3 workflows have no issue-comment trigger, so the `issue-triage-sweep` workflow runs daily at 06:00 server time, and can be started by hand, to pick up reporter replies.
 It searches each repository's open issues by label, paging through up to 1,000 per search: every issue without `ready-for-agent` or `ready-for-human`, and every issue still labelled `needs-triage`.
-It starts one triage run per issue and update, keyed to the issue's update time, and the gate decides what each one needs.
+It starts one triage run per issue per sweep, keyed to the sweep's run and the issue, so a retried sweep starts no second run and the next sweep retries an issue whose run failed; the gate decides what each one needs.
 Each `apply` logs one line with the summary collapsed and any workflow command neutralised; the playbook format's line is unchanged.
 
 Duplicate detection compares the 300 most recent issues; older duplicates need a person.
@@ -177,5 +182,5 @@ Browser forms need the repository's own templates, and triage of browser and API
 ## Validation
 
 `python3 scripts/test-issue-triage.py` covers gating, outcomes, retries, interrupted label changes, repeated delivery, human overrides, label overrides, duplicates, malformed results, redaction, and context building offline.
-It covers the skill format the same way, including closes interrupted at every write, a person's change after every write, out-of-scope records and PRs, reporter replies, the publication escaper, and every invalid field.
+It covers the skill format the same way, including closes interrupted at every write, a person's change before every write of every path, out-of-scope records and PRs, reporter replies, the publication escaper, and every invalid field.
 It runs on Python 3.9, the macOS system Python, and later.
