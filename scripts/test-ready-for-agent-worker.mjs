@@ -440,6 +440,21 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
   bad((c) => (c.repos[0].dailyCap = 0), /repos\[0\]\.dailyCap must be a positive integer/);
   bad((c) => (c.repos[0].requiredCiChecks = "test"), /repos\[0\]\.requiredCiChecks must be an array/);
   bad((c) => (c.repos[0].isFork = "no"), /repos\[0\]\.isFork must be true or false/);
+  bad(
+    (c) => c.hosts.push({ key: "c", label: "C", environmentId: "ENV-A", sshAlias: "c" }),
+    /hosts\[2\]\.environmentId duplicates another host's environment "ENV-A"/
+  );
+  bad(
+    (c) => c.repos.push({ ...c.repos[0], repo: "Example-Owner/Example" }),
+    /repos\[1\]\.repo duplicates "Example-Owner\/Example"/
+  );
+  bad((c) => (c.repos[0].localPath = "~/Projects/O'Brien"), /repos\[0\]\.localPath must not contain quotes/);
+  bad((c) => (c.repos[0].localPath = "~/Projects/$(rm -rf x)"), /repos\[0\]\.localPath must not contain quotes/);
+  bad((c) => (c.repos[0].requiredTools = ["gh; rm -rf x"]), /repos\[0\]\.requiredTools must be plain command names/);
+  // Spaces stay legal: the path is double-quoted inside the preflight command.
+  assert.doesNotThrow(() =>
+    mod.parseWorkerConfig({ ...raw, repos: [{ ...raw.repos[0], localPath: "~/My Projects/example" }] })
+  );
 });
 
 if (failures > 0) {

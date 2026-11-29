@@ -161,15 +161,22 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
   if (!Array.isArray(root.hosts) || root.hosts.length === 0) invalidConfig("root.hosts", "must be a non-empty array");
   const hosts: Record<HostKey, HostConfig> = {};
   const hostOrder: HostKey[] = [];
+  // Leases and pools key on the host key, so two keys for one environment would let two workers share it.
+  const environmentIds = new Set<string>();
   (root.hosts as unknown[]).forEach((entry, i) => {
     const where = `hosts[${i}]`;
     const h = readObject(entry, where);
     const key = readString(h, "key", where);
     if (hosts[key]) invalidConfig(`${where}.key`, `duplicates host "${key}"`);
+    const environmentId = readString(h, "environmentId", where);
+    if (environmentIds.has(environmentId.toLowerCase())) {
+      invalidConfig(`${where}.environmentId`, `duplicates another host's environment "${environmentId}"`);
+    }
+    environmentIds.add(environmentId.toLowerCase());
     hosts[key] = {
       key,
       label: readString(h, "label", where),
-      environmentId: readString(h, "environmentId", where),
+      environmentId,
       sshAlias: readString(h, "sshAlias", where),
     };
     hostOrder.push(key);
@@ -177,12 +184,24 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 
   if (!Array.isArray(root.repos) || root.repos.length === 0) invalidConfig("root.repos", "must be a non-empty array");
   const repos: Record<string, RepoConfig> = {};
+  // GitHub slugs are case-insensitive; dispatch keys, caps and locks are not.
+  const repoSlugs = new Set<string>();
   (root.repos as unknown[]).forEach((entry, i) => {
     const where = `repos[${i}]`;
     const r = readObject(entry, where);
     const repo = readString(r, "repo", where);
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) invalidConfig(`${where}.repo`, 'must be "owner/name"');
-    if (repos[repo]) invalidConfig(`${where}.repo`, `duplicates "${repo}"`);
+    if (repoSlugs.has(repo.toLowerCase())) invalidConfig(`${where}.repo`, `duplicates "${repo}"`);
+    repoSlugs.add(repo.toLowerCase());
+    // Both values are interpolated into the quoted host preflight shell command.
+    const localPath = expandHome(readString(r, "localPath", where));
+    if (/['"\\$`\r\n]/.test(localPath)) {
+      invalidConfig(`${where}.localPath`, "must not contain quotes, backslashes, $, backticks or newlines");
+    }
+    const requiredTools = readStringList(r, "requiredTools", where);
+    if (requiredTools.some((tool) => !/^[A-Za-z0-9._+-]+$/.test(tool))) {
+      invalidConfig(`${where}.requiredTools`, "must be plain command names");
+    }
     const dailyCap = r.dailyCap;
     if (typeof dailyCap !== "number" || !Number.isInteger(dailyCap) || dailyCap < 1) {
       invalidConfig(`${where}.dailyCap`, "must be a positive integer");
@@ -194,7 +213,7 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
     repos[repo] = {
       repo,
       shortName: readString(r, "shortName", where),
-      localPath: expandHome(readString(r, "localPath", where)),
+      localPath,
       baseBranch: readString(r, "baseBranch", where),
       isFork: readBoolean(r, "isFork", where),
       expectsCiChecks: readBoolean(r, "expectsCiChecks", where),
@@ -202,7 +221,7 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
       drainBacklog: readBoolean(r, "drainBacklog", where),
       dailyCap,
       preferredHost,
-      requiredTools: readStringList(r, "requiredTools", where),
+      requiredTools,
       githubDeletesBranchOnMerge: readBoolean(r, "githubDeletesBranchOnMerge", where),
       repoGuidance: readStringList(r, "repoGuidance", where).join("\n"),
       localChecks: readStringList(r, "localChecks", where),
@@ -212,18 +231,16 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
   return { ownerLogin, hosts, hostOrder, repos };
 }
 
-function loadConfigOptional(): WorkerConfig | null {
+function readConfigTextOptional(): string | null {
   const file = configPath();
-  if (!fs.existsSync(file)) return null;
-  return parseWorkerConfig(JSON.parse(fs.readFileSync(file, "utf8")) as unknown);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
 }
 
-function requireConfig(): WorkerConfig {
-  const cfg = loadConfigOptional();
-  if (!cfg) {
-    throw new WorkerConfigError(`Missing local workflow config ${configPath()} (see DevKit docs/t3-workflows.md)`);
-  }
-  return cfg;
+// Runs read the config inside a step so a resumed run replays the settings it started with.
+const ConfigTextSchema = Schema.NullOr(Schema.String);
+
+function missingConfigError(): WorkerConfigError {
+  return new WorkerConfigError(`Missing local workflow config ${configPath()} (see DevKit docs/t3-workflows.md)`);
 }
 
 // ============================================================================
@@ -2189,7 +2206,9 @@ const readyForAgentWorker = workflow(
       ),
   },
   Effect.fn(function* (payload, run) {
-    const workerConfig = requireConfig();
+    const configText = yield* step("load-config", { returns: ConfigTextSchema }, Effect.sync(readConfigTextOptional));
+    if (configText === null) throw missingConfigError();
+    const workerConfig = parseWorkerConfig(JSON.parse(configText) as unknown);
     const repoConfig = workerConfig.repos[payload.repo];
     if (!repoConfig) {
       return yield* stop(`Repository "${payload.repo}" is not in the ready-for-agent allowlist.`);
@@ -3192,10 +3211,15 @@ const readyForAgentScanner = workflow(
     yield* title(`RFA scan ${tick.scheduledAt.slice(0, 16)}`);
     yield* tags(["ready-for-agent", "scanner"]);
 
-    const scannerConfig = loadConfigOptional();
-    if (!scannerConfig) {
+    const scannerConfigText = yield* step(
+      "load-config",
+      { returns: ConfigTextSchema },
+      Effect.sync(readConfigTextOptional)
+    );
+    if (scannerConfigText === null) {
       return yield* skip(`not configured (missing ${configPath()})`);
     }
+    const scannerConfig = parseWorkerConfig(JSON.parse(scannerConfigText) as unknown);
 
     const result = yield* step(
       "scan-and-dispatch",
