@@ -2413,6 +2413,31 @@ class AttemptRecordTests(unittest.TestCase):
         self.assertEqual(out, "#1 had its triage labels changed during this run (none); leaving it alone.\n")
         self.assertEqual(([c["body"] for c in gh.comments(1)], gh.issues[1]["state"]), (["More detail."], "open"))
 
+    def test_a_record_pull_request_closed_after_its_last_read_gets_no_commit(self) -> None:
+        gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
+        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
+        gh.branches[OOS_BRANCH][OOS_PATH] = edited
+        read_pull = [False]
+        real_find, real_issue = gh.find_pull, gh.issue
+
+        def find(branch: str) -> Optional[Dict[str, Any]]:
+            read_pull[0] = True
+            return real_find(branch)
+
+        def issue_then_close(number: int) -> Dict[str, Any]:
+            # The first issue read after a pull request read: the write's own check.
+            if read_pull[0]:
+                gh.pulls[0]["state"] = "closed"
+            return real_issue(number)
+
+        gh.find_pull, gh.issue = find, issue_then_close  # type: ignore[method-assign]
+        writes_before = len(gh.writes)
+        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
+        self.assertEqual(out, "::error::Triage of #1 failed: the out-of-scope pull request https://github.com/o/r/pull/50"
+                              " was closed without merging, so a person rejected the record; triage this issue by hand\n")
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
+
 
 class RecordingApi(triage.GitHub):
     """Records each request and answers from a table keyed by method and path."""

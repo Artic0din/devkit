@@ -647,9 +647,12 @@ class Watch:
         self.require()
         self.gh.reset_branch(branch, sha)
 
-    def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str]) -> None:
+    def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str],
+                 still_wanted: Callable[[], bool] = lambda: True) -> None:
+        """Write the file unless `still_wanted`, read after the issue check as the last read before it, says no."""
         self.require()
-        self.gh.put_file(path, branch, content, message, sha)
+        if still_wanted():
+            self.gh.put_file(path, branch, content, message, sha)
 
     def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
         self.require()
@@ -1226,11 +1229,11 @@ def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, A
             # Reused as it stands: a person may be reviewing or editing it, or has already merged it.
             path = proposed_record(gh, pull)
             current = gh.file_on_branch(path, branch) if pull.get("state") == "open" else None
-            # Read again just before the write: a person may have merged or closed it since.
-            if (current is not None and with_request(current[0], number, request) != current[0]
-                    and (record_pull(gh, branch) or {}).get("state") == "open"):
+            if current is not None and with_request(current[0], number, request) != current[0]:
+                # Read again just before the write: a person may have merged or closed it since.
                 watch.put_file(path, branch, with_request(current[0], number, request),
-                               f"docs(out-of-scope): add #{number} to {path}", current[1])
+                               f"docs(out-of-scope): add #{number} to {path}", current[1],
+                               still_wanted=lambda: (record_pull(gh, branch) or {}).get("state") == "open")
     except subprocess.CalledProcessError as error:
         detail = log_text(error.stderr or "") or f"gh exited with status {error.returncode}"
         raise ValueError(f"the out-of-scope pull request from `{branch}` could not be opened: {detail}") from error
