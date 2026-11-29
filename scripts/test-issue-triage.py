@@ -124,6 +124,13 @@ class FakeGitHub:
         self.issues[number]["state"] = "closed"
         self.issues[number]["state_reason"] = "not_planned"
 
+    def reopen_count(self, number: int) -> int:
+        return self.issues[number].get("reopens", 0)
+
+    def person_closes_and_reopens(self, number: int) -> None:
+        """Not a write of the code under test, so not recorded in writes."""
+        self.issues[number].update(state="open", state_reason="reopened", reopens=self.reopen_count(number) + 1)
+
     def default_branch(self) -> str:
         return "main"
 
@@ -1645,23 +1652,127 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.issues[1]["state"], "open")
         self.assertEqual(gh.labels_of(1), ["bug"])
 
-    def test_state_label_added_during_the_run_blocks_the_close(self) -> None:
+    def test_a_change_during_apply_stops_every_later_write(self) -> None:
+        # Review 2: a reopen and a removed pending label mid-run were followed by a comment, wontfix, and close.
+        changes = {
+            "reopened": lambda gh: gh.person_closes_and_reopens(1),
+            "pending removed": lambda gh: gh.issues[1].update(
+                labels=[x for x in gh.issues[1]["labels"] if x["name"] != "needs-triage"]),
+            "reopened and pending removed": lambda gh: (gh.person_closes_and_reopens(1), gh.issues[1].update(
+                labels=[x for x in gh.issues[1]["labels"] if x["name"] != "needs-triage"])),
+            "state label added": lambda gh: gh.issues[1]["labels"].append({"name": "ready-for-human"}),
+            "closed": lambda gh: gh.issues[1].update(state="closed", state_reason="completed"),
+            "triage comment deleted": lambda gh: gh.comment_store[1].clear(),
+        }
+        messages = {
+            "reopened": r"#1 was reopened during this run; leaving it alone\.\n",
+            "pending removed": r"#1 had its triage labels changed during this run \((none|wontfix)\); leaving it alone\.\n",
+            "reopened and pending removed": r"#1 was reopened during this run; leaving it alone\.\n",
+            "state label added": r"#1 gained a triage decision during this run \(ready-for-human(, wontfix)?\);"
+                                 r" leaving it alone\.\n",
+            "closed": r"#1 was closed during this run; leaving it alone\.\n",
+            "triage comment deleted": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
+        }
+        writes = ("create_pull", "create_comment", "update_comment", "add_labels", "remove_label")
+        for name, change in changes.items():
+            for after in writes:
+                for nth in (1, 2, 3):
+                    with self.subTest(change=name, after=after, nth=nth):
+                        gh = skill_issue()
+                        real = getattr(gh, after)
+                        calls = [0]
+
+                        def write_then_change(*args: Any, real: Any = real, change: Any = change) -> Any:
+                            done = real(*args)
+                            calls[0] += 1
+                            if calls[0] == nth:
+                                before = json.dumps([gh.issues[1], gh.comment_store[1]])
+                                change(gh)
+                                if json.dumps([gh.issues[1], gh.comment_store[1]]) != before:
+                                    gh.writes.append("CHANGED")
+                            return done
+
+                        setattr(gh, after, write_then_change)
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            code = run_skill(gh, 1, rejected_enhancement())
+                        if "CHANGED" not in gh.writes:
+                            continue
+                        self.assertEqual(gh.writes[-1], "CHANGED", gh.writes)
+                        self.assertEqual(code, 0)
+                        self.assertRegex(out.getvalue(), "^" + messages[name] + "$")
+
+    def test_apply_stops_when_the_issue_changed_after_the_investigation_saw_it(self) -> None:
+        gh = skill_issue()
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        expect = triage.snapshot(gh, 1, SKILL_LABELS, None, "skill")
+        gh.person_closes_and_reopens(1)
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(triage.apply(gh, 1, SKILL_LABELS, skill_result("wontfix", "bug", "rejected-bug"), "success",
+                                          RUN_URL, "unused", comment_on_failure=False, fmt="skill", expect=expect), 0)
+        self.assertEqual(out.getvalue(), "#1 was reopened during this run; leaving it alone.\n")
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.issues[1]["state"], "open")
+
+    def test_a_retry_after_an_interrupted_comment_still_finishes(self) -> None:
+        gh = skill_issue()
+        expect = triage.snapshot(gh, 1, SKILL_LABELS, None, "skill")
+        real_add = gh.add_labels
+
+        def fail(*_: Any) -> None:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+        gh.add_labels = fail  # type: ignore[method-assign]
+        real_delete = gh.delete_comment
+        gh.delete_comment = fail  # type: ignore[method-assign]
+        self.assertEqual(triage.apply(gh, 1, SKILL_LABELS, skill_result(), "success", RUN_URL, "unused",
+                                      comment_on_failure=False, fmt="skill", expect=expect), 1)
+        self.assertIn("status=applying", gh.comments(1)[0]["body"])
+        gh.add_labels, gh.delete_comment = real_add, real_delete  # type: ignore[method-assign]
+        self.assertEqual(triage.apply(gh, 1, SKILL_LABELS, skill_result(), "success", RUN_URL, "unused",
+                                      comment_on_failure=False, fmt="skill", expect=expect), 0)
+        self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
+        self.assertEqual([c["body"] for c in gh.comments(1)], [marker("ready-for-agent") + BRIEF])
+
+    def test_context_hands_its_expectation_to_apply(self) -> None:
+        gh = skill_issue()
+        gh.add_comment(1, "More detail.", "reporter")
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, expect_path = os.path.join(tmp, "context.json"), os.path.join(tmp, "expect.json")
+            with mock.patch.object(triage, "GitHub", return_value=gh):
+                self.assertEqual(triage.main(["context", "--format", "skill", "--repo", "o/r", "--issue", "1",
+                                              "--out", ctx, "--expect-out", expect_path]), 0)
+                expect = Path(expect_path).read_text(encoding="utf-8")
+                self.assertEqual(json.loads(expect), {"labels": ["needs-triage"], "marker": {"id": None, "status": None},
+                                                      "reopened": 0, "seen": 100})
+                gh.issues[1]["labels"].append({"name": "ready-for-human"})
+                env = {"TRIAGE_JOB": "success", "TRIAGE_RESULT": skill_result(), "TRIAGE_COMMENT_ON_FAILURE": "0",
+                       "TRIAGE_EXPECT": expect}
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out):
+                    self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 0)
+                    self.assertEqual(out.getvalue(), "#1 gained a triage decision during this run (ready-for-human);"
+                                                     " leaving it alone.\n")
+                    os.environ["TRIAGE_EXPECT"] = "{}"
+                    self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 2)
+        self.assertEqual([c["body"] for c in gh.comments(1)], ["More detail."])
+
+    def test_playbook_apply_still_only_stops_for_a_close_or_a_decision_label(self) -> None:
+        # The playbook keeps its rules: a pending label removed mid-run does not stop it.
         gh = FakeGitHub()
         gh.add_issue(1, ["needs-triage"])
         real_create = gh.create_comment
 
-        def create_then_decide(number: int, body: str) -> Dict[str, Any]:
+        def create_then_remove_pending(number: int, body: str) -> Dict[str, Any]:
             created = real_create(number, body)
-            gh.issues[1]["labels"].append({"name": "ready-for-human"})
+            gh.issues[1]["labels"] = []
             return created
 
-        gh.create_comment = create_then_decide  # type: ignore[method-assign]
-        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 1)
-        self.assertEqual(gh.issues[1]["state"], "open")
-        self.assertNotIn("close 1", gh.writes)
-        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
-        self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
-        self.assertEqual(gh.issues[1]["state"], "open")
+        gh.create_comment = create_then_remove_pending  # type: ignore[method-assign]
+        self.assertEqual(run_apply(gh, 1, result()), 0)
+        self.assertEqual(gh.labels_of(1), ["ready-for-agent"])
 
     def test_decision_while_reading_comments_stops_the_out_of_scope_pull_request(self) -> None:
         for change in ("label", "close"):
@@ -1854,6 +1965,13 @@ class OutOfScopeApiTests(unittest.TestCase):
             ("POST", "repos/o/r/pulls", {"title": "t", "head": branch, "base": "trunk", "body": "b"}),
             ("PATCH", "repos/o/r/issues/7", {"state": "closed", "state_reason": "not_planned"}),
         ])
+
+    def test_reopen_count_reads_the_issue_timeline(self) -> None:
+        api = RecordingApi({"POST graphql": {"data": {"repository": {"issue": {"timelineItems": {"totalCount": 2}}}}}})
+        self.assertEqual(api.reopen_count(7), 2)
+        method, path, payload = api.calls[0]
+        self.assertEqual((method, path, payload["variables"]), ("POST", "graphql", {"owner": "o", "name": "r", "number": 7}))
+        self.assertIn("timelineItems(itemTypes:[REOPENED_EVENT]){totalCount}", payload["query"])
 
     def test_not_found_is_none_only_when_allowed(self) -> None:
         missing = subprocess.CompletedProcess([], 1, stdout="", stderr="gh: Not Found (HTTP 404)\n")
