@@ -1358,6 +1358,76 @@ class SkillFormatTests(unittest.TestCase):
                     self.assertEqual([c["body"] for c in gh.comments(1)],
                                      [f"<!-- agent-triage format=skill status=done outcome=wontfix -->\n{BRIEF}"])
 
+    def test_repeated_apply_respects_a_reopen_that_removed_wontfix(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        raw = skill_result("wontfix", "bug", "rejected-bug")
+        self.assertEqual(run_skill(gh, 1, raw), 0)
+        gh.issues[1].update(state="open", state_reason="reopened")
+        gh.remove_label(1, "wontfix")
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, raw), 0)
+        self.assertEqual(out.getvalue(), "#1 was triaged and its outcome label was removed by a person; leaving it alone.\n")
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.issues[1]["state"], "open")
+        self.assertEqual(gh.labels_of(1), ["bug"])
+
+    def test_state_label_added_during_the_run_blocks_the_close(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        real_create = gh.create_comment
+
+        def create_then_decide(number: int, body: str) -> Dict[str, Any]:
+            created = real_create(number, body)
+            gh.issues[1]["labels"].append({"name": "ready-for-human"})
+            return created
+
+        gh.create_comment = create_then_decide  # type: ignore[method-assign]
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 1)
+        self.assertEqual(gh.issues[1]["state"], "open")
+        self.assertNotIn("close 1", gh.writes)
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
+        self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(gh.issues[1]["state"], "open")
+
+    def test_decision_while_reading_comments_stops_the_out_of_scope_pull_request(self) -> None:
+        for change in ("label", "close"):
+            with self.subTest(change=change):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                real_comments = gh.comments
+
+                def decide_while_fetching(number: int) -> List[Dict[str, Any]]:
+                    if change == "label":
+                        gh.issues[1]["labels"].append({"name": "ready-for-human"})
+                    else:
+                        gh.issues[1]["state"] = "closed"
+                    return real_comments(number)
+
+                gh.comments = decide_while_fetching  # type: ignore[method-assign]
+                self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+                self.assertEqual(gh.pulls, [])
+                self.assertEqual(list(gh.branches), ["main"])
+                self.assertEqual(gh.comments(1), [])
+
+    def test_decision_while_preparing_stops_before_the_issue_is_touched(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        real_create_pull = gh.create_pull
+
+        def create_then_decide(*args: Any) -> Dict[str, Any]:
+            pull = real_create_pull(*args)
+            gh.issues[1]["labels"].append({"name": "ready-for-human"})
+            return pull
+
+        gh.create_pull = create_then_decide  # type: ignore[method-assign]
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertEqual(gh.comments(1), [])
+        self.assertEqual(gh.labels_of(1), ["needs-triage", "ready-for-human"])
+        self.assertEqual(gh.issues[1]["state"], "open")
+
     def test_finished_wontfix_left_open_is_never_closed_on_retry(self) -> None:
         # Covers older playbook triage, which never closed, and a person who reopened a closed issue.
         for labels, fmt in ((LABELS, "playbook"), (SKILL_LABELS, "skill")):

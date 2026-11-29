@@ -365,6 +365,29 @@ def finish_interrupted(
     return True
 
 
+def outcome_removed(
+    comments: List[Dict[str, Any]],
+    have: Set[str],
+    labels: Dict[str, str],
+    trusted_logins: Optional[Set[str]],
+    fmt: str,
+) -> bool:
+    """A finished triage with neither its outcome label nor the pending label: a person removed the decision."""
+    _, status = find_marker(comments, trusted_logins, fmt)
+    return status == "done" and labels["pending"] not in have
+
+
+def decided_during_run(gh: GitHub, number: int, labels: Dict[str, str]) -> Optional[str]:
+    """Why this run must leave the issue alone, read fresh: a person closed it or set a state meanwhile."""
+    issue = gh.issue(number)
+    if issue.get("state") != "open":
+        return f"#{number} was closed during this run; leaving it alone."
+    decided = label_names(issue) & outcome_labels(labels)
+    if decided:
+        return f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone."
+    return None
+
+
 def redact(text: str) -> str:
     for pattern, replacement in REDACTIONS:
         text = re.sub(pattern, replacement, text)
@@ -419,8 +442,7 @@ def gate(
         if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
             return False, f"#{number} finished an interrupted label change"
         return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-    _, status = find_marker(comments, trusted_logins, fmt)
-    if status == "done" and labels["pending"] not in have:
+    if outcome_removed(comments, have, labels, trusted_logins, fmt):
         return False, f"#{number} was triaged and its outcome label was removed by a person"
     if labels["pending"] not in have:
         gh.add_labels(number, [labels["pending"]])
@@ -771,12 +793,13 @@ def apply(
     fmt: str = "playbook",
 ) -> int:
     spec = FORMATS[fmt]
+    comments = gh.comments(number)
+    # Read after the comment fetch, which can be slow, so a decision made meanwhile counts, as in the gate.
     issue = gh.issue(number)
     if issue.get("state") != "open":
         print(f"#{number} was closed during this run; leaving it alone.")
         return 0
     have = label_names(issue)
-    comments = gh.comments(number)
     decided = have & outcome_labels(labels)
     if decided:
         if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
@@ -784,12 +807,22 @@ def apply(
         else:
             print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
         return 0
+    # The gate's rule, again here: a retried or repeated apply must not undo a person's decision either.
+    if outcome_removed(comments, have, labels, trusted_logins, fmt):
+        print(f"#{number} was triaged and its outcome label was removed by a person; leaving it alone.")
+        return 0
     existing, existing_status = find_marker(comments, trusted_logins, fmt)
     existing_is_new = parse_marker(existing.get("body") or "", fmt)[2] if existing else False
     try:
         if triage_job != "success":
             raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
-        result = spec.prepare(gh, number, spec.validate(raw_result, gh, number))
+        result = spec.validate(raw_result, gh, number)
+        # Validation made requests; a person may have decided meanwhile, and their decision wins.
+        changed = decided_during_run(gh, number, labels)
+        if changed is None and spec.prepare is not None:
+            result = spec.prepare(gh, number, result)
+            # Preparing made several writes elsewhere, so check once more before touching the issue.
+            changed = decided_during_run(gh, number, labels)
     except ValueError as error:
         if comment_on_failure:
             upsert_marker(gh, number, existing, render_failed(str(error), number, labels["pending"], run_url))
@@ -802,10 +835,8 @@ def apply(
             gh.add_labels(number, [labels["pending"]])
         print(f"::error::Triage of #{number} failed: {error}")
         return 1
-    # Validation made more requests; a person may have decided meanwhile, and their decision wins.
-    decided = label_names(gh.issue(number)) & outcome_labels(labels)
-    if decided:
-        print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
+    if changed:
+        print(changed)
         return 0
     done_body = spec.render(result, labels, playbook)
     # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
@@ -858,8 +889,8 @@ class TriageFormat(NamedTuple):
 
     schema: Dict[str, Any]
     validate: Callable[[str, GitHub, int], Dict[str, Any]]
-    # A write that must succeed before anything is posted on the issue.
-    prepare: Callable[[GitHub, int, Dict[str, Any]], Dict[str, Any]]
+    # A write that must succeed before anything is posted on the issue, or None.
+    prepare: Optional[Callable[[GitHub, int, Dict[str, Any]], Dict[str, Any]]]
     render: Callable[..., str]
     # Labels to add in order (outcome last) and labels to remove.
     label_changes: Callable[[Dict[str, Any], Dict[str, str]], Tuple[List[str], List[str]]]
@@ -872,7 +903,7 @@ FORMATS: Dict[str, TriageFormat] = {
     "playbook": TriageFormat(
         schema=RESULT_SCHEMA,
         validate=validate_result,
-        prepare=lambda gh, number, result: result,
+        prepare=None,
         render=render_done,
         label_changes=lambda result, labels: ([labels[result["outcome"]]], []),
         closing=frozenset(),
