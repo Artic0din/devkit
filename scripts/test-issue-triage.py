@@ -1090,8 +1090,8 @@ NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes 
 REJECTED_BUG = f"{EXPLANATION}\n\n**Verified:** {VERIFIED}"
 
 
-def marker(state: str, seen: int = 0) -> str:
-    return f"<!-- agent-triage format=skill status=done outcome={state} seen={seen} -->\n"
+def marker(state: str, seen: int = 0, category: str = "bug", reopened: int = 0) -> str:
+    return f"<!-- agent-triage format=skill status=done outcome={state} category={category} reopened={reopened} seen={seen} -->\n"
 
 
 def wontfix_section(reason: str, **overrides: Any) -> Dict[str, Any]:
@@ -1214,7 +1214,7 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
                 self.assertEqual(gh.pulls, [])
                 self.assertEqual(list(gh.branches), ["main"])
-                self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix") + text])
+                self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix", category=category) + text])
 
     def test_wontfix_closes_only_after_the_label_is_confirmed_and_the_marker_is_done(self) -> None:
         gh = skill_issue()
@@ -1276,7 +1276,7 @@ class SkillFormatTests(unittest.TestCase):
             "This file writes down why, so the next person who asks gets the same answer.",
         ]))
         self.assertEqual([c["body"] for c in gh.comments(1)], [
-            marker("wontfix") + f"{EXPLANATION}\n\n"
+            marker("wontfix", category="enhancement") + f"{EXPLANATION}\n\n"
             f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
             f", proposed in https://github.com/o/r/pull/50.\n\n**Verified:** {VERIFIED}"])
         self.assertEqual(gh.labels_of(1), ["enhancement", "wontfix"])
@@ -1390,7 +1390,7 @@ class SkillFormatTests(unittest.TestCase):
         self.assertIn("https://github.com/o/r/pull/50 was closed without merging", out.getvalue())
         self.assertEqual(gh.writes[writes_before:], [])
         self.assertEqual(gh.branches[OOS_BRANCH], branch_before)
-        self.assertEqual(gh.labels_of(1), ["enhancement", "needs-triage"])
+        self.assertEqual(gh.labels_of(1), ["needs-triage"])
         self.assertEqual(gh.comments(1), [])
         self.assertEqual(gh.issues[1]["state"], "open")
 
@@ -1617,7 +1617,7 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
                 self.assertTrue(gh.comments(1)[0]["body"].startswith(marker("wontfix")))
                 if retry == "reopened":
-                    gh.issues[1]["state_reason"] = "reopened"
+                    gh.person_closes_and_reopens(1)
                     self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
                     self.assertEqual(gh.issues[1]["state"], "open")
                     continue
@@ -2037,7 +2037,9 @@ class SkillFormatTests(unittest.TestCase):
 
 MUTATIONS = ("add_labels", "remove_label", "create_comment", "update_comment", "delete_comment", "close_issue",
              "create_branch", "reset_branch", "put_file", "create_pull")
-APPLYING_WONTFIX = "<!-- agent-triage format=skill status=applying outcome=wontfix seen=0 new=1 -->\n" + REJECTED_BUG
+APPLYING_WONTFIX = ("<!-- agent-triage format=skill status=applying outcome=wontfix category=bug reopened=0 seen=0"
+                    " new=1 -->\n" + REJECTED_BUG)
+APPLYING_AGENT = "<!-- agent-triage format=skill status=applying outcome=ready-for-agent category=bug reopened=0 seen=0 new=1 -->\nx"
 
 
 def maintainer_changes(other_category: str) -> Dict[str, Callable[[FakeGitHub], None]]:
@@ -2136,7 +2138,7 @@ class CheckedWriteTests(unittest.TestCase):
     def test_a_decision_during_failure_cleanup_stops_it(self) -> None:
         gh = FakeGitHub()
         gh.add_issue(1, [])
-        gh.add_comment(1, "<!-- agent-triage format=skill status=applying outcome=ready-for-agent seen=0 new=1 -->\nx", BOT)
+        gh.add_comment(1, APPLYING_AGENT, BOT)
         real = gh.delete_comment
 
         def delete_then_decide(comment_id: int) -> None:
@@ -2176,16 +2178,17 @@ class CheckedWriteTests(unittest.TestCase):
         self.assertEqual(gh.writes, [])
         self.assertEqual(gh.labels_of(1), ["enhancement", "needs-triage"])
 
-    def test_a_retry_counts_its_own_category_writes(self) -> None:
+    def test_a_retry_finds_the_labels_a_failed_attempt_changed_put_back(self) -> None:
         # The T3 apply step retries with the investigation's expectation, which predates the first attempt.
         gh = skill_issue(["needs-triage", "enhancement"])
         expect = triage.snapshot(gh, 1, SKILL_LABELS, None, "skill")
         gh.repo_labels = {"needs-triage", "bug", "enhancement"}
-        for attempt, code in ((1, 1), (2, 0)):
+        for attempt, code, left in ((1, 1, ["enhancement", "needs-triage"]), (2, 0, ["bug", "ready-for-agent"])):
             with self.subTest(attempt=attempt):
                 self.quiet(lambda: self.assertEqual(triage.apply(
                     gh, 1, SKILL_LABELS, skill_result(), "success", RUN_URL, "unused", comment_on_failure=False,
                     fmt="skill", expect=expect), code))
+                self.assertEqual(gh.labels_of(1), left)
                 gh.repo_labels = None
         self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
         self.assertEqual([c["body"] for c in gh.comments(1)], [marker("ready-for-agent") + BRIEF])
@@ -2314,7 +2317,6 @@ class CheckedWriteTests(unittest.TestCase):
             gh.repo_labels = set()
             return gh
 
-        applying = "<!-- agent-triage format=skill status=applying outcome=ready-for-agent seen=0 new=1 -->\nx"
         paths: Dict[str, tuple] = {
             "apply": (lambda: skill_issue(["needs-triage", "enhancement"]), self.applied(skill_result()), "enhancement"),
             "apply with a new record": (skill_issue, self.applied(rejected_enhancement()), "bug"),
@@ -2323,7 +2325,7 @@ class CheckedWriteTests(unittest.TestCase):
             "recovery in the gate": (self.interrupted_wontfix, self.gated, "enhancement"),
             "recovery in apply": (self.interrupted_wontfix, self.applied(skill_result("wontfix", "bug", "rejected-bug")),
                                   "enhancement"),
-            "failure cleanup": (pending_gone(applying), self.applied("not json"), "bug"),
+            "failure cleanup": (pending_gone(APPLYING_AGENT), self.applied("not json"), "bug"),
             "failure comment": (pending_gone(None), self.applied("not json", comment_on_failure=True), "bug"),
             "label rollback": (missing_state_label, self.applied(skill_result()), "enhancement"),
             "return to triage": (replied, self.gated, "enhancement"),
@@ -2333,6 +2335,58 @@ class CheckedWriteTests(unittest.TestCase):
         for path, (setup, run, other_category) in paths.items():
             with self.subTest(path=path):
                 self.interleave(setup, run, other_category)
+
+
+class AttemptRecordTests(unittest.TestCase):
+    """Review 4: writes a run took for its own, a baseline that moved, and secrets that render from escaped text."""
+
+    quiet = CheckedWriteTests.quiet
+
+    def failed_close(self, gh: FakeGitHub) -> None:
+        """A wontfix whose close failed, as an interrupted run leaves it."""
+        real = gh.close_issue
+        gh.close_issue = fails  # type: ignore[method-assign]
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))
+        gh.close_issue = real  # type: ignore[method-assign]
+        self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "wontfix"], "open"))
+
+    def recover(self, gh: FakeGitHub, retry: str) -> str:
+        if retry == "gate":
+            return triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[1]
+        return self.quiet(lambda: run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))).strip()
+
+    def test_a_same_category_label_added_before_the_first_write_stops_apply(self) -> None:
+        gh = skill_issue()
+        expect = triage.snapshot(gh, 1, SKILL_LABELS, None, "skill")
+        gh.issues[1]["labels"].append({"name": "bug"})
+        out = self.quiet(lambda: self.assertEqual(triage.apply(
+            gh, 1, SKILL_LABELS, skill_result("wontfix", "bug", "rejected-bug"), "success", RUN_URL, "unused",
+            comment_on_failure=False, fmt="skill", expect=expect), 0))
+        self.assertEqual(out, "#1 had its triage labels changed during this run (bug, needs-triage); leaving it alone.\n")
+        self.assertEqual((gh.writes, gh.issues[1]["state"]), ([], "open"))
+
+    def test_recovery_leaves_alone_a_close_whose_category_a_person_removed(self) -> None:
+        said = {"gate": "#1 already has a triage decision: wontfix",
+                "apply": "#1 gained a triage decision during this run (wontfix); leaving it alone."}
+        for retry, line in said.items():
+            with self.subTest(retry=retry):
+                gh = skill_issue()
+                self.failed_close(gh)
+                gh.issues[1]["labels"] = [{"name": "wontfix"}]
+                writes_before = len(gh.writes)
+                self.assertEqual(self.recover(gh, retry), line)
+                self.assertEqual((gh.writes[writes_before:], gh.issues[1]["state"]), ([], "open"))
+
+    def test_recovery_finishes_a_close_on_an_issue_reopened_before_the_run(self) -> None:
+        said = {"gate": "#1 finished an interrupted label change", "apply": "#1 finished an interrupted label change."}
+        for retry, line in said.items():
+            with self.subTest(retry=retry):
+                gh = skill_issue()
+                gh.person_closes_and_reopens(1)
+                self.failed_close(gh)
+                self.assertEqual(self.recover(gh, retry), line)
+                self.assertEqual((gh.issues[1]["state"], gh.writes.count("close 1")), ("closed", 1))
 
 
 class RecordingApi(triage.GitHub):

@@ -25,11 +25,15 @@ MARKER_RE = re.compile(
     rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?|(failed)) -->(?:\r?\n|$)"
 )
 # The skill format tags its markers, so recovery never closes on a playbook decision such as an unclosed wontfix,
-# and records the newest comment id the investigation saw. A failed marker carries no tag: it records no
-# decision, and either format replaces it in place. The skill format reads playbook markers too.
+# and records the newest comment id the investigation saw. It also records what the run that wrote it sets: its
+# category, and the issue's reopen count when it started, which recovery checks the issue against. A failed marker
+# carries no tag: it records no decision, and either format replaces it in place. The skill format reads playbook
+# markers too.
+SKILL_CATEGORIES = ("bug", "enhancement")
 SKILL_MARKER_TAG = "format=skill"
 SKILL_MARKER_RE = re.compile(
     rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?P<status>done|applying) outcome=(?P<outcome>{_OUTCOME_PATTERN})"
+    rf" category=(?P<category>{'|'.join(SKILL_CATEGORIES)}) reopened=(?P<reopened>\d+)"
     rf"(?: seen=(?P<seen>\d+))?(?P<new> new=1)?|status=(?P<failed>failed)) -->(?:\r?\n|$)"
 )
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
@@ -63,7 +67,6 @@ RESULT_SCHEMA: Dict[str, Any] = {
 
 # The skill format follows the /triage skill (SKILL.md, AGENT-BRIEF.md, OUT-OF-SCOPE.md). The model returns
 # plain fields; this script renders every comment, record, and pull request from them.
-SKILL_CATEGORIES = ("bug", "enhancement")
 CONCEPT_PATTERN = "^[a-z0-9]+(-[a-z0-9]+)*$"
 OUT_OF_SCOPE_PATH_RE = re.compile(r"\.out-of-scope/[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 PRIOR_REQUESTS_HEADING = "## Prior requests"
@@ -368,6 +371,9 @@ class Marker(NamedTuple):
     # The format that wrote it, or None for a failed marker, which records no decision.
     fmt: Optional[str]
     seen: Optional[int]
+    # A skill marker's record of its run: the category it sets, and the reopen count when it started.
+    category: Optional[str] = None
+    reopened: Optional[int] = None
 
 
 def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
@@ -378,7 +384,7 @@ def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
         if match["failed"]:
             return Marker("failed", None, False, None, None)
         return Marker(match["status"], match["outcome"], bool(match["new"]), "skill",
-                      int(match["seen"]) if match["seen"] else None)
+                      int(match["seen"]) if match["seen"] else None, match["category"], int(match["reopened"]))
     match = MARKER_RE.match(body)
     if not match:
         return None
@@ -406,22 +412,12 @@ def find_marker(
     return None, None
 
 
-def close_blocker(gh: GitHub, number: int, labels: Dict[str, str], outcome: str) -> Optional[str]:
-    """Why an earlier run's close must not be finished, read fresh: closed, reopened, or another state set."""
-    issue = gh.issue(number)
-    if issue.get("state") != "open":
-        return "it is already closed"
-    # A run that is finishing an earlier close cannot tell its own unfinished close from a person's reopen.
-    if issue.get("state_reason") == "reopened":
-        return "a person reopened it"
-    decided = label_names(issue) & outcome_labels(labels)
-    if decided != {labels[outcome]}:
-        return f"its state labels are {', '.join(sorted(decided)) or 'gone'}, not only `{labels[outcome]}`"
-    return None
-
-
 def finish_interrupted(watch: Watch, have: Set[str], comments: List[Dict[str, Any]]) -> bool:
-    """Finish an interrupted applying-comment promotion, pending-label removal, or close."""
+    """Finish an interrupted run's applying-comment promotion, pending-label removal, or close.
+
+    Only while the issue is as that run left it: its outcome the only decision label and, for a skill marker,
+    the category it records set alone and no reopen since that run started. Anything else is a person's change.
+    """
     labels, fmt = watch.labels, watch.fmt
     comment, status = find_marker(comments, watch.trusted_logins, fmt)
     if status not in ("done", "applying"):
@@ -431,17 +427,21 @@ def finish_interrupted(watch: Watch, have: Set[str], comments: List[Dict[str, An
     outcome = marker.outcome  # type: ignore[union-attr]
     if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
         return False
+    # Only a skill marker records a run's category and reopen count, and a close this script owes.
+    skill = marker.fmt == "skill"  # type: ignore[union-attr]
+    if skill and (have & category_labels(labels) != {labels[marker.category]}  # type: ignore[union-attr,index]
+                  or marker.reopened != watch.expected.reopened):  # type: ignore[union-attr]
+        return False
     needs_promotion = status == "applying"
     needs_pending_removal = labels["pending"] in have
-    # The issue state itself shows an unfinished close, so it is retried until it lands, whatever ran before.
-    # Only a skill marker records a close this script owes: the playbook never closed a wontfix.
-    closes = (marker.fmt == "skill" and outcome in FORMATS[fmt].closing  # type: ignore[union-attr]
-              and close_blocker(watch.gh, watch.number, labels, outcome) is None)
+    # Callers read the issue open, so a closing outcome shows a close that did not land, however the run stopped.
+    closes = skill and outcome in FORMATS[fmt].closing
     if not (needs_promotion or needs_pending_removal or closes):
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
-        finalised = marker_line(outcome, "done", False, marker.fmt, marker.seen) + body[header_end:]  # type: ignore
+        finalised = marker_line(outcome, "done", False, marker.fmt, marker.seen,  # type: ignore[union-attr]
+                                marker.category, marker.reopened) + body[header_end:]  # type: ignore[union-attr]
         watch.put_comment(comment["id"], finalised)  # type: ignore[index]
     if needs_pending_removal:
         watch.remove_label(labels["pending"])
@@ -592,25 +592,12 @@ class Watch:
                  fmt: str, expected: Expectation) -> None:
         self.gh, self.number, self.labels, self.trusted_logins, self.fmt = gh, number, labels, trusted_logins, fmt
         self.expected = expected
-        # Category label -> whether this run's result leaves it set; see will_set.
-        self.settles: Dict[str, bool] = {}
-
-    def will_set(self, add: Sequence[str], remove: Sequence[str]) -> None:
-        """Count a category label that is already as this result sets it as this run's own write.
-
-        A retried apply reuses the investigation's expectation, so an earlier attempt's category writes
-        would otherwise look like a person's.
-        """
-        categories = category_labels(self.labels)
-        self.settles = {label: label in add for label in (*add, *remove) if label in categories}
 
     def require(self) -> None:
         """Raise IssueChanged unless the issue, read fresh, is as expected."""
         comments = self.gh.comments(self.number) if FORMATS[self.fmt].watch_all else []
         issue = self.gh.issue(self.number)
         current = snapshot(self.gh, self.number, self.labels, self.trusted_logins, self.fmt, issue, comments)
-        settled = {label for label, kept in self.settles.items() if (label in current.labels) == kept}
-        self.expected = self.expected._replace(labels=(self.expected.labels - settled) | (current.labels & settled))
         changed = drift(self.number, self.expected, issue, current, outcome_labels(self.labels))
         if changed:
             raise IssueChanged(changed)
@@ -1014,10 +1001,11 @@ def is_issue(gh: GitHub, number: int) -> bool:
 
 
 def marker_line(outcome: str, status: str, is_new: bool, fmt: Optional[str] = "playbook",
-                seen: Optional[int] = None) -> str:
+                seen: Optional[int] = None, category: Optional[str] = None, reopened: Optional[int] = None) -> str:
     suffix = " new=1" if status == "applying" and is_new else ""
     if fmt == "skill":
-        return f"<!-- agent-triage {SKILL_MARKER_TAG} status={status} outcome={outcome} seen={seen or 0}{suffix} -->"
+        return (f"<!-- agent-triage {SKILL_MARKER_TAG} status={status} outcome={outcome} category={category}"
+                f" reopened={reopened or 0} seen={seen or 0}{suffix} -->")
     return f"<!-- agent-triage status={status} outcome={outcome}{suffix} -->"
 
 
@@ -1096,7 +1084,8 @@ def render_skill(
         if result.get("record_link"):
             lines += ["", result["record_link"]]
     lines += ["", f"**Verified:** {result['verified']}"]
-    return marker_line(result["outcome"], status, is_new, "skill", result["seen"]) + "\n" + "\n".join(lines)
+    return (marker_line(result["outcome"], status, is_new, "skill", result["seen"], result["category"],
+                        result["reopened"]) + "\n" + "\n".join(lines))
 
 
 def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
@@ -1252,7 +1241,12 @@ def prepare_skill(watch: Watch, issue: Dict[str, Any], result: Dict[str, Any]) -
 
 
 def set_labels(watch: Watch, add: Sequence[str], remove: Sequence[str]) -> Optional[str]:
-    """Remove stale labels, then add each label in order and confirm it; returns the first that did not land."""
+    """Remove stale labels, then add each label in order and confirm it; returns the first that did not land.
+
+    When one does not land, the labels changed before it are put back, so a retry that reuses the investigation's
+    expectation finds the issue as the investigation saw it.
+    """
+    before = watch.expected.labels
     if remove:
         have = label_names(watch.gh.issue(watch.number))
         for label in remove:
@@ -1260,6 +1254,13 @@ def set_labels(watch: Watch, add: Sequence[str], remove: Sequence[str]) -> Optio
                 watch.remove_label(label)
     for label in add:
         if not watch.add_label(label):
+            try:
+                for removed in sorted(before - watch.expected.labels):
+                    watch.add_label(removed)
+                for added in sorted(watch.expected.labels - before):
+                    watch.remove_label(added)
+            except subprocess.CalledProcessError:
+                pass  # A retry then stops at the labels left changed, and the next run starts from them.
             return label
     return None
 
@@ -1329,7 +1330,6 @@ def write_result(
         result = spec.validate(raw_result, gh, number)
         # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
         add, remove = spec.label_changes(result, labels)
-        watch.will_set(add, remove)
         if spec.prepare is not None:
             result = spec.prepare(watch, issue, result)
     except ValueError as error:
@@ -1344,7 +1344,8 @@ def write_result(
             watch.add_label(labels["pending"])
         print(f"::error::Triage of #{number} failed: {error}")
         return 1
-    result = {**result, "seen": watch.expected.seen}
+    # The skill marker records the reopen count this run started from; recovery checks the issue against it.
+    result = {**result, "seen": watch.expected.seen, "reopened": watch.expected.reopened}
     done_body = spec.render(result, labels, playbook)
     if comment_on_failure:
         watch.put_comment(existing_id, done_body)
