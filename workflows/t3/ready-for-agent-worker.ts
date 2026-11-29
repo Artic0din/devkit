@@ -80,6 +80,9 @@ const LIMITS = {
   maxGraphqlPages: 20,
   // gh paginates up to this many; the scanner filters seen, pre-enrollment and PR-covered issues afterwards.
   maxReadyIssuesScanned: 1000,
+  hostWaitInterval: "2 minutes",
+  // 180 x 2 minutes = 6 hours of waiting for a busy or unreachable host before stopping.
+  hostWaitMaxAttempts: 180,
   // The duplicate-PR guard must see every open PR, or it could start a second implementation.
   maxOpenPrsScanned: 1000,
 } as const;
@@ -2322,10 +2325,17 @@ const readyForAgentWorker = workflow(
         "rfa-workers",
         { limit: 2 },
         Effect.gen(function* () {
-          const claimedHost = yield* step(
-            "claim-host",
+          // Busy hosts are normal contention: wait durably rather than fail, because a failed run
+          // consumes the issue's dispatch key and the scanner never retries it.
+          let claimed: HostConfig | null = null;
+          for (let attempt = 1; attempt <= LIMITS.hostWaitMaxAttempts && claimed === null; attempt++) {
+            if (attempt > 1) {
+              yield* sleep(`host-wait-${attempt}`, LIMITS.hostWaitInterval);
+            }
+            claimed = yield* step(
+            attempt === 1 ? "claim-host" : `claim-host-${attempt}`,
             {
-              returns: ClaimedHostSchema,
+              returns: Schema.NullOr(ClaimedHostSchema),
               retry: { times: 3, schedule: Schedule.exponential("5 seconds") },
             },
             Effect.gen(function* () {
@@ -2382,16 +2392,16 @@ const readyForAgentWorker = workflow(
                 })
               );
 
-              if (!chosenKey) {
-                return yield* Effect.fail(
-                  new Error(
-                    `No free reachable host in [${candidateOrder.join(", ")}] (will retry automatically).`
-                  )
-                );
-              }
-              return workerConfig.hosts[chosenKey];
+              return chosenKey ? workerConfig.hosts[chosenKey] : null;
             })
           );
+          }
+          if (claimed === null) {
+            return yield* stop(
+              `No free reachable host after waiting ${LIMITS.hostWaitMaxAttempts} attempts ${LIMITS.hostWaitInterval} apart.`
+            );
+          }
+          const claimedHost: HostConfig = claimed;
 
           // Engine-managed per-host pool enforces strict 1-at-a-time execution even across resumes.
           return yield* within(
