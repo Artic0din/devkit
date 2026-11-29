@@ -1815,7 +1815,12 @@ class SkillFormatTests(unittest.TestCase):
                                                      " leaving it alone.\n")
                     os.environ["TRIAGE_EXPECT"] = "{}"
                     self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 2)
-        self.assertEqual([c["body"] for c in gh.comments(1)], ["More detail."])
+                    self.assertEqual([c["body"] for c in gh.comments(1)], ["More detail."])
+                    # Back as the investigation saw it, so apply goes ahead and records what it saw.
+                    gh.issues[1]["labels"] = [{"name": "needs-triage"}]
+                    os.environ["TRIAGE_EXPECT"] = expect
+                    self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 0)
+        self.assertEqual([c["body"] for c in gh.comments(1)], ["More detail.", marker("ready-for-agent", seen=100) + BRIEF])
 
     def test_playbook_apply_still_only_stops_for_a_close_or_a_decision_label(self) -> None:
         # The playbook keeps its rules: a pending label removed mid-run does not stop it.
