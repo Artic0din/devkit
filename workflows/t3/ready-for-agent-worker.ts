@@ -3498,9 +3498,13 @@ const readyForAgentScanner = workflow(
             if (seenKeys.has(key)) continue;
 
             if (!repoConfig.drainBacklog) {
-              const labelInfo = yield* trySync(() =>
-                fetchReadyLabelInfo(repoConfig.repo, candidate.number)
-              );
+              let labelInfo: { labeledBy: string | null; labeledAt: string | null };
+              try {
+                labelInfo = fetchReadyLabelInfo(repoConfig.repo, candidate.number);
+              } catch {
+                // Defer just this issue to the next tick; don't abort the scan or treat it as unlabelled.
+                continue;
+              }
               const effectiveAt = labelInfo.labeledAt ?? candidate.createdAt;
               if (effectiveAt <= enrolledAt) {
                 continue;
