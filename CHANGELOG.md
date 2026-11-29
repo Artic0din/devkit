@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.18.0] - 2026-11-29
+
+### Features
+
+- **Releases**: Adopt automated changelog and release workflow ([#125](https://github.com/Artic0din/devkit/pull/125), [`7d824136`](https://github.com/Artic0din/devkit/commit/7d824136))
+
 ## [0.17.0] - 2026-11-29
 
 ### Features
