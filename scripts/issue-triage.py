@@ -909,10 +909,13 @@ def validate_skill_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
 
 
 def log_text(text: str) -> str:
-    """Agent text as one log line that a CI runner cannot read as a workflow command."""
-    line = re.sub(r"^::", ":\u200b:", " ".join(text.split()))
-    # Actions still parses the legacy "##[command]" form anywhere in a line.
-    return line.replace("##[", "#\u200b#[")
+    """Untrusted text as one redacted log line that a CI runner cannot read as a workflow command.
+
+    Every "::" is broken, not only a leading one, so the text stays inert wherever a caller places it;
+    Actions also still parses the legacy "##[command]" form anywhere in a line.
+    """
+    line = " ".join(redact(text).split())
+    return line.replace("::", ":\u200b:").replace("##[", "#\u200b#[")
 
 
 def is_issue(gh: GitHub, number: int) -> bool:
@@ -1152,7 +1155,7 @@ def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any
             raise ValueError(f"the out-of-scope pull request {pull['html_url']} was closed without merging,"
                              " so a person rejected the record; triage this issue by hand")
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip() or str(error)
+        detail = log_text(error.stderr or "") or f"gh exited with status {error.returncode}"
         raise ValueError(f"the out-of-scope pull request from `{branch}` could not be opened: {detail}") from error
     if pull is not None:
         proposed = f", proposed in {pull['html_url']}"

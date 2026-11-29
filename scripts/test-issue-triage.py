@@ -1470,6 +1470,36 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.comments(1), [])
                 self.assertEqual(gh.pulls, [])
 
+    def test_failure_output_never_echoes_model_values_or_raw_gh_errors(self) -> None:
+        # Review 2: an invalid value shaped like a token was echoed, and gh stderr became a workflow command.
+        token = "ghp_" + "t" * 36
+        gh = skill_issue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, skill_result(state=token)), 1)
+        self.assertEqual(out.getvalue(), "::error::Triage of #1 failed: state must be one of needs-info, ready-for-agent,"
+                                         " ready-for-human, wontfix\n")
+
+        def fail(*_: Any) -> None:
+            raise subprocess.CalledProcessError(1, ["gh", "api"], "", f"gh: Validation Failed\n::error::forged {token}\n"
+                                                                     "##[warning]also forged\n")
+
+        gh = skill_issue()
+        gh.create_pull = fail  # type: ignore[method-assign]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual(out.getvalue(), "::error::Triage of #1 failed: the out-of-scope pull request from"
+                                         f" `{OOS_BRANCH}` could not be opened: gh: Validation Failed :\u200b:error:\u200b:forged"
+                                         " [REDACTED_GITHUB_TOKEN] #\u200b#[warning]also forged\n")
+        gh = skill_issue()
+        gh.create_pull = lambda *_: (_ for _ in ()).throw(subprocess.CalledProcessError(4, ["gh"]))  # type: ignore
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual(out.getvalue(), "::error::Triage of #1 failed: the out-of-scope pull request from"
+                                         f" `{OOS_BRANCH}` could not be opened: gh exited with status 4\n")
+
     def test_publication_escaper_is_context_free(self) -> None:
         token = "ghp_" + "a" * 36
         cases = (
@@ -1960,7 +1990,7 @@ class SkillFormatTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(run_skill(gh, 1, skill_result(summary="::error::x\n::warning::y  ##[error]z")), 0)
         self.assertEqual(out.getvalue(),
-                         "#1 triaged as ready-for-agent: :​:error::x ::warning::y #​#[error]z\n")
+                         "#1 triaged as ready-for-agent: :​:error:​:x :​:warning:​:y #​#[error]z\n")
 
     def test_main_applies_the_skill_format(self) -> None:
         gh = FakeGitHub()
