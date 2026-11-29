@@ -1,6 +1,6 @@
 ---
 description: 'Generic code review instructions that can be customized for any project using GitHub Copilot'
-applyTo: '**'
+applyTo: 'scripts/**,hooks/**'
 excludeAgent: ["coding-agent"]
 ---
 
