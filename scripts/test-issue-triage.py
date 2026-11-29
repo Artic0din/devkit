@@ -2197,6 +2197,36 @@ class CheckedWriteTests(unittest.TestCase):
         self.assertIn("**What we still need from you (@​reporter):**", body)
         self.assertIsNone(re.search(r"@[A-Za-z0-9]", body), body)
 
+    def test_block_markdown_in_a_field_cannot_restructure_the_record_or_comment(self) -> None:
+        # Review 3: a fence-only decision opened a code fence that swallowed the record's later headings.
+        cases = (("```", "\\```"), ("~~~ts", "\\~~~ts"), ("# Heading", "\\# Heading"), ("> quote", "\\> quote"),
+                 ("- item", "\\- item"), ("+ item", "\\+ item"), ("1. item", "1\\. item"), ("2) item", "2\\) item"),
+                 ("---", "\\---"), ("* * *", "\\* * *"), ("___", "\\___"), ("===", "\\==="), ("|a|b|", "\\|a|b|"),
+                 ("$$", "\\$$"), ("[x]: https://e.example", "\\[x]: https://e.example"), ("[^1]: n", "\\[^1]: n"),
+                 ("#12 is related", "#12 is related"), ("-x and *y*", "-x and *y*"), ("12.5 seconds", "12.5 seconds"))
+        for raw, safe in cases:
+            with self.subTest(raw=raw):
+                gh = skill_issue()
+                record = {**RECORD, "decision": raw, "reason": raw}
+                self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "enhancement", wontfix=wontfix_section(
+                    "rejected-enhancement", explanation=raw, record=record))), 0)
+                text = gh.branches[OOS_BRANCH][OOS_PATH]
+                self.assertEqual(text, f"# Dark Mode\n\n{safe}\n\n## Why this is out of scope\n\n{safe}\n\n"
+                                       "## Prior requests\n\n- #1: Dark mode\n")
+                self.assertEqual([line for line in text.split("\n") if re.match(r"#{1,6}(?:[ \t]|$)", line)],
+                                 ["# Dark Mode", "## Why this is out of scope", "## Prior requests"])
+                body = gh.pulls[0]["body"]
+                self.assertIn(f"\n## What was rejected\n\nDark Mode: {raw}\n\n## Why\n\n{safe}\n\n## ELI5\n", body)
+                self.assertEqual(gh.comments(1)[0]["body"].split("\n")[1], safe)
+                gh = skill_issue()
+                notes = {"established": [raw], "questions": [raw]}
+                self.assertEqual(run_skill(gh, 1, skill_result("needs-info", notes=notes)), 0)
+                self.assertIn(f"so far:**\n\n- {safe}\n\n**What we still need", gh.comments(1)[0]["body"])
+                self.assertIn(f"reporter):**\n\n- {safe}\n\n**Verified:**", gh.comments(1)[0]["body"])
+                gh = skill_issue()
+                self.assertEqual(run_skill(gh, 1, skill_result(brief={**BRIEF_FIELDS, "out_of_scope": [raw]})), 0)
+                self.assertIn(f"**Out of scope:**\n- {safe}\n\n**Verified:**", gh.comments(1)[0]["body"])
+
     def test_every_write_goes_through_the_one_checked_path(self) -> None:
         # Only Watch calls a GitHub write, so no path can write without first checking the issue.
         tree = ast.parse(Path(triage.__file__).read_text(encoding="utf-8"))
