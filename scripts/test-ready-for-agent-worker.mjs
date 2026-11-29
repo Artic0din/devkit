@@ -1,6 +1,10 @@
 // Offline unit tests for workflows/t3/ready-for-agent-worker.ts.
 // Plain assert script so CI can run it under bun or node: scripts/test-t3-workflows.py drives it.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 let failures = 0;
 const test = (name, fn) => {
@@ -454,6 +458,11 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
   assert.ok(repo.localPath.endsWith("/Projects/example") && !repo.localPath.startsWith("~"));
   assert.equal(repo.repoGuidance, "line one\nline two");
   assert.equal(repo.preferredHost, "b");
+  // Slugs are stored lowercased so run keys, caps and locks can't split on a case-only edit.
+  const mixed = mod.parseWorkerConfig({ ...raw, repos: [{ ...raw.repos[0], repo: "Example-Owner/Example" }] });
+  assert.deepEqual(Object.keys(mixed.repos), ["example-owner/example"]);
+  // Leases key on the environment, so renaming a host key keeps the same lease.
+  assert.equal(mod.hostLeaseKey({ environmentId: "ENV-A" }), mod.hostLeaseKey({ environmentId: "env-a" }));
 
   const bad = (mutate, pattern) => {
     const copy = structuredClone(raw);
@@ -479,7 +488,7 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
   );
   bad(
     (c) => c.repos.push({ ...c.repos[0], repo: "Example-Owner/Example" }),
-    /repos\[1\]\.repo duplicates "Example-Owner\/Example"/
+    /repos\[1\]\.repo duplicates "example-owner\/example"/
   );
   bad((c) => (c.repos[0].localPath = "~/Projects/O'Brien"), /repos\[0\]\.localPath must not contain quotes/);
   bad((c) => (c.repos[0].localPath = "~/Projects/$(rm -rf x)"), /repos\[0\]\.localPath must not contain quotes/);
@@ -505,6 +514,41 @@ test("hasReadyLabel matches the opt-in label case-insensitively", () => {
   assert.equal(mod.hasReadyLabel(["bug", "Ready-For-Agent"]), true);
   assert.equal(mod.hasReadyLabel(["bug"]), false);
   assert.equal(mod.hasReadyLabel([]), false);
+});
+
+test("matchOpenPrForIssue finds a PR by closing reference, body keyword or branch name", () => {
+  const prs = [
+    { number: 1, url: "u1", body: "Unrelated", headRefName: "feat/9-other", closingIssuesReferences: [{ number: 9 }] },
+    { number: 2, url: "u2", body: "Fixes #42", headRefName: "misc" },
+    { number: 3, url: "u3", body: "", headRefName: "fix/77-timer" },
+  ];
+  assert.equal(mod.matchOpenPrForIssue(prs, 9), "u1");
+  assert.equal(mod.matchOpenPrForIssue(prs, 42), "u2");
+  assert.equal(mod.matchOpenPrForIssue(prs, 77), "u3");
+  assert.equal(mod.matchOpenPrForIssue(prs, 4), null);
+  assert.equal(mod.matchOpenPrForIssue(prs, 7), null);
+});
+
+test("buildPreflightScript stays valid sh with or without required tools", () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "rfa-preflight-"));
+  fs.mkdirSync(path.join(repoDir, ".git"));
+  try {
+    for (const requiredTools of [[], ["sh"]]) {
+      const out = execFileSync("sh", ["-c", mod.buildPreflightScript({ localPath: repoDir, requiredTools })], {
+        encoding: "utf8",
+      });
+      assert.equal(out.trim(), "OK", JSON.stringify(requiredTools));
+    }
+    // A linked worktree's .git is a file, not a directory.
+    fs.rmSync(path.join(repoDir, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".git"), "gitdir: /elsewhere\n");
+    const linked = execFileSync("sh", ["-c", mod.buildPreflightScript({ localPath: repoDir, requiredTools: [] })], {
+      encoding: "utf8",
+    });
+    assert.equal(linked.trim(), "OK");
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });
 
 if (failures > 0) {

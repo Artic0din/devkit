@@ -156,6 +156,10 @@ function readStringList(obj: Record<string, unknown>, key: string, where: string
   return (value as string[]).map((v) => v.trim());
 }
 
+export function hostLeaseKey(host: Pick<HostConfig, "environmentId">): string {
+  return host.environmentId.toLowerCase();
+}
+
 export function parseWorkerConfig(raw: unknown): WorkerConfig {
   const root = readObject(raw, "root");
   const ownerLogin = readString(root, "ownerLogin", "root");
@@ -191,10 +195,11 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
   (root.repos as unknown[]).forEach((entry, i) => {
     const where = `repos[${i}]`;
     const r = readObject(entry, where);
-    const repo = readString(r, "repo", where);
+    // Lowercased: GitHub slugs are case-insensitive, but run keys, caps, locks and stored state are not.
+    const repo = readString(r, "repo", where).toLowerCase();
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) invalidConfig(`${where}.repo`, 'must be "owner/name"');
-    if (repoSlugs.has(repo.toLowerCase())) invalidConfig(`${where}.repo`, `duplicates "${repo}"`);
-    repoSlugs.add(repo.toLowerCase());
+    if (repoSlugs.has(repo)) invalidConfig(`${where}.repo`, `duplicates "${repo}"`);
+    repoSlugs.add(repo);
     // Both values are interpolated into the quoted host preflight shell command.
     const localPath = expandHome(readString(r, "localPath", where));
     if (/['"\\$`\r\n]/.test(localPath)) {
@@ -257,7 +262,7 @@ function missingConfigError(): WorkerConfigError {
 
 const HostKeySchema = Schema.String;
 
-// Host key -> run id holding that host's lease, or null when free.
+// Lowercased T3 environment id -> run id holding that host's lease, or null when free.
 const HostLeasesSchema = Schema.Record(Schema.String, Schema.NullOr(Schema.String));
 
 const DailyDispatchEntrySchema = Schema.Struct({
@@ -957,18 +962,22 @@ function getReachableEnvironmentIds(): Set<string> {
   return reachable;
 }
 
-function checkRemoteHostPreflight(host: HostConfig, repo: RepoConfig): { ok: boolean; reason: string } {
+export function buildPreflightScript(repo: Pick<RepoConfig, "localPath" | "requiredTools">): string {
   const toolChecks = repo.requiredTools
     .map((tool) => `command -v ${tool} >/dev/null 2>&1 || { echo "missing tool: ${tool}"; exit 12; }`)
     .join("; ");
-  const script = [
-    `[ -d "${repo.localPath}/.git" ] || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
+  return [
+    // -e, not -d: a linked worktree's .git is a file.
+    `[ -e "${repo.localPath}/.git" ] || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
     toolChecks,
     `echo "OK"`,
   ]
     .filter((part) => part !== "")
     .join("; ");
+}
 
+function checkRemoteHostPreflight(host: HostConfig, repo: RepoConfig): { ok: boolean; reason: string } {
+  const script = buildPreflightScript(repo);
   try {
     const out = execFileSync(
       findBinary("ssh"),
@@ -1018,15 +1027,16 @@ function fetchReadyLabelInfo(
   }
 }
 
-function findOpenPrForIssue(repo: string, issueNumber: number): string | null {
-  interface OpenPrRow {
-    number: number;
-    url: string;
-    body?: string | null;
-    headRefName?: string | null;
-    closingIssuesReferences?: Array<{ number?: number }>;
-  }
-  const prs = runGhJson<OpenPrRow[]>([
+interface OpenPrRow {
+  readonly number: number;
+  readonly url: string;
+  readonly body?: string | null;
+  readonly headRefName?: string | null;
+  readonly closingIssuesReferences?: ReadonlyArray<{ readonly number?: number }>;
+}
+
+function listOpenPrs(repo: string): OpenPrRow[] {
+  return runGhJson<OpenPrRow[]>([
     "pr",
     "list",
     "--repo",
@@ -1038,6 +1048,9 @@ function findOpenPrForIssue(repo: string, issueNumber: number): string | null {
     "--json",
     "number,url,body,headRefName,closingIssuesReferences",
   ]);
+}
+
+export function matchOpenPrForIssue(prs: readonly OpenPrRow[], issueNumber: number): string | null {
   const issueRefRegex = new RegExp(
     `(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\\s+#${issueNumber}\\b`,
     "i"
@@ -1055,6 +1068,10 @@ function findOpenPrForIssue(repo: string, issueNumber: number): string | null {
     }
   }
   return null;
+}
+
+function findOpenPrForIssue(repo: string, issueNumber: number): string | null {
+  return matchOpenPrForIssue(listOpenPrs(repo), issueNumber);
 }
 
 function fetchIssueSnapshot(repo: string, issueNumber: number) {
@@ -2249,7 +2266,7 @@ const readyForAgentWorker = workflow(
     const configText = yield* step("load-config", { returns: ConfigTextSchema }, Effect.sync(readConfigTextOptional));
     if (configText === null) throw missingConfigError();
     const workerConfig = parseWorkerConfig(JSON.parse(configText) as unknown);
-    const repoConfig = workerConfig.repos[payload.repo];
+    const repoConfig = workerConfig.repos[payload.repo.toLowerCase()];
     if (!repoConfig) {
       return yield* stop(`Repository "${payload.repo}" is not in the ready-for-agent allowlist.`);
     }
@@ -2334,29 +2351,27 @@ const readyForAgentWorker = workflow(
                     yield* hostLeasesEntry.get,
                     () => ({})
                   );
+                  // Leases are keyed by environment, not host key, so renaming a key can't free a held machine.
                   // Keep every recorded lease (configured or not) unless its run is gone.
                   const cleaned: Record<string, string | null> = {};
-                  for (const key of new Set([...Object.keys(current), ...workerConfig.hostOrder])) {
-                    const holder = current[key] ?? null;
-                    cleaned[key] = holder && (holder === run.id || heldRunIds.has(holder)) ? holder : null;
+                  const configuredLeases = candidateOrder.map((key) => hostLeaseKey(workerConfig.hosts[key]));
+                  for (const leaseKey of new Set([...Object.keys(current), ...configuredLeases])) {
+                    const holder = current[leaseKey] ?? null;
+                    cleaned[leaseKey] = holder && (holder === run.id || heldRunIds.has(holder)) ? holder : null;
                   }
 
                   for (const key of candidateOrder) {
-                    if (
-                      cleaned[key] === run.id &&
-                      reachable.has(workerConfig.hosts[key].environmentId.toLowerCase())
-                    ) {
+                    const leaseKey = hostLeaseKey(workerConfig.hosts[key]);
+                    if (cleaned[leaseKey] === run.id && reachable.has(leaseKey)) {
                       yield* hostLeasesEntry.set(cleaned);
                       return key;
                     }
                   }
 
                   for (const key of candidateOrder) {
-                    if (
-                      cleaned[key] === null &&
-                      reachable.has(workerConfig.hosts[key].environmentId.toLowerCase())
-                    ) {
-                      const next = { ...cleaned, [key]: run.id };
+                    const leaseKey = hostLeaseKey(workerConfig.hosts[key]);
+                    if (cleaned[leaseKey] === null && reachable.has(leaseKey)) {
+                      const next = { ...cleaned, [leaseKey]: run.id };
                       yield* hostLeasesEntry.set(next);
                       return key;
                     }
@@ -2380,7 +2395,7 @@ const readyForAgentWorker = workflow(
 
           // Engine-managed per-host pool enforces strict 1-at-a-time execution even across resumes.
           return yield* within(
-            `host:${claimedHost.key}`,
+            `host:${hostLeaseKey(claimedHost)}`,
             { limit: 1 },
             Effect.gen(function* () {
               const preflight = yield* step(
@@ -3321,7 +3336,7 @@ const readyForAgentScanner = workflow(
             .filter((r) => r.status === "running" || r.status === "waiting" || r.status === "paused")
             .map((r) => {
               const m = r.key.match(/^rfa-v1:([^#]+)#/);
-              return m ? m[1] : "";
+              return m ? m[1].toLowerCase() : "";
             })
             .filter((s) => s.length > 0)
         );
@@ -3442,6 +3457,8 @@ const readyForAgentScanner = workflow(
             }))
           );
 
+          // Listed once per repository per scan: one lookup per candidate would repeat the same call.
+          let openPrs: OpenPrRow[] | null = null;
           for (const candidate of normalized) {
             const key = `rfa-v1:${repoConfig.repo}#${candidate.number}`;
             if (seenKeys.has(key)) continue;
@@ -3456,9 +3473,10 @@ const readyForAgentScanner = workflow(
               }
             }
 
-            const existingPr = yield* trySync(() =>
-              findOpenPrForIssue(repoConfig.repo, candidate.number)
-            );
+            if (openPrs === null) {
+              openPrs = yield* trySync(() => listOpenPrs(repoConfig.repo));
+            }
+            const existingPr = matchOpenPrForIssue(openPrs, candidate.number);
             if (existingPr) {
               continue;
             }
