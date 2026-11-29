@@ -1705,6 +1705,9 @@ class SkillFormatTests(unittest.TestCase):
             # Review 8: only the first trusted marker was watched, so a later one went unseen.
             "another triage comment": lambda gh: gh.add_comment(
                 1, marker("ready-for-human", status="applying") + "Another run.", BOT),
+            # Review 9: drift ignored a triage comment edited to a failed marker, so apply overwrote the edit.
+            "triage comment marked failed": lambda gh: [c.update(body="<!-- agent-triage status=failed -->\nStop.")
+                                                        for c in gh.comment_store[1]],
         }
         messages = {
             "reopened": r"#1 was reopened during this run; leaving it alone\.\n",
@@ -1716,6 +1719,7 @@ class SkillFormatTests(unittest.TestCase):
             "closed": r"#1 was closed during this run; leaving it alone\.\n",
             "triage comment deleted": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
             "another triage comment": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
+            "triage comment marked failed": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
         }
         writes = ("create_pull", "create_comment", "update_comment", "add_labels", "remove_label")
         for name, change in changes.items():
@@ -1848,6 +1852,18 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.labels_of(1), ["bug", "needs-info"])
         return gh
 
+    def test_prior_triage_note_reaches_the_model_redacted_after_decoding(self) -> None:
+        # Review 9: the earlier note was redacted as raw Markdown, so an entity-encoded secret reached the model.
+        gh = self.awaiting_reply()
+        note = gh.comment_store[1][0]
+        token = "ghp_" + "a" * 36
+        note["body"] = note["body"] + "\nghp&#95;" + "a" * 36 + " and ghp\\_" + "a" * 36
+        gh.add_comment(1, "It crashes on launch, version 2.1.", "reporter")
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        prior = triage.build_context(gh, 1, fmt="skill")["issue"]["prior_triage_note"]
+        self.assertNotIn(token, triage.rendered(prior))
+        self.assertIn("[REDACTED_GITHUB_TOKEN]", prior)
+
     def test_reporter_reply_returns_needs_info_to_triage_and_updates_the_one_comment(self) -> None:
         gh = self.awaiting_reply()
         gh.add_comment(1, "It crashes on launch, version 2.1.", "reporter")
@@ -1855,7 +1871,8 @@ class SkillFormatTests(unittest.TestCase):
                          (True, "#1 was waiting on its reporter, who replied; triaging it again"))
         self.assertEqual(gh.labels_of(1), ["bug", "needs-triage"])
         context = triage.build_context(gh, 1, fmt="skill")
-        self.assertEqual(context["issue"]["prior_triage_note"], NOTES)
+        # The model reads the note as GitHub shows it, so the zero-width break that stops a ping is gone.
+        self.assertEqual(context["issue"]["prior_triage_note"], NOTES.replace("@\u200b", "@"))
         self.assertEqual([c["body"] for c in context["issue"]["comments"]], ["It crashes on launch, version 2.1."])
         self.assertEqual(run_skill(gh, 1, skill_result("ready-for-agent")), 0)
         self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
@@ -2338,7 +2355,9 @@ class AttemptRecordTests(unittest.TestCase):
         corpus = ("a &amp;lt; b", "&lt;b&gt; &amp; &#38;", "&amp;amp;lt;", "&notit; &#0; &#x110000;", "x \\\\. y",
                   "\\\\\\\\.", r"^\d+\.\d+$ and [a-z]\\w*", "C:\\\\Users\\\\me", "trailing \\", "\\&lt; and \\&amp;",
                   "&\u200blt;", f"ghp&#95;{rest}", f"ghp\\_{rest}", f"ghp&amp;#95;{rest}", f"ghp\\\\_{rest}",
-                  "me&#64;example.com", "password&#58; hunter2")
+                  "me&#64;example.com", "password&#58; hunter2",
+                  # Review 9: a second redaction read "[REDACTED]" as an unquoted value and dropped the prose after it.
+                  'password: "hunter2" and the rest stays')
 
         def published(raw: str) -> str:
             gh = skill_issue()
@@ -2357,6 +2376,8 @@ class AttemptRecordTests(unittest.TestCase):
                     shown = gfm_text(direct)
                     for secret in ("ghp_" + rest, "hunter2", "me@example.com"):
                         self.assertNotIn(secret, shown)
+                    if text.endswith("the rest stays"):
+                        self.assertIn("and the rest stays", shown)
         # Kept in a form that renders the same once more, a field can outgrow its limit, which validate refuses.
         self.assertEqual(self.kept(skill_result(summary="&\u200blt;" * 60), 1),
                          "::error::Triage of #1 failed: summary is longer than 300 characters\n")

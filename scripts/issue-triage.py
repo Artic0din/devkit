@@ -205,7 +205,8 @@ REDACTIONS: Sequence[Tuple[str, str]] = (
     (r"(?i)((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED]@"),
     # Leading lookbehinds start a match only at the beginning of a run, keeping long pasted text linear.
     # Quotes or Markdown emphasis around the key, as in **Password**: x, still mark an assignment.
-    (r"""(?i)((?<![\w-])["']?[\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)["'*_~`]*\s*[:=]\s*)("[^"]*"|'[^']*'|[^\r\n]+)""",
+    # An earlier [REDACTED] is matched alone, so a second pass keeps the prose after it.
+    (r"""(?i)((?<![\w-])["']?[\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)["'*_~`]*\s*[:=]\s*)(\[REDACTED\]|"[^"]*"|'[^']*'|[^\r\n]+)""",
      r"\1[REDACTED]"),
     (r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]"),
     (r"/(?:Users|home)/[^/\s]+", "~"),
@@ -619,9 +620,8 @@ def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Ex
             return f"#{number} gained a triage decision during this run ({decided}); leaving it alone."
         changed = ", ".join(sorted(current.labels)) or "none"
         return f"#{number} had its triage labels changed during this run ({changed}); leaving it alone."
-    # A failed marker records no decision: a rerun of a failed run replaces it in place.
-    if (current.marker != expected.marker and (current.marker or (None, None, None))[1] != "failed"
-            or len(current.marker_ids) > 1):
+    # A failed marker in the baseline is replaced in place by a rerun; any change to it during the run is a person's.
+    if current.marker != expected.marker or len(current.marker_ids) > 1:
         return f"#{number} had its triage comment changed during this run; leaving it alone."
     return None
 
@@ -903,7 +903,8 @@ def build_context(
     if FORMATS[fmt].retriage_on_reply:
         # The skill reads its earlier notes so that a re-triage does not ask again what is already settled.
         note = ((triage_comment or {}).get("body") or "").partition("\n")[2] if triage_status == "done" else ""
-        context["issue"]["prior_triage_note"] = redact(note)[:MAX_BODY_CHARS] or None
+        # Decoded before redaction, as GitHub renders it, so an encoded secret is seen and removed.
+        context["issue"]["prior_triage_note"] = rendered(note)[:MAX_BODY_CHARS] or None
     return context
 
 
