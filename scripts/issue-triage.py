@@ -1060,7 +1060,7 @@ def render_skill(
             lines += ["", f"**Why this needs a human:** {brief['why_human']}"]
     elif result["notes"]:
         notes = result["notes"]
-        reporter = f" (@{result['reporter']})" if result.get("reporter") else ""
+        reporter = f" ({result['reporter']})" if result.get("reporter") else ""
         lines += [
             "## Triage Notes", "",
             "**What we've established so far:**", "",
@@ -1226,7 +1226,8 @@ def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, A
 def prepare_skill(watch: Watch, issue: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """Add what the comment takes from GitHub, not the model: the reporter, and the out-of-scope record."""
     login = (issue.get("user") or {}).get("login") or ""
-    reporter = login if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", login) else None
+    # Named through the publication escaper, so the notes never ping the reporter.
+    reporter = publish("@" + login) if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", login) else None
     return {**result, "reporter": reporter, "record_link": record_out_of_scope(watch, issue, result)}
 
 

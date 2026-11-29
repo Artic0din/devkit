@@ -1085,7 +1085,7 @@ BRIEF = ("## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash.\n\n"
          "**Out of scope:**\n- Crash reporting\n\n"
          f"**Verified:** {VERIFIED}")
 NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes on launch.\n\n"
-         "**What we still need from you (@reporter):**\n\n- Which version?\n\n"
+         "**What we still need from you (@\u200breporter):**\n\n- Which version?\n\n"
          f"**Verified:** {VERIFIED}")
 REJECTED_BUG = f"{EXPLANATION}\n\n**Verified:** {VERIFIED}"
 
@@ -2189,6 +2189,13 @@ class CheckedWriteTests(unittest.TestCase):
                 gh.repo_labels = None
         self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
         self.assertEqual([c["body"] for c in gh.comments(1)], [marker("ready-for-agent") + BRIEF])
+
+    def test_needs_info_names_the_reporter_without_a_mention(self) -> None:
+        gh = skill_issue()
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info")), 0)
+        body = gh.comments(1)[0]["body"]
+        self.assertIn("**What we still need from you (@​reporter):**", body)
+        self.assertIsNone(re.search(r"@[A-Za-z0-9]", body), body)
 
     def test_every_write_goes_through_the_one_checked_path(self) -> None:
         # Only Watch calls a GitHub write, so no path can write without first checking the issue.
