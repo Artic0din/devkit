@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.19.0] - 2026-11-29
+
+### Features
+
+- **Triage**: Support local workflow runners in issue-triage.py ([#130](https://github.com/Artic0din/devkit/pull/130), [`6075136d`](https://github.com/Artic0din/devkit/commit/6075136d))
+
 ## [0.18.1] - 2026-11-29
 
 ### Performance
