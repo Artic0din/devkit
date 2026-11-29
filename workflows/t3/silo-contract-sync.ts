@@ -216,8 +216,10 @@ function parseBashArray(scriptText: string | null, varName: string): string[] {
   if (!block?.[1]) return [];
   const out: string[] = [];
   for (const line of block[1].split("\n")) {
-    const cleaned = line.replace(/#.*$/, "").trim();
-    if (cleaned) out.push(cleaned);
+    for (const word of line.replace(/#.*$/, "").trim().split(/\s+/)) {
+      const name = word.replace(/^(['"])(.*)\1$/, "$2");
+      if (name) out.push(name);
+    }
   }
   return out;
 }
@@ -352,6 +354,8 @@ function inspectAllDrift(cfg: SiloContractSyncConfig, targetRef?: string): {
     tvosChangedFiles.push("A\tcontracts/api/v2/fixtures.schema.json (missing in client)");
   } else if (expectedSchemaBlob && expectedSchemaBlob !== clientSchemaBlob) {
     tvosChangedFiles.push("M\tcontracts/api/v2/fixtures.schema.json");
+  } else if (!expectedSchemaBlob && clientSchemaBlob) {
+    tvosChangedFiles.push("D\tcontracts/api/v2/fixtures.schema.json");
   }
 
   for (const [rel, clientBlob] of tvosApiBlobs.entries()) {
@@ -419,6 +423,8 @@ function inspectAllDrift(cfg: SiloContractSyncConfig, targetRef?: string): {
       tvosSettingsChanged.push(`A\tcontracts/settings/v1/${name} (missing in client)`);
     } else if (srvBlob && srvBlob !== clientBlob) {
       tvosSettingsChanged.push(`M\tcontracts/settings/v1/${name}`);
+    } else if (!srvBlob && clientBlob) {
+      tvosSettingsChanged.push(`D\tcontracts/settings/v1/${name}`);
     }
   }
 
@@ -935,5 +941,5 @@ const dailySiloContractSyncWorkflow = workflow(
   })
 );
 
-export { siloContractSyncWorkflow, dailySiloContractSyncWorkflow };
+export { siloContractSyncWorkflow, dailySiloContractSyncWorkflow, parseBashArray };
 export default siloContractSyncWorkflow;

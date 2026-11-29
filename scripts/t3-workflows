@@ -180,6 +180,13 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print(f"nothing to remove ({dest_dir} does not exist)")
         return 0
 
+    if args.dry_run:
+        return _apply_uninstall(dest_dir, args)
+    with install_lock(dest_dir):
+        return _apply_uninstall(dest_dir, args)
+
+
+def _apply_uninstall(dest_dir: Path, args: argparse.Namespace) -> int:
     managed = {src.name: src for src in source_workflow_files()}
     removed = 0
     for name, src in managed.items():

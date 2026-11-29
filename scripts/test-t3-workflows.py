@@ -21,6 +21,20 @@ WORKFLOWS_DIR = REPO_ROOT / "workflows" / "t3"
 DOCS_FILE = REPO_ROOT / "docs" / "t3-workflows.md"
 
 
+def make_git_repo(root: Path, files: dict[str, tuple[str, int]]) -> Path:
+    root.mkdir(parents=True)
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    for rel, (text, mode) in files.items():
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        dest.chmod(mode)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+    return root
+
+
 class T3WorkflowsInstallerTest(unittest.TestCase):
     def run_cli(
         self, *args: str, wf_dir: Path | str, extra_env: dict[str, str] | None = None
@@ -276,9 +290,25 @@ globalThis.T3 = {
   PullRequestStanding: makeSchema("PullRequestStanding"),
 };
 
+const modules = {};
 for (const file of process.argv.slice(2)) {
-  await import(pathToFileURL(path.resolve(file)).href);
+  modules[path.basename(file, ".ts")] = await import(pathToFileURL(path.resolve(file)).href);
 }
+
+const helpers = {};
+const treeOf = (repoPath) => {
+  try {
+    return { tree: Object.fromEntries(modules["dockhand-git-deploy"].listExpectedTree({ repoPath }, "HEAD")) };
+  } catch (err) {
+    return { error: String(err && err.message ? err.message : err) };
+  }
+};
+helpers.plainTree = treeOf(process.env.PLAIN_TREE_REPO);
+helpers.execTree = treeOf(process.env.EXEC_TREE_REPO);
+helpers.bashArray = modules["silo-contract-sync"].parseBashArray(
+  'X=1\nSELECTED=(\n  # comment\n  one "two" \'three\'\n  four # trailing\n)\n',
+  "SELECTED"
+);
 
 const byName = new Map(registered.map((r) => [r.name, r]));
 const results = {};
@@ -314,6 +344,7 @@ console.log(
       hasBody: typeof r.body === "function",
     })),
     results,
+    helpers,
   })
 );
 """
@@ -327,6 +358,10 @@ console.log(
             env = os.environ.copy()
             env["HOME"] = str(fake_home)
             env["T3CODE_WORKFLOWS"] = "~/custom-t3-workflows"
+            plain_repo = make_git_repo(Path(tmp) / "plain", {"café.py": ("x\n", 0o644), "pkg/a b.py": ("y\n", 0o644)})
+            exec_repo = make_git_repo(Path(tmp) / "exec", {"run.sh": ("#!/bin/sh\n", 0o755)})
+            env["PLAIN_TREE_REPO"] = str(plain_repo)
+            env["EXEC_TREE_REPO"] = str(exec_repo)
 
             res = subprocess.run(
                 [runner, str(harness_path), *wf_files],
@@ -350,6 +385,13 @@ console.log(
             for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily"):
                 self.assertTrue(payload["results"][poll_name]["skipped"], poll_name)
                 self.assertIn(expected_expanded, payload["results"][poll_name]["reason"])
+
+            helpers = payload["helpers"]
+            # Unquoted NUL-delimited paths: non-ASCII and spaces stay literal.
+            self.assertEqual(sorted(helpers["plainTree"]["tree"]), ["café.py", "pkg/a b.py"])
+            # Executable modes cannot be reproduced by the writers, so they are rejected up front.
+            self.assertIn("Unsupported Git entry run.sh (mode 100755", helpers["execTree"]["error"])
+            self.assertEqual(helpers["bashArray"], ["one", "two", "three", "four"])
 
             for manual_name in ("dockhand-git-deploy", "silo-contract-sync"):
                 self.assertTrue(payload["results"][manual_name]["threw"], manual_name)

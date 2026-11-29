@@ -25,6 +25,7 @@ const {
 const MAX_BATCH_B64_BYTES = 40_000;
 const MAX_CHUNK_RAW_BYTES = 24_000;
 const MAX_IDLE_WAIT_ATTEMPTS = 36;
+const STARTUP_LOG_WAIT_ATTEMPTS = 20;
 
 interface ServiceImportProbeConfig {
   module: string;
@@ -380,17 +381,20 @@ async function dockhandExec(
 }
 
 function listExpectedTree(cfg: DockhandDeployConfig, targetSha: string): Map<string, string> {
-  const raw = runGit(cfg, ["ls-tree", "-r", targetSha]);
+  // -z: paths arrive unquoted, so non-ASCII and special filenames stay literal.
+  const raw = runGit(cfg, ["ls-tree", "-r", "-z", targetSha]);
   const map = new Map<string, string>();
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    const tabIdx = line.indexOf("\t");
+  for (const entry of raw.split("\0")) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf("\t");
     if (tabIdx === -1) continue;
-    const meta = line.slice(0, tabIdx).split(/\s+/);
-    const relPath = line.slice(tabIdx + 1);
-    if (meta[1] === "blob" && meta[2] && relPath) {
-      map.set(relPath, meta[2]);
+    const [mode, entryType, sha] = entry.slice(0, tabIdx).split(" ");
+    const relPath = entry.slice(tabIdx + 1);
+    // shortcut: only plain 0644 files sync; executables, symlinks and submodules are rejected before any write. Upgrade when a target needs them.
+    if (mode !== "100644" || entryType !== "blob" || !sha) {
+      throw new Error(`Unsupported Git entry ${relPath} (mode ${mode}, type ${entryType}); only regular 100644 files can be deployed`);
     }
+    map.set(relPath, sha);
   }
   return map;
 }
@@ -545,15 +549,16 @@ async function checkRemoteIdle(cfg: DockhandDeployConfig): Promise<{ idle: boole
     "    dash_keys = probe.get('dashboardKeyYamlPath')",
     "    if dash_keys and probe.get('dashboardStatusUrl'):",
     "        dash_key = dig(ycfg, dash_keys)",
-    "        if isinstance(dash_key, str) and dash_key:",
-    "            dreq = urllib.request.Request(probe['dashboardStatusUrl'], headers={probe['secretHeader']: dash_key})",
-    "            with urllib.request.urlopen(dreq, timeout=6) as dr:",
-    "                dbody = json.loads(dr.read().decode('utf-8'))",
-    "            if not isinstance(dbody, dict) or not isinstance(dbody.get('jobs'), dict):",
-    "                raise RuntimeError('Malformed dashboard status response: missing jobs map')",
-    "            for status_name, count in dbody['jobs'].items():",
-    "                if str(status_name).lower() not in terminal and isinstance(count, int) and count > 0:",
-    "                    active.append(f'dashboard:job:{status_name}:{count}')",
+    "        if not isinstance(dash_key, str) or not dash_key:",
+    "            raise RuntimeError('Dashboard key missing from container config YAML')",
+    "        dreq = urllib.request.Request(probe['dashboardStatusUrl'], headers={probe['secretHeader']: dash_key})",
+    "        with urllib.request.urlopen(dreq, timeout=6) as dr:",
+    "            dbody = json.loads(dr.read().decode('utf-8'))",
+    "        if not isinstance(dbody, dict) or not isinstance(dbody.get('jobs'), dict):",
+    "            raise RuntimeError('Malformed dashboard status response: missing jobs map')",
+    "        for status_name, count in dbody['jobs'].items():",
+    "            if str(status_name).lower() not in terminal and isinstance(count, int) and count > 0:",
+    "                active.append(f'dashboard:job:{status_name}:{count}')",
     "print(json.dumps({'idle': len(active) == 0, 'activeItems': active}))",
   ].join("\n");
 
@@ -654,7 +659,7 @@ async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly s
   if (relPaths.length === 0) return;
   const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ paths: relPaths }), "utf8")).toString("base64");
   const py = [
-    "import base64, gzip, json, os, sys",
+    "import base64, gzip, json, os, shutil, sys",
     `root = ${JSON.stringify(cfg.remoteTargetDir)}`,
     `stamp_name = ${JSON.stringify(cfg.stampFile)}`,
     "data = json.loads(gzip.decompress(base64.b64decode(sys.argv[1])).decode('utf-8'))",
@@ -668,6 +673,8 @@ async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly s
     "        os.unlink(dest)",
     "    cur = os.path.dirname(dest)",
     "    while cur != root and cur.startswith(root + os.sep):",
+    "        # Untracked bytecode caches would otherwise keep an emptied directory alive.",
+    "        shutil.rmtree(os.path.join(cur, '__pycache__'), ignore_errors=True)",
     "        try:",
     "            os.rmdir(cur)",
     "        except OSError:",
@@ -965,6 +972,11 @@ const dockhandGitDeployWorkflow = workflow(
             const remote = await readRemoteTreeSnapshot(cfg);
             const delta = computeDelta(expectedTree, remote.blobs);
 
+            // Delete first: an obsolete file or directory may occupy a path the new tree needs.
+            if (delta.toDelete.length > 0) {
+              await deleteRemoteFiles(cfg, delta.toDelete);
+            }
+
             let batchesSent = 0;
             let pending: Array<{ path: string; b64: string }> = [];
 
@@ -1000,10 +1012,6 @@ const dockhandGitDeployWorkflow = workflow(
             }
 
             await flushPending();
-
-            if (delta.toDelete.length > 0) {
-              await deleteRemoteFiles(cfg, delta.toDelete);
-            }
 
             return {
               abortedReason: null,
@@ -1095,20 +1103,8 @@ const dockhandGitDeployWorkflow = workflow(
             if (current.startedAt !== preRestart.startedAt && current.status === "running") {
               reusedCompletedRestart = true;
             } else if (current.status !== "running") {
-              runGit(cfg, ["fetch", cfg.remote, cfg.branch]);
-              const currentRemoteSha = runGit(cfg, ["rev-parse", remoteRef(cfg)]).trim();
-              if (currentRemoteSha !== plan.targetSha) {
-                return {
-                  abortedReason: `${remoteRef(cfg)} advanced from ${plan.shortTargetSha} to ${currentRemoteSha.slice(0, 10)} while container was stopped; aborting stale restart`,
-                  priorStartedAt: preRestart.startedAt,
-                  newStartedAt: current.startedAt,
-                  status: current.status,
-                  health: current.health,
-                  restartCount: current.restartCount,
-                  reusedCompletedRestart: false,
-                  loadedServicesLine: null,
-                };
-              }
+              // Start even if the branch advanced: the verified plan target is on disk and
+              // a stopped container blocks every later poll. The next poll deploys the newer tip.
               const startRes = await dockhandExec(cfg, cfg.dockhandContainer, [
                 "timeout",
                 "30",
@@ -1197,32 +1193,38 @@ const dockhandGitDeployWorkflow = workflow(
               throw new Error(`${cfg.targetContainer} RestartCount is ${after.restartCount} after restart`);
             }
 
-            const logsRes = await dockhandExec(cfg, cfg.dockhandContainer, [
-              "docker",
-              "logs",
-              "--since",
-              after.startedAt,
-              "--tail",
-              "120",
-              cfg.targetContainer,
-            ]);
-            if (logsRes.exitCode !== 0) {
-              throw new Error(`docker logs failed (exit ${logsRes.exitCode}): ${logsRes.stderr.slice(0, 400)}`);
-            }
-            const combinedLogs = `${logsRes.stdout}\n${logsRes.stderr}`;
-            if (combinedLogs.includes("Traceback (most recent call last)")) {
-              throw new Error(`Startup traceback detected in logs:\n${combinedLogs.slice(-800)}`);
-            }
-
+            const loadedPattern = cfg.loadedLogPattern ? new RegExp(cfg.loadedLogPattern, "i") : null;
             let loadedServicesLine: string | null = null;
-            if (cfg.loadedLogPattern) {
-              const loadedMatch = combinedLogs.match(new RegExp(cfg.loadedLogPattern, "i"));
-              if (!loadedMatch) {
+            let combinedLogs = "";
+            for (let attempt = 1; ; attempt += 1) {
+              const logsRes = await dockhandExec(cfg, cfg.dockhandContainer, [
+                "docker",
+                "logs",
+                "--since",
+                after.startedAt,
+                "--tail",
+                "120",
+                cfg.targetContainer,
+              ]);
+              if (logsRes.exitCode !== 0) {
+                throw new Error(`docker logs failed (exit ${logsRes.exitCode}): ${logsRes.stderr.slice(0, 400)}`);
+              }
+              combinedLogs = `${logsRes.stdout}\n${logsRes.stderr}`;
+              if (combinedLogs.includes("Traceback (most recent call last)")) {
+                throw new Error(`Startup traceback detected in logs:\n${combinedLogs.slice(-800)}`);
+              }
+              if (!loadedPattern) break;
+              const loadedMatch = combinedLogs.match(loadedPattern);
+              if (loadedMatch) {
+                loadedServicesLine = loadedMatch[0].trim();
+                break;
+              }
+              if (attempt >= STARTUP_LOG_WAIT_ATTEMPTS) {
                 throw new Error(
-                  `Startup logs missing pattern /${cfg.loadedLogPattern}/i:\n${combinedLogs.slice(-600)}`
+                  `Startup logs missing pattern /${cfg.loadedLogPattern}/i after ${STARTUP_LOG_WAIT_ATTEMPTS * 3}s:\n${combinedLogs.slice(-600)}`
                 );
               }
-              loadedServicesLine = loadedMatch[0].trim();
+              await new Promise((r) => setTimeout(r, 3000));
             }
 
             return {
@@ -1561,5 +1563,5 @@ const pollDockhandGitDeployWorkflow = workflow(
   })
 );
 
-export { dockhandGitDeployWorkflow, pollDockhandGitDeployWorkflow };
+export { dockhandGitDeployWorkflow, pollDockhandGitDeployWorkflow, listExpectedTree };
 export default dockhandGitDeployWorkflow;
