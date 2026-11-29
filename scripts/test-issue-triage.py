@@ -1847,8 +1847,8 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(triage.main(["context", "--format", "skill", "--repo", "o/r", "--issue", "1",
                                               "--out", ctx, "--expect-out", expect_path]), 0)
                 expect = Path(expect_path).read_text(encoding="utf-8")
-                self.assertEqual(json.loads(expect), {"labels": ["needs-triage"], "marker": {"id": None, "status": None},
-                                                      "reopened": 0, "seen": 100})
+                self.assertEqual(json.loads(expect), {"labels": ["needs-triage"], "reopened": 0, "seen": 100,
+                                                      "marker": {"id": None, "status": None, "digest": None}})
                 gh.issues[1]["labels"].append({"name": "ready-for-human"})
                 env = {"TRIAGE_JOB": "success", "TRIAGE_RESULT": skill_result(), "TRIAGE_COMMENT_ON_FAILURE": "0",
                        "TRIAGE_EXPECT": expect}
@@ -2462,8 +2462,8 @@ class AttemptRecordTests(unittest.TestCase):
                 self.assertEqual(self.quiet(lambda: self.assertEqual(
                     triage.main(["gate", *self.COMMAND, "--expect-out", gate_path]), 0)), "#1 is pending triage\n")
                 gated = Path(gate_path).read_text(encoding="utf-8")
-                self.assertEqual(json.loads(gated), {"labels": ["needs-triage"], "marker": {"id": None, "status": None},
-                                                     "reopened": 0, "seen": 0})
+                self.assertEqual(json.loads(gated), {"labels": ["needs-triage"], "reopened": 0, "seen": 0,
+                                                     "marker": {"id": None, "status": None, "digest": None}})
                 gh.add_comment(1, "More detail.", "reporter")
                 gh.issues[1]["labels"] = []
                 os.environ["TRIAGE_EXPECT"] = gated
@@ -2638,6 +2638,49 @@ class HumanChangeTests(unittest.TestCase):
                 self.assertEqual((gh.pull_files(50), gh.branches[OOS_BRANCH][OOS_PATH]), ([OOS_PATH], OOS_CONTENT))
                 self.assertIn("proposed in https://github.com/o/r/pull/50.", gh.comments(1)[0]["body"])
                 self.assertEqual(gh.issues[1]["state"], "closed")
+
+    def test_a_person_editing_the_triage_comment_during_a_rerun_stops_apply(self) -> None:
+        gh = SkillFormatTests.awaiting_reply(self)  # type: ignore[arg-type]
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        with tempfile.TemporaryDirectory() as tmp:
+            gate_path, ctx_path, expect_path = (os.path.join(tmp, name) for name in ("gate", "context", "expect"))
+            with mock.patch.object(triage, "GitHub", return_value=gh), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "output")}, clear=False):
+                self.quiet(lambda: self.assertEqual(triage.main(["gate", *AttemptRecordTests.COMMAND,
+                                                                 "--expect-out", gate_path]), 0))
+                os.environ["TRIAGE_EXPECT"] = Path(gate_path).read_text(encoding="utf-8")
+                self.assertEqual(triage.main(["context", *AttemptRecordTests.COMMAND, "--out", ctx_path,
+                                              "--expect-out", expect_path]), 0)
+                # A maintainer corrects the notes in place, keeping the marker line.
+                corrected = gh.comment_store[1][0]["body"].replace("- Which version?", "- Which version, and which OS?")
+                gh.comment_store[1][0]["body"] = corrected
+                os.environ.update(TRIAGE_EXPECT=Path(expect_path).read_text(encoding="utf-8"), TRIAGE_JOB="success",
+                                  TRIAGE_COMMENT_ON_FAILURE="0", TRIAGE_RESULT=skill_result("ready-for-agent"))
+                writes_before = len(gh.writes)
+                out = self.quiet(lambda: self.assertEqual(triage.main(["apply", *AttemptRecordTests.COMMAND]), 0))
+        self.assertEqual(out, "#1 had its triage comment changed during this run; leaving it alone.\n")
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual((gh.comments(1)[0]["body"], gh.labels_of(1)), (corrected, ["bug", "needs-triage"]))
+
+    def test_the_run_checks_its_comment_as_github_stored_it(self) -> None:
+        # The digest after a write is of the body GitHub returns, so storage that changes it is not a person's edit.
+        gh = skill_issue()
+        real_create, real_update = gh.create_comment, gh.update_comment
+
+        def create(number: int, body: str) -> Dict[str, Any]:
+            real_create(number, body + "\n")
+            gh.comment_store[number][-1]["body"] = body.rstrip("\n") + "\r\n"
+            return gh.comments(number)[-1]
+
+        def update(comment_id: int, body: str) -> Dict[str, Any]:
+            real_update(comment_id, body)
+            stored = next(c for c in gh.comment_store[1] if c["id"] == comment_id)
+            stored["body"] = body + "\r\n"
+            return dict(stored)
+
+        gh.create_comment, gh.update_comment = create, update  # type: ignore[method-assign]
+        self.assertEqual(self.quiet(lambda: run_skill(gh, 1, skill_result())), "#1 triaged as ready-for-agent: Fix the crash.\n")
+        self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
 
     def test_label_events_are_read_from_every_page_of_the_issue_events(self) -> None:
         page = "GET repos/o/r/issues/7/events?per_page=100&page="

@@ -129,12 +129,12 @@ Interface names sit in code spans, where nothing renders, so they get only the r
 Text that is empty once published is refused, and an interface name may not contain a backtick, written plainly or as a reference.
 The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that name the reporter without pinging them, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
 
-`gate --expect-out <file>` writes the issue as the gate left it: its decision, `needs-triage`, and category labels, its triage comment's id and status, its reopen count, and the newest comment id.
+`gate --expect-out <file>` writes the issue as the gate left it: its decision, `needs-triage`, and category labels, its triage comment's id, status, and a SHA-256 digest of its body, its reopen count, and the newest comment id.
 `context --expect-out <file>` writes that again from `TRIAGE_EXPECT` with only the newest comment id moved on to what the investigation saw, so a change after the gate is never taken as the baseline; without `TRIAGE_EXPECT` it writes the issue as it reads it.
 `apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting only the writes it made itself.
 When a label does not land, `apply` puts back the labels it changed before it, so a retry that reuses the expectation finds the issue as the investigation saw it.
 Recovery of an interrupted run, in `gate` or `apply`, and the gate's own label changes check the issue as they first read it in the same way.
-A close, a reopen, a changed decision, category, or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
+A close, a reopen, a changed decision, category, or `needs-triage` label, another triage comment, or an edit to the triage comment that keeps its marker stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
 When an interrupted run's `status=applying` comment records a state label that the issue's label events show landed after that comment was written, and the label is gone now, a person removed it: `gate` and `apply` leave the issue alone.
 That holds whoever removed it, since a local runner posts as the owner's login; only a state label that never landed is applied again.
 `apply` then does this, in order:

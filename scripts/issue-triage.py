@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import html
 import json
 import os
@@ -292,8 +293,8 @@ class GitHub:
     def create_comment(self, number: int, body: str) -> Optional[Dict[str, Any]]:
         return self._api("POST", f"repos/{self.repo}/issues/{number}/comments", {"body": body})
 
-    def update_comment(self, comment_id: int, body: str) -> None:
-        self._api("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
+    def update_comment(self, comment_id: int, body: str) -> Optional[Dict[str, Any]]:
+        return self._api("PATCH", f"repos/{self.repo}/issues/comments/{comment_id}", {"body": body})
 
     def delete_comment(self, comment_id: int) -> None:
         self._api("DELETE", f"repos/{self.repo}/issues/comments/{comment_id}")
@@ -527,15 +528,19 @@ class IssueChanged(Exception):
 class Expectation(NamedTuple):
     """The issue as apply may find it: as the investigation saw it, plus apply's own writes since.
 
-    `marker` is the triage comment's (id, status), and `reopened` the issue's reopen count; each is None
-    where the format does not watch it.
+    `marker` is the triage comment's (id, status, body digest), so an edit that keeps the marker line still
+    counts, and `reopened` the issue's reopen count; each is None where the format does not watch it.
     """
 
     labels: FrozenSet[str]
-    marker: Optional[Tuple[Optional[int], Optional[str]]]
+    marker: Optional[Tuple[Optional[int], Optional[str], Optional[str]]]
     reopened: Optional[int]
     # The newest comment id the investigation saw.
     seen: int
+
+
+def body_digest(body: Optional[str]) -> Optional[str]:
+    return None if body is None else hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def category_labels(labels: Dict[str, str]) -> Set[str]:
@@ -564,7 +569,8 @@ def snapshot(
     marker, status = find_marker(comments, trusted_logins, fmt)
     return Expectation(
         labels=frozenset(label_names(issue) & watched_labels(labels, fmt)),
-        marker=(marker["id"] if marker else None, status) if strict else None,
+        marker=((marker["id"], status, body_digest(marker.get("body") or "")) if marker else (None, None, None))
+        if strict else None,
         reopened=gh.reopen_count(number) if strict else None,
         seen=max((comment.get("id") or 0 for comment in comments
                   if not is_triage_comment(comment, trusted_logins, fmt)), default=0),
@@ -572,7 +578,7 @@ def snapshot(
 
 
 def expectation_json(expect: Expectation) -> str:
-    marker = None if expect.marker is None else {"id": expect.marker[0], "status": expect.marker[1]}
+    marker = None if expect.marker is None else dict(zip(("id", "status", "digest"), expect.marker))
     return json.dumps({"labels": sorted(expect.labels), "marker": marker, "reopened": expect.reopened,
                        "seen": expect.seen})
 
@@ -585,13 +591,14 @@ def parse_expectation(text: str) -> Expectation:
     try:
         data = json.loads(text)
         marker = data["marker"]
-        expect = Expectation(frozenset(data["labels"]), None if marker is None else (marker["id"], marker["status"]),
+        expect = Expectation(frozenset(data["labels"]),
+                             None if marker is None else (marker["id"], marker["status"], marker["digest"]),
                              data["reopened"], data["seen"])
     except (json.JSONDecodeError, KeyError, TypeError) as error:
         raise ValueError("TRIAGE_EXPECT is not an expectation that context wrote") from error
     if not (all(isinstance(label, str) for label in expect.labels) and whole(expect.reopened, True)
-            and whole(expect.seen) and (expect.marker is None or (whole(expect.marker[0], True) and (
-                expect.marker[1] is None or isinstance(expect.marker[1], str))))):
+            and whole(expect.seen) and (expect.marker is None or (whole(expect.marker[0], True) and all(
+                value is None or isinstance(value, str) for value in expect.marker[1:])))):
         raise ValueError("TRIAGE_EXPECT is not an expectation that context wrote")
     return expect
 
@@ -610,7 +617,7 @@ def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Ex
         changed = ", ".join(sorted(current.labels)) or "none"
         return f"#{number} had its triage labels changed during this run ({changed}); leaving it alone."
     # An applying or failed marker is an interrupted write of this run's own, never a decision.
-    if current.marker != expected.marker and (current.marker or (None, None))[1] not in ("applying", "failed"):
+    if current.marker != expected.marker and (current.marker or (None, None, None))[1] not in ("applying", "failed"):
         return f"#{number} had its triage comment changed during this run; leaving it alone."
     return None
 
@@ -658,17 +665,19 @@ class Watch:
         """Replace the triage comment `comment_id`, or post one when it is None; returns the comment's id."""
         self.require()
         if comment_id is None:
-            comment_id = (self.gh.create_comment(self.number, body) or {}).get("id")
+            written = self.gh.create_comment(self.number, body) or {}
+            comment_id = written.get("id")
         else:
-            self.gh.update_comment(comment_id, body)
+            written = self.gh.update_comment(comment_id, body) or {}
         marker = parse_marker(body, self.fmt)
-        self._marker(comment_id, marker.status if marker else None)
+        # The body as GitHub stored it, when it says, so the next check compares like with like.
+        self._marker(comment_id, marker.status if marker else None, written.get("body", body))
         return comment_id
 
     def delete_comment(self, comment_id: int) -> None:
         self.require()
         self.gh.delete_comment(comment_id)
-        self._marker(None, None)
+        self._marker(None, None, None)
 
     def close(self) -> None:
         self.require()
@@ -693,9 +702,9 @@ class Watch:
         kept = (self.expected.labels | (set(added) & watched_labels(self.labels, self.fmt))) - set(removed)
         self.expected = self.expected._replace(labels=frozenset(kept))
 
-    def _marker(self, comment_id: Optional[int], status: Optional[str]) -> None:
+    def _marker(self, comment_id: Optional[int], status: Optional[str], body: Optional[str]) -> None:
         if self.expected.marker is not None:
-            self.expected = self.expected._replace(marker=(comment_id, status))
+            self.expected = self.expected._replace(marker=(comment_id, status, body_digest(body)))
 
 
 def redact(text: str) -> str:
