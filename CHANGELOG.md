@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.22.0] - 2026-11-29
+
+### Features
+
+- **Triage**: Apply /triage skill results with --format skill ([#138](https://github.com/Artic0din/devkit/pull/138), [`fe187c96`](https://github.com/Artic0din/devkit/commit/fe187c96))
+
 ## [0.21.1] - 2026-11-29
 
 ### Fixes
