@@ -970,8 +970,8 @@ export function buildPreflightScript(repo: Pick<RepoConfig, "localPath" | "requi
     .map((tool) => `command -v ${tool} >/dev/null 2>&1 || { echo "missing tool: ${tool}"; exit 12; }`)
     .join("; ");
   return [
-    // -e, not -d: a linked worktree's .git is a file.
-    `[ -e "${repo.localPath}/.git" ] || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
+    // Ask git: it accepts a linked worktree's .git file and rejects a stale or bogus one.
+    `git -C "${repo.localPath}" rev-parse --git-dir >/dev/null 2>&1 || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
     toolChecks,
     `echo "OK"`,
   ]
@@ -3340,7 +3340,8 @@ const readyForAgentScanner = workflow(
         const todayKey = melbourneDateKey(now);
         const nowIso = now.toISOString();
         const existingRuns = yield* runs({ workflow: readyForAgentWorker });
-        const seenKeys = new Set(existingRuns.map((r) => r.key));
+        // Lowercased: runs started before slugs were normalised carry mixed-case keys.
+        const seenKeys = new Set(existingRuns.map((r) => r.key.toLowerCase()));
         const activeRepoNames = new Set(
           existingRuns
             .filter((r) => r.status === "running" || r.status === "waiting" || r.status === "paused")
@@ -3379,7 +3380,7 @@ const readyForAgentScanner = workflow(
               const list = Option.getOrElse(yield* dailyDispatchesEntry.get, () => []);
               let changed = false;
               const updated = list.map((item) => {
-                if (item.state === "pending" && seenKeys.has(item.key)) {
+                if (item.state === "pending" && seenKeys.has(item.key.toLowerCase())) {
                   changed = true;
                   return { ...item, state: "started" as const };
                 }
@@ -3486,8 +3487,12 @@ const readyForAgentScanner = workflow(
             if (openPrs === null) {
               openPrs = yield* trySync(() => listOpenPrs(repoConfig.repo));
             }
-            const existingPr = matchOpenPrForIssue(openPrs, candidate.number);
-            if (existingPr) {
+            if (matchOpenPrForIssue(openPrs, candidate.number)) {
+              continue;
+            }
+            // The cached list can predate a PR opened during this scan; confirm live before dispatching.
+            const livePr = yield* trySync(() => findOpenPrForIssue(repoConfig.repo, candidate.number));
+            if (livePr) {
               continue;
             }
 

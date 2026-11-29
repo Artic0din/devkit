@@ -518,7 +518,7 @@ test("hasReadyLabel matches the opt-in label case-insensitively", () => {
 
 test("matchOpenPrForIssue finds a PR by closing reference, body keyword or branch name", () => {
   const prs = [
-    { number: 1, url: "u1", body: "Unrelated", headRefName: "feat/9-other", closingIssuesReferences: [{ number: 9 }] },
+    { number: 1, url: "u1", body: "Unrelated", headRefName: "misc-a", closingIssuesReferences: [{ number: 9 }] },
     { number: 2, url: "u2", body: "Fixes #42", headRefName: "misc" },
     { number: 3, url: "u3", body: "", headRefName: "fix/77-timer" },
   ];
@@ -529,25 +529,35 @@ test("matchOpenPrForIssue finds a PR by closing reference, body keyword or branc
   assert.equal(mod.matchOpenPrForIssue(prs, 7), null);
 });
 
-test("buildPreflightScript stays valid sh with or without required tools", () => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "rfa-preflight-"));
-  fs.mkdirSync(path.join(repoDir, ".git"));
+test("buildPreflightScript accepts real checkouts and linked worktrees, and rejects bogus .git", () => {
+  const bounded = { encoding: "utf8", timeout: 20_000, maxBuffer: 1024 * 1024 };
+  const run = (localPath, requiredTools = []) =>
+    execFileSync("sh", ["-c", mod.buildPreflightScript({ localPath, requiredTools })], bounded).trim();
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false", ...args], bounded);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rfa-preflight-"));
   try {
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir);
+    git(repoDir, "init", "-q");
+    git(repoDir, "commit", "-q", "--allow-empty", "-m", "init");
     for (const requiredTools of [[], ["sh"]]) {
-      const out = execFileSync("sh", ["-c", mod.buildPreflightScript({ localPath: repoDir, requiredTools })], {
-        encoding: "utf8",
-      });
-      assert.equal(out.trim(), "OK", JSON.stringify(requiredTools));
+      assert.equal(run(repoDir, requiredTools), "OK", JSON.stringify(requiredTools));
     }
-    // A linked worktree's .git is a file, not a directory.
-    fs.rmSync(path.join(repoDir, ".git"), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, ".git"), "gitdir: /elsewhere\n");
-    const linked = execFileSync("sh", ["-c", mod.buildPreflightScript({ localPath: repoDir, requiredTools: [] })], {
-      encoding: "utf8",
-    });
-    assert.equal(linked.trim(), "OK");
+
+    // A linked worktree's .git is a file that git resolves.
+    const linked = path.join(root, "linked");
+    git(repoDir, "worktree", "add", "-q", "--detach", linked);
+    assert.ok(fs.statSync(path.join(linked, ".git")).isFile());
+    assert.equal(run(linked), "OK");
+
+    // A .git file pointing nowhere is not a usable checkout.
+    const bogus = path.join(root, "bogus");
+    fs.mkdirSync(bogus);
+    fs.writeFileSync(path.join(bogus, ".git"), "gitdir: /nonexistent/worktree\n");
+    assert.throws(() => run(bogus), (err) => err.status === 11);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
