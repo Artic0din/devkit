@@ -9,13 +9,15 @@ See docs/github-intake.md for the workflow that calls this.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import subprocess
 import sys
 import urllib.parse
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 OUTCOMES = ("needs-info", "ready-for-agent", "ready-for-human", "duplicate", "wontfix")
 _OUTCOME_PATTERN = "|".join(re.escape(outcome) for outcome in OUTCOMES)
@@ -25,7 +27,6 @@ MARKER_RE = re.compile(
 )
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
-ROLES = ("pending",) + OUTCOMES
 TYPES = ("bug", "feature", "maintenance", "other")
 RECENT_ISSUE_LIMIT = 300
 MAX_COMMENT_PAGES = 30
@@ -50,6 +51,65 @@ RESULT_SCHEMA: Dict[str, Any] = {
         "questions": {"type": "array", "items": {"type": "string"}},
         "related": {"type": "array", "items": {"type": "integer"}},
         "duplicate_of": {"type": ["integer", "null"]},
+    },
+}
+
+# The skill format follows the /triage skill (SKILL.md, AGENT-BRIEF.md, OUT-OF-SCOPE.md).
+SKILL_CATEGORIES = ("bug", "enhancement")
+CONCEPT_PATTERN = "^[a-z0-9]+(-[a-z0-9]+)*$"
+MAX_CONCEPT_CHARS = 64
+MAX_SKILL_COMMENT_CHARS = 12000
+MAX_OUT_OF_SCOPE_CHARS = 20000
+
+
+@dataclass(frozen=True)
+class SkillState:
+    """A state the skill can end in: the wontfix reasons it takes, and whether it closes the issue."""
+
+    reasons: Tuple[str, ...]
+    closes: bool
+
+
+@dataclass(frozen=True)
+class WontfixReason:
+    """Why a wontfix closes: the category it rejects (None for either), and whether it is recorded."""
+
+    category: Optional[str]
+    records_out_of_scope: bool
+
+
+WONTFIX_REASONS: Dict[str, WontfixReason] = {
+    # A built feature is never recorded: it would poison later prior-rejection checks.
+    "already-implemented": WontfixReason(category=None, records_out_of_scope=False),
+    "rejected-bug": WontfixReason(category="bug", records_out_of_scope=False),
+    "rejected-enhancement": WontfixReason(category="enhancement", records_out_of_scope=True),
+}
+SKILL_STATES: Dict[str, SkillState] = {
+    "needs-info": SkillState(reasons=(), closes=False),
+    "ready-for-agent": SkillState(reasons=(), closes=False),
+    "ready-for-human": SkillState(reasons=(), closes=False),
+    "wontfix": SkillState(reasons=tuple(WONTFIX_REASONS), closes=True),
+}
+
+SKILL_RESULT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["category", "state", "wontfix_reason", "summary", "comment", "out_of_scope"],
+    "properties": {
+        "category": {"type": "string", "enum": list(SKILL_CATEGORIES)},
+        "state": {"type": "string", "enum": list(SKILL_STATES)},
+        "wontfix_reason": {"type": ["string", "null"], "enum": list(WONTFIX_REASONS) + [None]},
+        "summary": {"type": "string"},
+        "comment": {"type": "string"},
+        "out_of_scope": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["concept", "content"],
+            "properties": {
+                "concept": {"type": "string", "pattern": CONCEPT_PATTERN},
+                "content": {"type": "string"},
+            },
+        },
     },
 }
 
@@ -90,15 +150,21 @@ class GitHub:
     def __init__(self, repo: str) -> None:
         self.repo = repo
 
-    def _api(self, method: str, path: str, payload: Optional[Any] = None) -> Any:
+    def _api(self, method: str, path: str, payload: Optional[Any] = None, missing_ok: bool = False) -> Any:
         cmd = ["gh", "api", "-X", method, path]
         if payload is not None:
             cmd += ["--input", "-"]
         # Argument list without a shell; values are an int issue number and the Actions repository name.
-        out = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             cmd, input=None if payload is None else json.dumps(payload),
-            capture_output=True, text=True, check=True,
-        ).stdout
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            # gh reports a missing resource as "Not Found (HTTP 404)" on stderr.
+            if missing_ok and "(HTTP 404)" in proc.stderr:
+                return None
+            raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+        out = proc.stdout
         return json.loads(out) if out.strip() else None
 
     def issue(self, number: int) -> Dict[str, Any]:
@@ -142,6 +208,41 @@ class GitHub:
     def delete_comment(self, comment_id: int) -> None:
         self._api("DELETE", f"repos/{self.repo}/issues/comments/{comment_id}")
 
+    def close_issue(self, number: int) -> None:
+        self._api("PATCH", f"repos/{self.repo}/issues/{number}", {"state": "closed", "state_reason": "not_planned"})
+
+    def default_branch(self) -> str:
+        return self._api("GET", f"repos/{self.repo}")["default_branch"]
+
+    def branch_sha(self, branch: str) -> Optional[str]:
+        ref = self._api("GET", f"repos/{self.repo}/git/ref/heads/{branch}", missing_ok=True)
+        return ref["object"]["sha"] if ref else None
+
+    def create_branch(self, branch: str, sha: str) -> None:
+        self._api("POST", f"repos/{self.repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    def file_on_branch(self, path: str, branch: str) -> Optional[Tuple[str, str]]:
+        """The file's text and blob sha on the branch, or None when it does not exist there."""
+        found = self._api("GET", f"repos/{self.repo}/contents/{path}?ref={urllib.parse.quote(branch, safe='')}",
+                          missing_ok=True)
+        return (base64.b64decode(found["content"]).decode("utf-8"), found["sha"]) if found else None
+
+    def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str]) -> None:
+        payload = {"message": message, "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                   "branch": branch}
+        if sha:
+            payload["sha"] = sha
+        self._api("PUT", f"repos/{self.repo}/contents/{path}", payload)
+
+    def find_pull(self, branch: str) -> Optional[Dict[str, Any]]:
+        """The newest pull request from the branch in any state, so a rerun never opens a second one."""
+        head = urllib.parse.quote(f"{self.repo.split('/')[0]}:{branch}", safe="")
+        pulls = self._api("GET", f"repos/{self.repo}/pulls?head={head}&state=all&per_page=1")
+        return pulls[0] if pulls else None
+
+    def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
+        return self._api("POST", f"repos/{self.repo}/pulls", {"title": title, "head": head, "base": base, "body": body})
+
 
 def marker_logins(env: Dict[str, str]) -> Set[str]:
     """GitHub logins trusted to own automated triage marker comments (case-insensitive)."""
@@ -156,18 +257,26 @@ def comment_on_failure_enabled(env: Dict[str, str]) -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def label_map(env: Dict[str, str]) -> Dict[str, str]:
+# Label roles besides pending. Only roles in OUTCOMES record a decision; skill categories never block triage.
+FORMAT_ROLES: Dict[str, Tuple[str, ...]] = {
+    "playbook": OUTCOMES,
+    "skill": tuple(SKILL_STATES) + SKILL_CATEGORIES,
+}
+
+
+def label_map(env: Dict[str, str], fmt: str = "playbook") -> Dict[str, str]:
     """Role -> repository label, overridable per repository with TRIAGE_LABEL_<ROLE>."""
-    defaults = {role: role for role in OUTCOMES}
+    roles = ("pending",) + FORMAT_ROLES[fmt]
+    defaults = {role: role for role in roles}
     defaults["pending"] = "needs-triage"
-    labels = {role: env.get("TRIAGE_LABEL_" + role.upper().replace("-", "_")) or defaults[role] for role in ROLES}
+    labels = {role: env.get("TRIAGE_LABEL_" + role.upper().replace("-", "_")) or defaults[role] for role in roles}
     if len(set(labels.values())) != len(labels):
         raise ValueError(f"triage role labels must be distinct: {labels}")
     return labels
 
 
 def outcome_labels(labels: Dict[str, str]) -> Set[str]:
-    return {labels[outcome] for outcome in OUTCOMES}
+    return {labels[outcome] for outcome in OUTCOMES if outcome in labels}
 
 
 def label_names(issue: Dict[str, Any]) -> Set[str]:
@@ -206,18 +315,23 @@ def finish_interrupted(
     have: Set[str],
     comments: List[Dict[str, Any]],
     trusted_logins: Optional[Set[str]] = None,
+    closing: FrozenSet[str] = frozenset(),
 ) -> bool:
-    """Finish an interrupted applying-comment promotion or leftover pending-label removal."""
+    """Finish an interrupted applying-comment promotion, pending-label removal, or close."""
     comment, status = find_marker(comments, trusted_logins)
     if status not in ("done", "applying"):
         return False
-    needs_promotion = status == "applying"
-    needs_pending_removal = labels["pending"] in have
-    if not needs_promotion and not needs_pending_removal:
-        return False
     body = comment["body"]  # type: ignore[index]
     _, outcome, _ = parse_marker(body)
-    if outcome not in OUTCOMES or have & outcome_labels(labels) != {labels[outcome]}:
+    if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
+        return False
+    needs_promotion = status == "applying"
+    needs_pending_removal = labels["pending"] in have
+    # The close comes before pending removal, so a finished run (or an older one that never closed) is left
+    # open; only open issues reach here, and one a person reopened keeps their decision.
+    needs_close = (outcome in closing and (needs_promotion or needs_pending_removal)
+                   and gh.issue(number).get("state_reason") != "reopened")
+    if not needs_promotion and not needs_pending_removal and not needs_close:
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
@@ -225,6 +339,8 @@ def finish_interrupted(
         gh.update_comment(comment["id"], finalised)  # type: ignore[index]
     if needs_pending_removal:
         gh.remove_label(number, labels["pending"])
+    if needs_close:
+        gh.close_issue(number)
     return True
 
 
@@ -232,6 +348,13 @@ def redact(text: str) -> str:
     for pattern, replacement in REDACTIONS:
         text = re.sub(pattern, replacement, text)
     return text
+
+
+def strip_images(text: str) -> str:
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[image removed]", text)
+    # Last structural step, so nothing above can reintroduce it: with no "!" before "[", every image
+    # form (inline, reference, collapsed) renders as a plain link, which never auto-loads.
+    return re.sub(r"!+(?=\[)", "", text)
 
 
 def sanitise(text: str, limit: int) -> str:
@@ -247,11 +370,7 @@ def sanitise(text: str, limit: int) -> str:
             break
     # Tag stripping is best effort; escaping every "<" left is what guarantees no raw HTML is published.
     text = text.replace("<", "&lt;")
-    text = redact(text)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[image removed]", text)
-    # Last structural step, so nothing above can reintroduce it: with no "!" before "[", every image
-    # form (inline, reference, collapsed) renders as a plain link, which never auto-loads.
-    text = re.sub(r"!+(?=\[)", "", text)
+    text = strip_images(redact(text))
     text = re.sub(r"(?<![\w`])@(?=[A-Za-z0-9])", "@​", text)
     text = text.strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -264,6 +383,7 @@ def gate(
     run_url: str = "",
     trusted_logins: Optional[Set[str]] = None,
     comment_on_failure: bool = True,
+    fmt: str = "playbook",
 ) -> Tuple[bool, str]:
     issue = gh.issue(number)
     if "pull_request" in issue:
@@ -275,7 +395,7 @@ def gate(
     have = label_names(gh.issue(number))
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, FORMATS[fmt].closing):
             return False, f"#{number} finished an interrupted label change"
         return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
     _, status = find_marker(comments, trusted_logins)
@@ -335,16 +455,21 @@ def build_context(
     }
 
 
-def validate_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
+def parse_result(raw: str, required: Sequence[str]) -> Dict[str, Any]:
     try:
         result = json.loads(raw)
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError(f"the triage result was not valid JSON ({error})") from error
     if not isinstance(result, dict):
         raise ValueError("the triage result was not an object")
-    missing = [key for key in RESULT_SCHEMA["required"] if key not in result]
+    missing = [key for key in required if key not in result]
     if missing:
         raise ValueError(f"the triage result is missing {', '.join(missing)}")
+    return result
+
+
+def validate_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
+    result = parse_result(raw, RESULT_SCHEMA["required"])
     if result["outcome"] not in OUTCOMES:
         raise ValueError(f"unknown outcome {result['outcome']!r}")
     if result["type"] not in TYPES:
@@ -389,11 +514,76 @@ def validate_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
     return clean
 
 
+def validate_out_of_scope(record: Any) -> Dict[str, str]:
+    if not (isinstance(record, dict) and isinstance(record.get("concept"), str)
+            and isinstance(record.get("content"), str)):
+        raise ValueError("out_of_scope must be an object with concept and content strings")
+    concept, content = record["concept"], record["content"]
+    # fullmatch, so a trailing newline cannot slip past "$" into a path or branch name.
+    if len(concept) > MAX_CONCEPT_CHARS or not re.fullmatch(CONCEPT_PATTERN, concept):
+        raise ValueError(f"out_of_scope.concept must be a kebab-case slug of at most {MAX_CONCEPT_CHARS} characters")
+    if not content.strip():
+        raise ValueError("out_of_scope.content is empty")
+    if len(content) > MAX_OUT_OF_SCOPE_CHARS:
+        raise ValueError(f"out_of_scope.content is longer than {MAX_OUT_OF_SCOPE_CHARS} characters")
+    # A repository file, not a comment: markup and mentions are inert there, but secrets and images are not.
+    return {"concept": concept, "content": strip_images(redact(content)).strip() + "\n"}
+
+
+def validate_skill_result(raw: str, gh: GitHub, number: int) -> Dict[str, Any]:
+    result = parse_result(raw, SKILL_RESULT_SCHEMA["required"])
+    state, category, reason = result["state"], result["category"], result["wontfix_reason"]
+    if not isinstance(state, str) or state not in SKILL_STATES:
+        raise ValueError(f"unknown state {state!r}")
+    if not isinstance(category, str) or category not in SKILL_CATEGORIES:
+        raise ValueError(f"unknown category {category!r}")
+    allowed = SKILL_STATES[state].reasons
+    if reason is None:
+        if allowed:
+            raise ValueError(f"{state} requires a wontfix_reason")
+    elif not allowed:
+        raise ValueError("wontfix_reason is only allowed with the wontfix state")
+    elif not isinstance(reason, str) or reason not in allowed:
+        raise ValueError(f"unknown wontfix_reason {reason!r}")
+    why = WONTFIX_REASONS[reason] if reason is not None else None
+    if why and why.category and category != why.category:
+        raise ValueError(f"{reason} requires category {why.category}")
+    records = bool(why and why.records_out_of_scope)
+    record = result["out_of_scope"]
+    if record is None:
+        if records:
+            raise ValueError(f"{reason} requires out_of_scope")
+    elif not records:
+        recording = ", ".join(name for name, entry in WONTFIX_REASONS.items() if entry.records_out_of_scope)
+        raise ValueError(f"out_of_scope is only allowed with wontfix_reason {recording}")
+    else:
+        record = validate_out_of_scope(record)
+    for key in ("summary", "comment"):
+        if not isinstance(result[key], str) or not result[key].strip():
+            raise ValueError(f"the triage result has an empty {key}")
+    clean = {
+        "outcome": state,
+        "category": category,
+        "wontfix_reason": reason,
+        "summary": sanitise(result["summary"], MAX_TEXT["summary"]),
+        "comment": sanitise(result["comment"], MAX_SKILL_COMMENT_CHARS),
+        "out_of_scope": record,
+    }
+    if not clean["summary"] or not clean["comment"]:
+        raise ValueError("the triage result has text that is empty once sanitised")
+    return clean
+
+
 def is_issue(gh: GitHub, number: int) -> bool:
     try:
         return "pull_request" not in gh.issue(number)
     except subprocess.CalledProcessError:
         return False
+
+
+def marker_line(outcome: str, status: str, is_new: bool) -> str:
+    suffix = " new=1" if status == "applying" and is_new else ""
+    return f"<!-- agent-triage status={status} outcome={outcome}{suffix} -->"
 
 
 def render_done(
@@ -403,9 +593,8 @@ def render_done(
     status: str = "done",
     is_new: bool = False,
 ) -> str:
-    suffix = " new=1" if status == "applying" and is_new else ""
     lines = [
-        f"<!-- agent-triage status={status} outcome={result['outcome']}{suffix} -->",
+        marker_line(result["outcome"], status, is_new),
         f"**Automated triage:** `{labels[result['outcome']]}` · type: {result['type']}",
         "",
         result["summary"],
@@ -420,6 +609,17 @@ def render_done(
         lines += ["", "**Related:** " + ", ".join(f"#{n}" for n in result["related"])]
     lines += ["", f"<sub>Triaged automatically with {playbook}. A maintainer's label change overrides this.</sub>"]
     return "\n".join(lines)
+
+
+def render_skill(
+    result: Dict[str, Any],
+    labels: Dict[str, str],
+    playbook: str,
+    status: str = "done",
+    is_new: bool = False,
+) -> str:
+    """The skill's own comment under the marker; no footer, since the comment is the whole message."""
+    return marker_line(result["outcome"], status, is_new) + "\n" + result["comment"]
 
 
 def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
@@ -457,6 +657,77 @@ def record_failure(
     upsert_marker(gh, number, marker, render_failed(reason, number, labels["pending"], run_url))
 
 
+def out_of_scope_body(number: int, path: str, result: Dict[str, Any]) -> str:
+    return "\n".join([
+        f"Triage rejected the enhancement requested in #{number} and records the decision in `{path}`,",
+        "so a later request for the same thing gets the same answer.",
+        "",
+        f"Refs #{number}",
+        "",
+        "## What was rejected",
+        "",
+        result["summary"],
+        "",
+        "## Why",
+        "",
+        result["comment"],
+        "",
+        "## ELI5",
+        "",
+        "Someone asked for something this project has decided not to build.",
+        "This file writes down why, so the next person who asks gets the same answer.",
+    ])
+
+
+def record_out_of_scope(gh: GitHub, number: int, result: Dict[str, Any]) -> Dict[str, Any]:
+    """Open, or reuse, the pull request that records a rejected enhancement, and link it from the comment.
+
+    Runs before any issue write: if it fails, the issue keeps its pending label and nothing is posted.
+    """
+    record = result.get("out_of_scope")
+    if not record:
+        return result
+    concept = record["concept"]
+    path = f".out-of-scope/{concept}.md"
+    branch = f"triage/out-of-scope-{concept}-{number}"
+    title = f"docs(out-of-scope): record {concept}"
+    try:
+        base = gh.default_branch()
+        if gh.branch_sha(branch) is None:
+            base_sha = gh.branch_sha(base)
+            if base_sha is None:
+                raise ValueError(f"the default branch `{base}` could not be read")
+            gh.create_branch(branch, base_sha)
+        current = gh.file_on_branch(path, branch)
+        if current is None or current[0] != record["content"]:
+            gh.put_file(path, branch, record["content"], title, current[1] if current else None)
+        pull = gh.find_pull(branch) or gh.create_pull(title, branch, base, out_of_scope_body(number, path, result))
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or "").strip() or str(error)
+        raise ValueError(f"the out-of-scope pull request for `{path}` could not be opened: {detail}") from error
+    link = (f"Recorded as out of scope in [`{path}`](https://github.com/{gh.repo}/blob/{base}/{path})"
+            f", proposed in {pull['html_url']}.")
+    return {**result, "comment": result["comment"] + "\n\n" + link}
+
+
+def set_labels(gh: GitHub, number: int, add: Sequence[str], remove: Sequence[str]) -> Optional[str]:
+    """Remove stale labels, then add each label in order and confirm it; returns the first that did not land."""
+    if remove:
+        have = label_names(gh.issue(number))
+        for label in remove:
+            if label in have:
+                gh.remove_label(number, label)
+    for label in add:
+        try:
+            gh.add_labels(number, [label])
+        except subprocess.CalledProcessError:
+            pass  # The write may have landed before the response was lost; the read below decides.
+        # GitHub also silently drops a label the repository lacks, so only a confirmed label counts.
+        if label not in label_names(gh.issue(number)):
+            return label
+    return None
+
+
 def apply(
     gh: GitHub,
     number: int,
@@ -467,7 +738,9 @@ def apply(
     playbook: str,
     trusted_logins: Optional[Set[str]] = None,
     comment_on_failure: bool = True,
+    fmt: str = "playbook",
 ) -> int:
+    spec = FORMATS[fmt]
     issue = gh.issue(number)
     if issue.get("state") != "open":
         print(f"#{number} was closed during this run; leaving it alone.")
@@ -476,7 +749,7 @@ def apply(
     comments = gh.comments(number)
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, spec.closing):
             print(f"#{number} finished an interrupted label change.")
         else:
             print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
@@ -486,7 +759,7 @@ def apply(
     try:
         if triage_job != "success":
             raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
-        result = validate_result(raw_result, gh, number)
+        result = spec.prepare(gh, number, spec.validate(raw_result, gh, number))
     except ValueError as error:
         if comment_on_failure:
             upsert_marker(gh, number, existing, render_failed(str(error), number, labels["pending"], run_url))
@@ -504,17 +777,15 @@ def apply(
     if decided:
         print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
         return 0
-    done_body = render_done(result, labels, playbook)
+    done_body = spec.render(result, labels, playbook)
+    # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
+    add, remove = spec.label_changes(result, labels)
     if comment_on_failure:
         upsert_marker(gh, number, existing, done_body)
         # Outcome before removing pending: a partial failure leaves a decision the gate respects.
-        try:
-            gh.add_labels(number, [labels[result["outcome"]]])
-        except subprocess.CalledProcessError:
-            pass  # The write may have landed before the response was lost; the read below decides.
-        # GitHub also silently drops a label the repository lacks, so only a confirmed label counts.
-        if labels[result["outcome"]] not in label_names(gh.issue(number)):
-            reason = f"the `{labels[result['outcome']]}` label could not be applied; check that it exists"
+        missing = set_labels(gh, number, add, remove)
+        if missing is not None:
+            reason = f"the `{missing}` label could not be applied; check that it exists"
             record_failure(gh, number, labels, reason, run_url, trusted_logins)
             print(f"::error::Triage of #{number} failed: {reason}")
             return 1
@@ -522,15 +793,12 @@ def apply(
         # Mark the comment as applying until the outcome label is confirmed, and tag brand-new
         # comments with new=1 so retries can delete disposable writes without ever deleting a prior comment.
         is_new_comment = existing is None or existing_is_new
-        applying_body = render_done(result, labels, playbook, status="applying", is_new=is_new_comment)
+        applying_body = spec.render(result, labels, playbook, status="applying", is_new=is_new_comment)
         created = upsert_marker(gh, number, existing, applying_body)
         target_comment_id = existing["id"] if existing else (created["id"] if created and "id" in created else None)
-        try:
-            gh.add_labels(number, [labels[result["outcome"]]])
-        except subprocess.CalledProcessError:
-            pass
-        if labels[result["outcome"]] not in label_names(gh.issue(number)):
-            reason = f"the `{labels[result['outcome']]}` label could not be applied; check that it exists"
+        missing = set_labels(gh, number, add, remove)
+        if missing is not None:
+            reason = f"the `{missing}` label could not be applied; check that it exists"
             try:
                 if existing and existing_status != "applying":
                     gh.update_comment(existing["id"], existing.get("body") or "")
@@ -542,10 +810,52 @@ def apply(
             return 1
         if target_comment_id is not None:
             gh.update_comment(target_comment_id, done_body)
+    # Before pending removal, so the pending label shows finish_interrupted that a failed close is unfinished.
+    if result["outcome"] in spec.closing:
+        gh.close_issue(number)
     if labels["pending"] in have:
         gh.remove_label(number, labels["pending"])
-    print(f"#{number} triaged as {result['outcome']}.")
+    print(f"#{number} triaged as {result['outcome']}: {result['summary']}")
     return 0
+
+
+@dataclass(frozen=True)
+class TriageFormat:
+    """What differs between result formats; gating, markers, retries, and redaction are shared."""
+
+    schema: Dict[str, Any]
+    validate: Callable[[str, GitHub, int], Dict[str, Any]]
+    # A write that must succeed before anything is posted on the issue.
+    prepare: Callable[[GitHub, int, Dict[str, Any]], Dict[str, Any]]
+    render: Callable[..., str]
+    # Labels to add in order (outcome last) and labels to remove.
+    label_changes: Callable[[Dict[str, Any], Dict[str, str]], Tuple[List[str], List[str]]]
+    # Outcomes that close the issue as not planned once applied.
+    closing: FrozenSet[str]
+
+
+FORMATS: Dict[str, TriageFormat] = {
+    "playbook": TriageFormat(
+        schema=RESULT_SCHEMA,
+        validate=validate_result,
+        prepare=lambda gh, number, result: result,
+        render=render_done,
+        label_changes=lambda result, labels: ([labels[result["outcome"]]], []),
+        closing=frozenset(),
+    ),
+    "skill": TriageFormat(
+        schema=SKILL_RESULT_SCHEMA,
+        validate=validate_skill_result,
+        prepare=record_out_of_scope,
+        render=render_skill,
+        # Exactly one category: the chosen one is added and the other removed.
+        label_changes=lambda result, labels: (
+            [labels[result["category"]], labels[result["outcome"]]],
+            [labels[c] for c in SKILL_CATEGORIES if c != result["category"]],
+        ),
+        closing=frozenset(state for state, entry in SKILL_STATES.items() if entry.closes),
+    ),
+}
 
 
 def write_output(name: str, value: str) -> None:
@@ -562,17 +872,19 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--issue", type=int)
     parser.add_argument("--out", help="context: file to write")
     parser.add_argument("--playbook", default="the issue triage playbook", help="apply: playbook name to cite")
+    parser.add_argument("--format", choices=tuple(FORMATS), default="playbook",
+                        help="result format: playbook (default) or skill, for the /triage skill")
     args = parser.parse_args(argv)
 
     if args.command == "schema":
-        print(json.dumps(RESULT_SCHEMA, separators=(",", ":")))
+        print(json.dumps(FORMATS[args.format].schema, separators=(",", ":")))
         return 0
     if not args.repo or not args.issue:
         parser.error("--repo and --issue are required")
     gh = GitHub(args.repo)
     env = dict(os.environ)
     try:
-        labels = label_map(env)
+        labels = label_map(env, args.format)
     except ValueError as error:
         print(f"::error::{error}")
         return 2
@@ -583,7 +895,7 @@ def main(argv: Sequence[str]) -> int:
         try:
             run, reason = gate(
                 gh, args.issue, labels, env.get("TRIAGE_RUN_URL", ""),
-                trusted_logins=trusted_logins, comment_on_failure=comment_on_failure,
+                trusted_logins=trusted_logins, comment_on_failure=comment_on_failure, fmt=args.format,
             )
         except (LabelNotApplied, TooManyComments) as error:
             print(f"::error::{error}")
@@ -603,6 +915,7 @@ def main(argv: Sequence[str]) -> int:
         playbook=args.playbook,
         trusted_logins=trusted_logins,
         comment_on_failure=comment_on_failure,
+        fmt=args.format,
     )
 
 

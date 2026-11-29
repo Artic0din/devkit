@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -24,18 +28,28 @@ RUN_URL = "https://github.com/o/r/actions/runs/1"
 BOT = triage.BOT_LOGIN
 
 
+def file_sha(content: str) -> str:
+    return hashlib.sha1(content.encode("utf-8")).hexdigest()[:8]
+
+
 class FakeGitHub:
     def __init__(self) -> None:
+        self.repo = "o/r"
         self.issues: Dict[int, Dict[str, Any]] = {}
         self.comment_store: Dict[int, List[Dict[str, Any]]] = {}
         self.writes: List[str] = []
         self.next_comment_id = 100
         # When set, labels outside it are silently dropped, as GitHub does for labels the repository lacks.
         self.repo_labels: Optional[set] = None
+        # Branch -> {path: content}; a new branch copies the default branch.
+        self.branches: Dict[str, Dict[str, str]] = {"main": {}}
+        self.pulls: List[Dict[str, Any]] = []
+        self.commit_messages: List[str] = []
 
     def add_issue(self, number: int, labels: List[str], title: str = "t", body: str = "b",
                   pull_request: bool = False, state: str = "open") -> None:
         issue: Dict[str, Any] = {"number": number, "title": title, "body": body, "state": state,
+                                 "state_reason": None,
                                  "user": {"login": "reporter"}, "labels": [{"name": n} for n in labels]}
         if pull_request:
             issue["pull_request"] = {}
@@ -91,6 +105,46 @@ class FakeGitHub:
         self.writes.append(f"delete {comment_id}")
         for number, comments in self.comment_store.items():
             self.comment_store[number] = [c for c in comments if c["id"] != comment_id]
+
+    def close_issue(self, number: int) -> None:
+        self.writes.append(f"close {number}")
+        self.issues[number]["state"] = "closed"
+        self.issues[number]["state_reason"] = "not_planned"
+
+    def default_branch(self) -> str:
+        return "main"
+
+    def branch_sha(self, branch: str) -> Optional[str]:
+        return f"sha-{branch}" if branch in self.branches else None
+
+    def create_branch(self, branch: str, sha: str) -> None:
+        self.writes.append(f"branch {branch} from {sha}")
+        self.branches[branch] = dict(self.branches["main"])
+
+    def file_on_branch(self, path: str, branch: str) -> Optional[tuple]:
+        content = self.branches[branch].get(path)
+        return None if content is None else (content, file_sha(content))
+
+    def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str]) -> None:
+        self.writes.append(f"put {branch} {path} sha={sha}")
+        current = self.branches[branch].get(path)
+        # GitHub rejects a create over an existing file and an update with a stale blob sha.
+        if (current is None) != (sha is None) or (current is not None and sha != file_sha(current)):
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+        self.branches[branch][path] = content
+        self.commit_messages.append(message)
+
+    def find_pull(self, branch: str) -> Optional[Dict[str, Any]]:
+        found = [p for p in self.pulls if p["head"] == branch]
+        return json.loads(json.dumps(found[-1])) if found else None
+
+    def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
+        self.writes.append(f"pull {head}")
+        number = 50 + len(self.pulls)
+        pull = {"number": number, "html_url": f"https://github.com/o/r/pull/{number}",
+                "title": title, "head": head, "base": base, "body": body}
+        self.pulls.append(pull)
+        return json.loads(json.dumps(pull))
 
 
 def result(outcome: str = "ready-for-agent", kind: str = "bug", questions: Optional[List[str]] = None,
@@ -934,6 +988,384 @@ class LocalRunnerTests(unittest.TestCase):
                     self.assertEqual(triage.main(["apply", "--repo", "o/r", "--issue", "3"]), 1)
                     self.assertEqual(len(gh.comments(3)), 2)
                     self.assertNotIn("status=failed", gh.comments(3)[0]["body"])
+
+
+SKILL_LABELS = triage.label_map({}, "skill")
+BRIEF = "## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash."
+OOS_PATH = ".out-of-scope/dark-mode.md"
+OOS_BRANCH = "triage/out-of-scope-dark-mode-1"
+OOS_CONTENT = "# Dark Mode\n\nThis project does not support theming.\n\n## Prior requests\n\n- #1: \"Dark mode\"\n"
+
+
+def skill_result(state: str = "ready-for-agent", category: str = "bug", reason: Optional[str] = None,
+                 out_of_scope: Optional[Dict[str, str]] = None, **extra: Any) -> str:
+    data: Dict[str, Any] = {"category": category, "state": state, "wontfix_reason": reason,
+                            "summary": "One line.", "comment": BRIEF, "out_of_scope": out_of_scope}
+    data.update(extra)
+    return json.dumps(data)
+
+
+def rejected_enhancement(content: str = OOS_CONTENT) -> str:
+    return skill_result("wontfix", "enhancement", "rejected-enhancement",
+                        {"concept": "dark-mode", "content": content}, comment="We will not add dark mode.")
+
+
+def run_skill(gh: FakeGitHub, number: int, raw: str, labels: Optional[Dict[str, str]] = None,
+              comment_on_failure: bool = False) -> int:
+    return triage.apply(gh, number, labels or SKILL_LABELS, raw, "success", RUN_URL, "unused",
+                        comment_on_failure=comment_on_failure, fmt="skill")
+
+
+class SkillFormatTests(unittest.TestCase):
+    def test_schema_command_prints_the_skill_schema(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(triage.main(["schema", "--format", "skill"]), 0)
+        schema = json.loads(out.getvalue())
+        self.assertEqual(schema["required"],
+                         ["category", "state", "wontfix_reason", "summary", "comment", "out_of_scope"])
+        self.assertFalse(schema["additionalProperties"])
+        props = schema["properties"]
+        self.assertEqual(props["category"]["enum"], ["bug", "enhancement"])
+        self.assertEqual(props["state"]["enum"], ["needs-info", "ready-for-agent", "ready-for-human", "wontfix"])
+        self.assertEqual(props["wontfix_reason"]["enum"],
+                         ["already-implemented", "rejected-bug", "rejected-enhancement", None])
+        self.assertEqual(props["out_of_scope"]["type"], ["object", "null"])
+        self.assertEqual(props["out_of_scope"]["required"], ["concept", "content"])
+        self.assertEqual(props["out_of_scope"]["properties"]["concept"]["pattern"], "^[a-z0-9]+(-[a-z0-9]+)*$")
+
+    def test_schema_command_defaults_to_the_playbook_schema(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(triage.main(["schema"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), triage.RESULT_SCHEMA)
+
+    def test_open_states_label_and_comment_without_closing(self) -> None:
+        for state in ("needs-info", "ready-for-agent", "ready-for-human"):
+            with self.subTest(state=state):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                self.assertEqual(run_skill(gh, 1, skill_result(state)), 0)
+                self.assertEqual(gh.labels_of(1), sorted(["bug", state]))
+                comments = gh.comments(1)
+                self.assertEqual(len(comments), 1)
+                self.assertEqual(comments[0]["body"], f"<!-- agent-triage status=done outcome={state} -->\n{BRIEF}")
+                self.assertEqual(gh.issues[1]["state"], "open")
+                self.assertEqual(gh.pulls, [])
+
+    def test_wontfix_without_record_closes_as_not_planned_without_a_pull_request(self) -> None:
+        for reason, category in (("already-implemented", "enhancement"), ("rejected-bug", "bug")):
+            with self.subTest(reason=reason):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                self.assertEqual(run_skill(gh, 1, skill_result("wontfix", category, reason)), 0)
+                self.assertEqual(gh.labels_of(1), sorted([category, "wontfix"]))
+                self.assertEqual(gh.issues[1]["state"], "closed")
+                self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
+                self.assertEqual(gh.pulls, [])
+                self.assertEqual(list(gh.branches), ["main"])
+                self.assertEqual(gh.comments(1)[0]["body"], f"<!-- agent-triage status=done outcome=wontfix -->\n{BRIEF}")
+
+    def test_wontfix_closes_only_after_the_label_is_confirmed_and_the_marker_is_done(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
+        close = gh.writes.index("close 1")
+        self.assertEqual(gh.writes[close + 1:], ["remove 1 needs-triage"])
+        self.assertLess(gh.writes.index("add 1 ['wontfix']"), close)
+        self.assertLess(max(i for i, w in enumerate(gh.writes) if w.startswith("update ")), close)
+
+    def test_unconfirmed_wontfix_label_never_closes(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage", "bug", "enhancement"}
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 1)
+        self.assertEqual(gh.issues[1]["state"], "open")
+        self.assertEqual(gh.comments(1), [])
+        self.assertNotIn("close 1", gh.writes)
+        self.assertIn("needs-triage", gh.labels_of(1))
+
+    def test_category_label_replaces_the_other_category(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["bug", "needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result("ready-for-human", "enhancement")), 0)
+        self.assertEqual(gh.labels_of(1), ["enhancement", "ready-for-human"])
+        self.assertIn("remove 1 bug", gh.writes)
+
+    def test_missing_category_label_fails_before_the_state_label(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage", "ready-for-agent"}
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result()), 1)
+        self.assertEqual(gh.labels_of(1), ["needs-triage"])
+        self.assertEqual(gh.comments(1), [])
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+
+    def test_rejected_enhancement_opens_one_pull_request_and_links_it(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertEqual(len(gh.pulls), 1)
+        pull = gh.pulls[0]
+        self.assertEqual(pull["head"], OOS_BRANCH)
+        self.assertEqual(pull["base"], "main")
+        self.assertEqual(pull["title"], "docs(out-of-scope): record dark-mode")
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], OOS_CONTENT)
+        self.assertEqual(gh.commit_messages, ["docs(out-of-scope): record dark-mode"])
+        self.assertIn("Refs #1", pull["body"])
+        self.assertIn("We will not add dark mode.", pull["body"])
+        self.assertTrue(pull["body"].rstrip().split("\n\n")[-2].startswith("## ELI5"))
+        for attribution in ("Claude", "Co-Authored-By", "Generated with", "AI"):
+            self.assertNotIn(attribution, pull["body"])
+        body = gh.comments(1)[0]["body"]
+        self.assertEqual(body, "<!-- agent-triage status=done outcome=wontfix -->\nWe will not add dark mode.\n\n"
+                               f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
+                               ", proposed in https://github.com/o/r/pull/50.")
+        self.assertEqual(gh.labels_of(1), ["enhancement", "wontfix"])
+        self.assertEqual(gh.issues[1]["state"], "closed")
+        self.assertLess(gh.writes.index(f"pull {OOS_BRANCH}"), gh.writes.index("comment 1"))
+
+    def test_existing_record_is_updated_with_its_blob_sha(self) -> None:
+        gh = FakeGitHub()
+        old = "# Dark Mode\n\n## Prior requests\n\n- #0\n"
+        gh.branches["main"][OOS_PATH] = old
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertIn(f"put {OOS_BRANCH} {OOS_PATH} sha={file_sha(old)}", gh.writes)
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], OOS_CONTENT)
+
+    def test_rerun_after_partial_failure_reuses_the_pull_request(self) -> None:
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage", "bug", "enhancement"}
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual(len(gh.pulls), 1)
+        self.assertEqual(gh.comments(1), [])
+        self.assertEqual(gh.issues[1]["state"], "open")
+        gh.repo_labels = None
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        writes_before = len(gh.writes)
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        rerun = gh.writes[writes_before:]
+        self.assertEqual(len(gh.pulls), 1)
+        self.assertFalse([w for w in rerun if w.startswith(("pull ", "branch ", "put "))])
+        self.assertEqual(len(gh.comments(1)), 1)
+        self.assertIn("https://github.com/o/r/pull/50", gh.comments(1)[0]["body"])
+        self.assertEqual(rerun.count("close 1"), 1)
+
+    def test_pull_request_failure_leaves_the_issue_pending(self) -> None:
+        for broken in ("create_pull", "put_file", "create_branch"):
+            with self.subTest(broken=broken):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+
+                def fail(*_: Any) -> None:
+                    raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+                setattr(gh, broken, fail)
+                self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+                self.assertEqual(gh.labels_of(1), ["needs-triage"])
+                self.assertEqual(gh.comments(1), [])
+                self.assertEqual(gh.issues[1]["state"], "open")
+                self.assertNotIn("close 1", gh.writes)
+
+    def test_invalid_results_are_rejected_with_specific_errors(self) -> None:
+        oos = {"concept": "dark-mode", "content": OOS_CONTENT}
+        cases = (
+            ("not json", "the triage result was not valid JSON"),
+            ("[]", "the triage result was not an object"),
+            (json.dumps({"state": "wontfix"}), "the triage result is missing category, wontfix_reason, summary, comment, out_of_scope"),
+            (skill_result("needs-triage"), "unknown state 'needs-triage'"),
+            (skill_result(category="question"), "unknown category 'question'"),
+            (skill_result(reason="rejected-bug"), "wontfix_reason is only allowed with the wontfix state"),
+            (skill_result("wontfix"), "wontfix requires a wontfix_reason"),
+            (skill_result("wontfix", reason="nope"), "unknown wontfix_reason 'nope'"),
+            (skill_result("wontfix", "bug", "rejected-bug", oos),
+             "out_of_scope is only allowed with wontfix_reason rejected-enhancement"),
+            (skill_result(out_of_scope=oos), "out_of_scope is only allowed with wontfix_reason rejected-enhancement"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement"), "rejected-enhancement requires out_of_scope"),
+            (skill_result("wontfix", "enhancement", "rejected-bug"), "rejected-bug requires category bug"),
+            (skill_result("wontfix", "bug", "rejected-enhancement", oos), "rejected-enhancement requires category enhancement"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "Dark_Mode", "content": "x"}),
+             "out_of_scope.concept must be a kebab-case slug"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "../x", "content": "x"}),
+             "out_of_scope.concept must be a kebab-case slug"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x\n", "content": "x"}),
+             "out_of_scope.concept must be a kebab-case slug"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "a" * 65, "content": "x"}),
+             "out_of_scope.concept must be a kebab-case slug"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x"}),
+             "out_of_scope must be an object with concept and content strings"),
+            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x", "content": " "}),
+             "out_of_scope.content is empty"),
+            (skill_result(summary=" "), "the triage result has an empty summary"),
+            (skill_result(comment=" "), "the triage result has an empty comment"),
+            (skill_result(comment="<!-- only hidden text -->"), "the triage result has text that is empty once sanitised"),
+        )
+        for raw, message in cases:
+            with self.subTest(message=message, raw=raw[:60]):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                with self.assertRaises(ValueError) as caught:
+                    triage.validate_skill_result(raw, gh, 1)
+                self.assertTrue(str(caught.exception).startswith(message), str(caught.exception))
+                self.assertEqual(run_skill(gh, 1, raw), 1)
+                self.assertEqual(gh.labels_of(1), ["needs-triage"])
+                self.assertEqual(gh.comments(1), [])
+                self.assertEqual(gh.pulls, [])
+
+    def test_published_text_is_sanitised_and_the_record_is_redacted(self) -> None:
+        token = "ghp_" + "a" * 36
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        raw = skill_result("wontfix", "enhancement", "rejected-enhancement",
+                           {"concept": "dark-mode", "content": f"# Dark Mode\n\nkey {token} ![p](https://e/p.png)\n"},
+                           comment=f"Ping @maintainer {token} <img src=x>")
+        self.assertEqual(run_skill(gh, 1, raw), 0)
+        body = gh.comments(1)[0]["body"]
+        record = gh.branches[OOS_BRANCH][OOS_PATH]
+        for text in (body, record, gh.pulls[0]["body"]):
+            self.assertNotIn(token, text)
+            self.assertNotIn("![", text)
+        self.assertNotIn("@maintainer", body)
+        self.assertNotIn("<img", body)
+
+    def test_long_comment_is_capped(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result(comment="x" * 20000)), 0)
+        marker = "<!-- agent-triage status=done outcome=ready-for-agent -->\n"
+        self.assertEqual(len(gh.comments(1)[0]["body"]), len(marker) + triage.MAX_SKILL_COMMENT_CHARS)
+
+    def test_label_overrides_cover_categories(self) -> None:
+        labels = triage.label_map({"TRIAGE_LABEL_BUG": "type: bug", "TRIAGE_LABEL_ENHANCEMENT": "type: feature",
+                                   "TRIAGE_LABEL_WONTFIX": "declined"}, "skill")
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage", "type: bug"])
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "enhancement", "already-implemented"), labels), 0)
+        self.assertEqual(gh.labels_of(1), ["declined", "type: feature"])
+        with self.assertRaises(ValueError):
+            triage.label_map({"TRIAGE_LABEL_BUG": "wontfix"}, "skill")
+
+    def test_skill_roles_replace_duplicate_with_categories(self) -> None:
+        self.assertEqual(set(SKILL_LABELS), {"pending", "needs-info", "ready-for-agent", "ready-for-human",
+                                             "wontfix", "bug", "enhancement"})
+        gh = FakeGitHub()
+        gh.add_issue(1, ["duplicate", "bug"])
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertFalse(triage.gate(gh, 1, LABELS)[0])
+
+    def test_playbook_format_is_unchanged_by_category_overrides(self) -> None:
+        self.assertEqual(triage.label_map({"TRIAGE_LABEL_BUG": "x"}), LABELS)
+        self.assertEqual(set(LABELS), {"pending", "needs-info", "ready-for-agent", "ready-for-human",
+                                       "duplicate", "wontfix"})
+
+    def test_interrupted_close_is_finished_on_retry_unless_reopened(self) -> None:
+        for retry in ("gate", "apply", "reopened"):
+            with self.subTest(retry=retry):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                real_close = gh.close_issue
+
+                def fail_close(number: int) -> None:
+                    raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+                gh.close_issue = fail_close  # type: ignore[method-assign]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))
+                gh.close_issue = real_close  # type: ignore[method-assign]
+                self.assertEqual(gh.labels_of(1), ["bug", "needs-triage", "wontfix"])
+                self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=wontfix -->"))
+                if retry == "reopened":
+                    gh.issues[1]["state_reason"] = "reopened"
+                    self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+                    self.assertEqual(gh.issues[1]["state"], "open")
+                    continue
+                if retry == "gate":
+                    self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+                else:
+                    self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
+                self.assertEqual(gh.issues[1]["state"], "closed")
+                self.assertEqual(gh.writes.count("close 1"), 1)
+                self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
+                self.assertEqual(len(gh.comments(1)), 1)
+
+    def test_finished_wontfix_left_open_is_never_closed_on_retry(self) -> None:
+        # Covers older playbook triage, which never closed, and a person who reopened a closed issue.
+        for labels, fmt in ((LABELS, "playbook"), (SKILL_LABELS, "skill")):
+            with self.subTest(fmt=fmt):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["wontfix"])
+                gh.add_comment(1, "<!-- agent-triage status=done outcome=wontfix -->", BOT)
+                self.assertFalse(triage.gate(gh, 1, labels, fmt=fmt)[0])
+                self.assertEqual(gh.issues[1]["state"], "open")
+                self.assertEqual(gh.writes, [])
+
+    def test_main_applies_the_skill_format(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        env = {"TRIAGE_JOB": "success", "TRIAGE_RESULT": skill_result("ready-for-agent", "enhancement"),
+               "TRIAGE_COMMENT_ON_FAILURE": "0", "TRIAGE_LABEL_ENHANCEMENT": "feature"}
+        with mock.patch.object(triage, "GitHub", return_value=gh), mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 0)
+        self.assertEqual(gh.labels_of(1), ["feature", "ready-for-agent"])
+
+
+class RecordingApi(triage.GitHub):
+    """Records each request and answers from a table keyed by method and path."""
+
+    def __init__(self, answers: Dict[str, Any]) -> None:
+        super().__init__("o/r")
+        self.answers = answers
+        self.calls: List[tuple] = []
+
+    def _api(self, method: str, path: str, payload: Optional[Any] = None, missing_ok: bool = False) -> Any:
+        self.calls.append((method, path, payload))
+        answer = self.answers.get(f"{method} {path}")
+        if answer is None and missing_ok:
+            return None
+        return answer
+
+
+class OutOfScopeApiTests(unittest.TestCase):
+    def test_requests_use_the_documented_endpoints(self) -> None:
+        branch = "triage/out-of-scope-dark-mode-7"
+        api = RecordingApi({
+            "GET repos/o/r": {"default_branch": "trunk"},
+            "GET repos/o/r/git/ref/heads/trunk": {"object": {"sha": "abc"}},
+            f"GET repos/o/r/contents/{OOS_PATH}?ref=triage%2Fout-of-scope-dark-mode-7":
+                {"content": base64.b64encode(b"old\n").decode() + "\n", "sha": "blob1"},
+            "GET repos/o/r/pulls?head=o%3Atriage%2Fout-of-scope-dark-mode-7&state=all&per_page=1":
+                [{"html_url": "https://github.com/o/r/pull/9"}],
+        })
+        self.assertEqual(api.default_branch(), "trunk")
+        self.assertEqual(api.branch_sha("trunk"), "abc")
+        self.assertIsNone(api.branch_sha(branch))
+        self.assertEqual(api.file_on_branch(OOS_PATH, branch), ("old\n", "blob1"))
+        self.assertEqual(api.find_pull(branch), {"html_url": "https://github.com/o/r/pull/9"})
+        api.create_branch(branch, "abc")
+        api.put_file(OOS_PATH, branch, "new\n", "docs(out-of-scope): record dark-mode", "blob1")
+        api.create_pull("t", branch, "trunk", "b")
+        api.close_issue(7)
+        self.assertEqual(api.calls[-4:], [
+            ("POST", "repos/o/r/git/refs", {"ref": f"refs/heads/{branch}", "sha": "abc"}),
+            ("PUT", f"repos/o/r/contents/{OOS_PATH}",
+             {"message": "docs(out-of-scope): record dark-mode", "content": base64.b64encode(b"new\n").decode(),
+              "branch": branch, "sha": "blob1"}),
+            ("POST", "repos/o/r/pulls", {"title": "t", "head": branch, "base": "trunk", "body": "b"}),
+            ("PATCH", "repos/o/r/issues/7", {"state": "closed", "state_reason": "not_planned"}),
+        ])
+
+    def test_not_found_is_none_only_when_allowed(self) -> None:
+        missing = subprocess.CompletedProcess([], 1, stdout="", stderr="gh: Not Found (HTTP 404)\n")
+        with mock.patch.object(triage.subprocess, "run", return_value=missing):
+            self.assertIsNone(triage.GitHub("o/r").branch_sha("nope"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                triage.GitHub("o/r").issue(1)
+        broken = subprocess.CompletedProcess([], 1, stdout="", stderr="gh: Server Error (HTTP 500)\n")
+        with mock.patch.object(triage.subprocess, "run", return_value=broken):
+            with self.assertRaises(subprocess.CalledProcessError):
+                triage.GitHub("o/r").branch_sha("nope")
 
 
 if __name__ == "__main__":

@@ -84,13 +84,44 @@ It returns a structured result, and [`scripts/issue-triage.py`](../scripts/issue
   Retry by re-running the failed jobs or running the workflow manually with the issue number.
   If a GitHub write itself fails, the run fails; a retry finishes a half-applied label change without overriding a different human decision.
 - **Untrusted input:** issue text is redacted before it reaches the model and is passed as data, with older comments dropped past a size budget; agent text is redacted, stripped of HTML, images, and hidden markers, and has `@` mentions neutralised before posting.
-- **No side effects:** triage never closes issues, opens issues or PRs, or edits code.
+- **No side effects:** in the default playbook format, triage never closes issues, opens issues or PRs, or edits code.
+  The skill format below is the exception.
 
 ### Local T3 workflow runner
 
 For owned repositories, local T3 Code workflows (`~/.t3/workflows/issue-triage.ts`) can drive [`scripts/issue-triage.py`](../scripts/issue-triage.py) directly instead of running GitHub Actions.
 Each local run isolates the read-only investigator inside a clean `git archive` snapshot of the default branch (omitting `.git/` and ignored local secret files), passes `TRIAGE_MARKER_LOGINS` to include the maintainer login alongside `github-actions[bot]`, and sets `TRIAGE_COMMENT_ON_FAILURE=0` so failures pause inside T3 Workflows without posting failure comments to GitHub.
 Do not enable both the GitHub Actions workflow and the local T3 workflow for the same repository.
+The local workflow follows the `/triage` skill (`SKILL.md`, `AGENT-BRIEF.md`, `OUT-OF-SCOPE.md`) instead of the playbook, and passes `--format skill` to every command.
+
+### Skill result format
+
+`--format skill` (on `gate`, `context`, `schema`, and `apply`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, retry, human-override, label-confirmation, and redaction behaviour above.
+`schema --format skill` prints the result shape:
+
+| Field | Value |
+| --- | --- |
+| `category` | `bug` or `enhancement` |
+| `state` | `needs-info`, `ready-for-agent`, `ready-for-human`, or `wontfix` |
+| `wontfix_reason` | `null`, or for `wontfix` only: `already-implemented`, `rejected-bug` (category `bug`), or `rejected-enhancement` (category `enhancement`) |
+| `summary` | One line for logs |
+| `comment` | The full comment in the skill's format: agent brief, triage notes, or closing explanation |
+| `out_of_scope` | `null`, or for `rejected-enhancement` only: `concept` (a kebab-case slug) and `content` (the whole `.out-of-scope/<concept>.md` file) |
+
+`apply` rejects any other combination with a specific error, and leaves `needs-triage` in place.
+It then does this, in order:
+
+1. For `rejected-enhancement`, opens a PR on the default branch that adds or updates `.out-of-scope/<concept>.md`, from the branch `triage/out-of-scope-<concept>-<issue>`, and links the file and PR from the comment.
+   A rerun reuses the branch and PR.
+   If this step fails, the issue keeps `needs-triage` with no comment, label, or close.
+2. Posts the marker comment: the hidden marker line, then the sanitised `comment`, with no footer.
+3. Adds the category label and removes the other one, then adds and confirms the state label.
+4. For `wontfix`, closes the issue as not planned, then removes `needs-triage`.
+   A retry finishes a close that failed, unless a person reopened the issue.
+
+The skill format adds two label roles, `bug` and `enhancement`, overridable with `TRIAGE_LABEL_BUG` and `TRIAGE_LABEL_ENHANCEMENT`.
+It has no `duplicate` role, so a `duplicate` label never blocks it.
+The local workflow reads a repository's `docs/agents/triage-labels.md` table, when present, and passes each mapped role as a `TRIAGE_LABEL_<ROLE>` override.
 
 Duplicate detection compares the 300 most recent issues; older duplicates need a person.
 An issue with more than 3,000 comments fails the gate with a message asking for manual triage.
@@ -116,3 +147,4 @@ Browser forms need the repository's own templates, and triage of browser and API
 ## Validation
 
 `python3 scripts/test-issue-triage.py` covers gating, outcomes, retries, interrupted label changes, repeated delivery, human overrides, label overrides, duplicates, malformed results, redaction, and context building offline.
+It covers the skill format the same way, including closes, out-of-scope PRs, and every invalid field combination.
