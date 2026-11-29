@@ -309,6 +309,7 @@ const PreflightResultSchema = Schema.Struct({
   reason: Schema.String,
   issueStillOpen: Schema.Boolean,
   readyLabelPresent: Schema.Boolean,
+  ownerTrustHolds: Schema.Boolean,
   existingOpenPrUrl: Schema.NullOr(Schema.String),
 });
 
@@ -971,8 +972,9 @@ export function buildPreflightScript(repo: Pick<RepoConfig, "localPath" | "requi
     .map((tool) => `command -v ${tool} >/dev/null 2>&1 || { echo "missing tool: ${tool}"; exit 12; }`)
     .join("; ");
   return [
-    // Ask git: it accepts a linked worktree's .git file and rejects a stale or bogus one.
-    `git -C "${repo.localPath}" rev-parse --git-dir >/dev/null 2>&1 || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
+    // Ask git for the working-tree root and require it to be localPath itself: this accepts a linked
+    // worktree, and rejects a stale .git pointer or a plain subdirectory of some other checkout.
+    `top=$(git -C "${repo.localPath}" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] && [ "$top" = "$(cd "${repo.localPath}" && pwd -P)" ] || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
     toolChecks,
     `echo "OK"`,
   ]
@@ -2430,6 +2432,11 @@ const readyForAgentWorker = workflow(
                     reason: hostCheck.reason,
                     issueStillOpen: freshIssue.state.toUpperCase() === "OPEN",
                     readyLabelPresent: hasReadyLabel(freshIssue.labels),
+                    ownerTrustHolds: evaluateTrustGate(
+                      freshIssue.authorLogin,
+                      freshIssue.readyLabeledBy,
+                      workerConfig.ownerLogin
+                    ).trusted,
                     existingOpenPrUrl: freshIssue.existingOpenPrUrl,
                   };
                 })
@@ -2441,6 +2448,13 @@ const readyForAgentWorker = workflow(
               // The run may have waited for a host; the owner can withdraw the opt-in meanwhile.
               if (!payload.manual && !preflight.readyLabelPresent) {
                 return yield* skip(`Issue #${issue.number} lost the ${READY_LABEL} label before implementation started.`);
+              }
+              // A run trusted only because the owner applied the label must still have the owner's label
+              // after waiting; someone else may have removed and reapplied it meanwhile.
+              if (trust.trusted && !payload.skipTrustGate && !preflight.ownerTrustHolds) {
+                return yield* skip(
+                  `Issue #${issue.number} is no longer authored or labelled by ${workerConfig.ownerLogin}; re-run once it is.`
+                );
               }
               if (preflight.existingOpenPrUrl) {
                 return yield* skip(`Open PR appeared before start: ${preflight.existingOpenPrUrl}`);

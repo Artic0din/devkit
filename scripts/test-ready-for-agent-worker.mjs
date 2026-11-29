@@ -559,6 +559,11 @@ test("buildPreflightScript accepts real checkouts and linked worktrees, and reje
     assert.ok(fs.statSync(path.join(linked, ".git")).isFile());
     assert.equal(run(linked), "OK");
 
+    // A plain subdirectory of a checkout is not that checkout.
+    const subdir = path.join(repoDir, "nested");
+    fs.mkdirSync(subdir);
+    assert.throws(() => run(subdir), (err) => err.status === 11);
+
     // A .git file pointing nowhere is not a usable checkout.
     const bogus = path.join(root, "bogus");
     fs.mkdirSync(bogus);
