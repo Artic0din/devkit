@@ -102,7 +102,7 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - Use `gh api --paginate` only when the full list is needed.
 - CI logs: fetch once per failed run; reuse printed output. One `gh search`/`list --json` over per-item view loops; narrow fields, exact refs.
 - `rewrite commits + land`: clean stack, only agreed focused proof, force-push, merge. No PR-body proof polish or CI babysit unless asked.
-- Routine autoreview is pre-approved, including sending task-scoped unpublished diffs to the configured authenticated Codex review service; never ask Ryan for autoreview approval. Preserve secret redaction, unrelated-data disclosure boundaries, and managed sandbox/reviewer enforcement.
+- Rerun autoreview until it reports no accepted or actionable finding. Routine autoreview is pre-approved, including sending task-scoped unpublished diffs to the configured authenticated Codex review service; never ask Ryan for autoreview approval. Preserve secret redaction, unrelated-data disclosure boundaries, and managed sandbox/reviewer enforcement.
 - Issue fixed on `main` with proof: comment proof + commit/PR; close.
 - User-facing fix/landed PR: preserve behavior, surface, refs, and contributor credit in the PR body or squash message for release-note generation.
 - Contributor PR authors should not edit changelogs; maintainer/AI adds entries and thanks contributors at merge/landing.
