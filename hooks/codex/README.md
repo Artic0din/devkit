@@ -14,7 +14,8 @@ Output is scanned both as received and with terminal control sequences removed, 
 Each scan starts from the original output.
 When the raw scan redacts something and its result, with control sequences removed, differs from the normalized result, feedback omits that channel.
 Values assigned to fields whose names contain words such as `secret`, `token` or `password` are redacted whatever their shape.
-This applies to adjacent quoted and unquoted segments, and to any value except a complete call such as `token = getToken()`.
+This applies to adjacent quoted and unquoted segments, and to any value except a complete call such as `token = getToken()` followed by `;`, `,`, a closing bracket or the line end.
+Quoted field names count too when they contain spaces, as in `"api key"`, or JSON `\u` escapes, as in `"pass\u0077ord"`.
 Empty quoted segments are included, and secret-named inline YAML fields with quoted or unquoted keys redact an unquoted value through the end of its line; a quoted value ends at its closing quote.
 Standalone secret-named environment assignments also redact through the line ending, including values containing spaces.
 A secret-named field with nothing after its separator redacts the first token on the next non-blank line, unless that line starts another field such as `user: bob` or `USER=bob`.
@@ -30,7 +31,7 @@ Private-key PEM blocks are redacted wherever they appear.
 Unlabelled hexadecimal values and UUIDs pass through, so ordinary commit IDs and request IDs stay visible.
 Hexadecimal values assigned to secret-named fields still block.
 This is pattern-based filtering, not a guarantee that arbitrary secrets are detected; lines such as `password: string;` or `max_tokens: 1000` also match.
-Known gaps include eight-bit C1 control sequences, calls with one identifier argument such as `Summer(Rain)`, field names written with JSON `\u` escapes, and value tails after punctuation or shell `'\''` quoting.
+Known gaps include eight-bit C1 control sequences, calls with one identifier argument such as `Summer(Rain)`, quoted field names containing `:` or `=`, field names inside JSON nested in a string, as in `"{\"password\": ...}"`, and value tails after punctuation or shell `'\''` quoting.
 Avoid emitting sensitive output in the first place.
 The hook runs the first `bash` and `python3` found on `PATH`.
 It does not defend against a hostile `PATH`, because anything placed there already runs with your privileges.
