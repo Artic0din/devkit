@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.18.1] - 2026-11-29
+
+### Performance
+
+- **Context**: Cut always-loaded instructions in this repo ([#126](https://github.com/Artic0din/devkit/pull/126), [`260c4d8e`](https://github.com/Artic0din/devkit/commit/260c4d8e))
+
+### Documentation
+
+- **Agents**: Remove contradictions, duplicates and stale docs ([#127](https://github.com/Artic0din/devkit/pull/127), [`7bdd2036`](https://github.com/Artic0din/devkit/commit/7bdd2036))
+
 ## [0.18.0] - 2026-11-29
 
 ### Features
