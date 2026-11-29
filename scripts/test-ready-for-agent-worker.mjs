@@ -117,6 +117,18 @@ test("evaluateRiskBrake excludes lockfiles, catches docs/CODEOWNERS + renames, a
   assert.equal(labelAdded.tripped, true);
   assert.notEqual(labelAdded.riskFingerprint, safe.riskFingerprint);
 
+  // A label or body edit alone, with the same files, must invalidate an earlier risk approval.
+  const base = {
+    title: "fix(services): align timer icon key",
+    body: "Fixes #25",
+    labels: ["bug"],
+    files: [{ path: "custom_components/airtouch/icons.json", previousPath: null, additions: 1, deletions: 1 }],
+  };
+  const baseFingerprint = mod.evaluateRiskBrake(base).riskFingerprint;
+  assert.notEqual(mod.evaluateRiskBrake({ ...base, labels: ["bug", "docs"] }).riskFingerprint, baseFingerprint);
+  assert.notEqual(mod.evaluateRiskBrake({ ...base, body: "Fixes #25\n\nAlso touches deploy." }).riskFingerprint, baseFingerprint);
+  assert.equal(mod.evaluateRiskBrake({ ...base }).riskFingerprint, baseFingerprint);
+
   const docsCodeowners = mod.evaluateRiskBrake({
     title: "chore: update owners",
     body: "",

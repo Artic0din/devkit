@@ -78,6 +78,8 @@ const LIMITS = {
   riskMaxLines: 500,
   riskMaxFiles: 12,
   maxGraphqlPages: 20,
+  // gh paginates up to this many; the scanner filters seen, pre-enrollment and PR-covered issues afterwards.
+  maxReadyIssuesScanned: 1000,
 } as const;
 
 interface RepoConfig {
@@ -925,7 +927,9 @@ function checkRemoteHostPreflight(host: HostConfig, repo: RepoConfig): { ok: boo
     `[ -d "${repo.localPath}/.git" ] || { echo "missing git checkout: ${repo.localPath}"; exit 11; }`,
     toolChecks,
     `echo "OK"`,
-  ].join("; ");
+  ]
+    .filter((part) => part !== "")
+    .join("; ");
 
   try {
     const out = execFileSync(
@@ -3316,7 +3320,7 @@ const readyForAgentScanner = workflow(
               "--state",
               "open",
               "--limit",
-              "50",
+              String(LIMITS.maxReadyIssuesScanned),
               "--json",
               "number,title,url,createdAt,labels",
             ])
