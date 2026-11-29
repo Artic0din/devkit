@@ -2341,6 +2341,7 @@ class AttemptRecordTests(unittest.TestCase):
     """Review 4: writes a run took for its own, a baseline that moved, and secrets that render from escaped text."""
 
     quiet = CheckedWriteTests.quiet
+    COMMAND = ["--format", "skill", "--repo", "o/r", "--issue", "1"]
 
     def failed_close(self, gh: FakeGitHub) -> None:
         """A wontfix whose close failed, as an interrupted run leaves it."""
@@ -2387,6 +2388,30 @@ class AttemptRecordTests(unittest.TestCase):
                 self.failed_close(gh)
                 self.assertEqual(self.recover(gh, retry), line)
                 self.assertEqual((gh.issues[1]["state"], gh.writes.count("close 1")), ("closed", 1))
+
+    def test_a_change_between_the_gate_and_context_stops_apply(self) -> None:
+        gh = skill_issue([])
+        with tempfile.TemporaryDirectory() as tmp:
+            gate_path, ctx_path, expect_path = (os.path.join(tmp, name) for name in ("gate", "context", "expect"))
+            env = {"GITHUB_OUTPUT": os.path.join(tmp, "output"), "TRIAGE_COMMENT_ON_FAILURE": "0"}
+            with mock.patch.object(triage, "GitHub", return_value=gh), mock.patch.dict(os.environ, env, clear=False):
+                self.assertEqual(self.quiet(lambda: self.assertEqual(
+                    triage.main(["gate", *self.COMMAND, "--expect-out", gate_path]), 0)), "#1 is pending triage\n")
+                gated = Path(gate_path).read_text(encoding="utf-8")
+                self.assertEqual(json.loads(gated), {"labels": ["needs-triage"], "marker": {"id": None, "status": None},
+                                                     "reopened": 0, "seen": 0})
+                gh.add_comment(1, "More detail.", "reporter")
+                gh.issues[1]["labels"] = []
+                os.environ["TRIAGE_EXPECT"] = gated
+                self.assertEqual(triage.main(["context", *self.COMMAND, "--out", ctx_path, "--expect-out", expect_path]), 0)
+                expect = Path(expect_path).read_text(encoding="utf-8")
+                # Only the newest comment the investigation saw moves on; the labels stay the gate's.
+                self.assertEqual(json.loads(expect), {**json.loads(gated), "seen": 100})
+                os.environ.update(TRIAGE_EXPECT=expect, TRIAGE_JOB="success",
+                                  TRIAGE_RESULT=skill_result("wontfix", "bug", "rejected-bug"))
+                out = self.quiet(lambda: self.assertEqual(triage.main(["apply", *self.COMMAND]), 0))
+        self.assertEqual(out, "#1 had its triage labels changed during this run (none); leaving it alone.\n")
+        self.assertEqual(([c["body"] for c in gh.comments(1)], gh.issues[1]["state"]), (["More detail."], "open"))
 
 
 class RecordingApi(triage.GitHub):

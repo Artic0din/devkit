@@ -742,7 +742,9 @@ def gate(
     trusted_logins: Optional[Set[str]] = None,
     comment_on_failure: bool = True,
     fmt: str = "playbook",
+    expect_out: Optional[str] = None,
 ) -> Tuple[bool, str]:
+    """Whether to triage the issue; when it does, writes the issue as the gate left it to `expect_out`."""
     issue = gh.issue(number)
     if "pull_request" in issue:
         return False, f"#{number} is a pull request; triage labels apply to issues only"
@@ -772,9 +774,14 @@ def gate(
             # The skill's needs-info returns to needs-triage once the reporter replies. Pending was added first,
             # so an interrupted swap is retried by the next gate, and apply then updates the notes in place.
             watch.remove_label(labels["needs-info"])
-            return True, f"#{number} was waiting on its reporter, who replied; triaging it again"
     except IssueChanged as change:
         return False, str(change)
+    if expect_out:
+        # The baseline context hands on to apply, so a person's change after the gate stops apply's first write.
+        with open(expect_out, "w", encoding="utf-8") as handle:
+            handle.write(expectation_json(watch.expected))
+    if replied:
+        return True, f"#{number} was waiting on its reporter, who replied; triaging it again"
     return True, f"#{number} is pending triage"
 
 
@@ -1449,7 +1456,7 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--issue", type=int)
     parser.add_argument("--out", help="context: file to write")
-    parser.add_argument("--expect-out", help="context: file to write the issue's state to, for apply's TRIAGE_EXPECT")
+    parser.add_argument("--expect-out", help="gate, context: file to write the issue's state to, for TRIAGE_EXPECT")
     parser.add_argument("--playbook", default="the issue triage playbook", help="apply: playbook name to cite")
     parser.add_argument("--format", choices=tuple(FORMATS), default="playbook",
                         help="result format: playbook (default) or skill, for the /triage skill")
@@ -1475,6 +1482,7 @@ def main(argv: Sequence[str]) -> int:
             run, reason = gate(
                 gh, args.issue, labels, env.get("TRIAGE_RUN_URL", ""),
                 trusted_logins=trusted_logins, comment_on_failure=comment_on_failure, fmt=args.format,
+                expect_out=args.expect_out,
             )
         except (LabelNotApplied, TooManyComments) as error:
             print(f"::error::{error}")
@@ -1482,6 +1490,11 @@ def main(argv: Sequence[str]) -> int:
         print(reason)
         write_output("run", "true" if run else "false")
         return 0
+    try:
+        expect = parse_expectation(env["TRIAGE_EXPECT"]) if env.get("TRIAGE_EXPECT") else None
+    except ValueError as error:
+        print(f"::error::{error}")
+        return 2
     if args.command == "context":
         # One read for both files, so the expectation is the issue exactly as the investigation sees it.
         comments = gh.comments(args.issue)
@@ -1490,15 +1503,12 @@ def main(argv: Sequence[str]) -> int:
         with open(args.out, "w", encoding="utf-8") as handle:
             json.dump(context, handle, indent=1)
         if args.expect_out:
+            found = snapshot(gh, args.issue, labels, trusted_logins, args.format, issue, comments)
+            # The gate's TRIAGE_EXPECT stays the baseline, so a change since the gate is a person's; only the
+            # newest comment the investigation sees moves on.
             with open(args.expect_out, "w", encoding="utf-8") as handle:
-                handle.write(expectation_json(snapshot(gh, args.issue, labels, trusted_logins, args.format,
-                                                       issue, comments)))
+                handle.write(expectation_json(expect._replace(seen=found.seen) if expect else found))
         return 0
-    try:
-        expect = parse_expectation(env["TRIAGE_EXPECT"]) if env.get("TRIAGE_EXPECT") else None
-    except ValueError as error:
-        print(f"::error::{error}")
-        return 2
     return apply(
         gh, args.issue, labels,
         raw_result=env.get("TRIAGE_RESULT", ""),
