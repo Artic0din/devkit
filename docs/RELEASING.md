@@ -35,23 +35,14 @@ A run on a newer commit picks a version past the unpublished tag, and its notes 
 A pre-release tag (`vX.Y.Z-rc.N`) has lower SemVer precedence than `vX.Y.Z`, so the first release after `v0.14.0-rc.1` graduates to `v0.14.0` unless the commits require a larger bump.
 Build metadata (`+...`) is ignored when comparing precedence.
 
-## The first release: v0.13.0
+## Milestone history and initial-release guard
 
-DevKit's automated line starts at `v0.13.0`, after the hand-written `0.12.0` section in `CHANGELOG.md`.
-Everything before it stays under `## [Earlier changes]`.
+DevKit's pre-automation history was backfilled in five milestone releases (`v0.13.0` through `v0.17.0`) covering commits after the `agent-scripts` fork, continuing past the hand-written `0.12.0` section in `CHANGELOG.md`.
+Upstream post-`0.12.0` commits stay archived under `## [Earlier changes]`.
+From `v0.17.0` onward, releases run automatically after **CI** succeeds on `main`.
 
-Until a release is published, automatic runs make no release, and manual runs require both `version` and `from_ref` so a default run cannot publish `v0.1.0` across the whole history.
-Automatic runs summarize how to cut the baseline instead.
-Cut it once by hand:
-
-1. Open **Actions**, select **Release**, and choose **Run workflow** on `main`.
-2. Set `version` to `0.13.0`.
-3. Set `from_ref` to the last `main` commit that `## [Earlier changes]` already describes: the parent of the commit that merged the release automation.
-4. Leave `bump` on `auto`.
-
-The `v0.13.0` notes then cover the release automation and every commit after it.
-`from_ref` must be an ancestor of the released commit, must differ from it, and is refused once any release is published.
-From then on, releases run automatically.
+In a repository with no published exact `vX.Y.Z` release yet, automatic runs make no release, and manual runs require both `version` and `from_ref` so a default run cannot publish `v0.1.0` across the whole history.
+`from_ref` must be an ancestor of the released commit, must differ from it, and is refused once any exact release is published.
 
 ## Running a release by hand
 
