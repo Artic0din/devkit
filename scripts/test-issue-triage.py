@@ -2615,17 +2615,26 @@ class InterruptedRunTests(unittest.TestCase):
     def test_main_reports_an_interrupted_issue_with_its_own_status(self) -> None:
         gh = skill_issue(["needs-triage", "bug"])
         gh.add_comment(1, marker("wontfix", status="applying") + REJECTED_BUG, BOT)
+        gh.add_issue(2, ["bug", "ready-for-agent"])
+        gh.add_comment(2, marker("ready-for-agent") + BRIEF, BOT)
+        gh.add_issue(3, ["bug", "wontfix"], state="closed")
+        gh.add_comment(3, marker("wontfix", status="applying") + REJECTED_BUG, BOT)
         with tempfile.TemporaryDirectory() as tmp:
             output = os.path.join(tmp, "output")
             env = {"GITHUB_OUTPUT": output, "TRIAGE_JOB": "success", "TRIAGE_RESULT": skill_result(),
                    "TRIAGE_COMMENT_ON_FAILURE": "0"}
             with mock.patch.object(triage, "GitHub", return_value=gh), mock.patch.dict(os.environ, env, clear=False):
-                for command in ("gate", "apply"):
+                for command in ("gate", "apply", "check"):
                     with self.subTest(command=command):
                         out = self.quiet(lambda: self.assertEqual(
                             triage.main([command, *AttemptRecordTests.COMMAND]), triage.INTERRUPTED_EXIT))
                         self.assertEqual(out, self.LINE + "\n")
                 self.assertEqual(Path(output).read_text(encoding="utf-8"), "run=false\n")
+                # A finished issue, and a closed one, need nothing: check exits 0 and says nothing.
+                for number in ("2", "3"):
+                    out = self.quiet(lambda: self.assertEqual(
+                        triage.main(["check", "--format", "skill", "--repo", "o/r", "--issue", number]), 0))
+                    self.assertEqual(out, "")
         self.assertEqual(gh.writes, [])
 
 

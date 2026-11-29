@@ -35,7 +35,7 @@ SKILL_MARKER_RE = re.compile(
     rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?P<status>done|applying) outcome=(?P<outcome>{_OUTCOME_PATTERN})"
     rf"(?: seen=(?P<seen>\d+))?(?P<new> new=1)?|status=(?P<failed>failed)) -->(?:\r?\n|$)"
 )
-# gate and apply exit with this when a skill run stopped before its last write: a person finishes the issue.
+# gate, apply, and check exit with this when a skill run stopped before its last write: a person finishes the issue.
 INTERRUPTED_EXIT = 3
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
@@ -1540,7 +1540,7 @@ def write_output(name: str, value: str) -> None:
 
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("gate", "context", "validate", "apply", "schema"))
+    parser.add_argument("command", choices=("gate", "context", "validate", "apply", "schema", "check"))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--issue", type=int)
     parser.add_argument("--out", help="context: file to write")
@@ -1581,6 +1581,18 @@ def main(argv: Sequence[str]) -> int:
             return INTERRUPTED_EXIT
         print(reason)
         write_output("run", "true" if run else "false")
+        return 0
+    if args.command == "check":
+        # Read-only, so a sweep can list the issues a person must finish without starting a run for them.
+        comments = gh.comments(args.issue)
+        issue = gh.issue(args.issue)
+        if issue.get("state") != "open":
+            return 0
+        try:
+            require_finished(args.issue, issue, comments, label_names(issue), labels, trusted_logins, args.format)
+        except Interrupted as stop:
+            print(stop)
+            return INTERRUPTED_EXIT
         return 0
     if args.command == "validate":
         try:
