@@ -49,6 +49,8 @@ class FakeGitHub:
         self.pulls: List[Dict[str, Any]] = []
         self.commit_messages: List[str] = []
         self.clock = 0
+        # The login this run's comments are posted as.
+        self.login = BOT
 
     def now(self) -> str:
         """A later GitHub-style UTC timestamp on every call."""
@@ -101,7 +103,7 @@ class FakeGitHub:
     def create_comment(self, number: int, body: str) -> Dict[str, Any]:
         self.writes.append(f"comment {number}")
         stamp = self.now()
-        comment = {"id": self.next_comment_id, "body": body, "user": {"login": BOT},
+        comment = {"id": self.next_comment_id, "body": body, "user": {"login": self.login},
                    "created_at": stamp, "updated_at": stamp}
         self.comment_store[number].append(comment)
         self.next_comment_id += 1
@@ -1061,8 +1063,8 @@ NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes 
 REJECTED_BUG = f"{EXPLANATION}\n\n**Verified:** {VERIFIED}"
 
 
-def marker(state: str) -> str:
-    return f"<!-- agent-triage format=skill status=done outcome={state} -->\n"
+def marker(state: str, seen: int = 0) -> str:
+    return f"<!-- agent-triage format=skill status=done outcome={state} seen={seen} -->\n"
 
 
 def wontfix_section(reason: str, **overrides: Any) -> Dict[str, Any]:
@@ -1556,7 +1558,7 @@ class SkillFormatTests(unittest.TestCase):
                     run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))
                 gh.close_issue = real_close  # type: ignore[method-assign]
                 self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
-                self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage format=skill status=done outcome=wontfix -->"))
+                self.assertTrue(gh.comments(1)[0]["body"].startswith(marker("wontfix")))
                 if retry == "reopened":
                     gh.issues[1]["state_reason"] = "reopened"
                     self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
@@ -1829,7 +1831,7 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(run_skill(gh, 1, skill_result("ready-for-agent")), 0)
         self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
         self.assertEqual([c["body"] for c in gh.comments(1)],
-                         [marker("ready-for-agent") + BRIEF, "It crashes on launch, version 2.1."])
+                         [marker("ready-for-agent", seen=101) + BRIEF, "It crashes on launch, version 2.1."])
 
     def test_retriaged_needs_info_waits_for_a_newer_reply(self) -> None:
         gh = self.awaiting_reply()
@@ -1841,7 +1843,7 @@ class SkillFormatTests(unittest.TestCase):
         self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
 
     def test_needs_info_stays_without_a_reporter_reply(self) -> None:
-        for case in ("no reply", "someone else", "playbook format", "playbook marker", "other state too"):
+        for case in ("no reply", "someone else", "playbook format", "other state too"):
             with self.subTest(case=case):
                 gh = self.awaiting_reply()
                 labels, fmt = (LABELS, "playbook") if case == "playbook format" else (SKILL_LABELS, "skill")
@@ -1849,14 +1851,67 @@ class SkillFormatTests(unittest.TestCase):
                     gh.add_comment(1, "Me too.", "bystander")
                 elif case != "no reply":
                     gh.add_comment(1, "Version 2.1.", "reporter")
-                if case == "playbook marker":
-                    body = gh.comment_store[1][0]["body"]
-                    gh.comment_store[1][0]["body"] = body.replace("format=skill ", "")
                 if case == "other state too":
                     gh.issues[1]["labels"].append({"name": "ready-for-human"})
                 writes_before = len(gh.writes)
                 self.assertFalse(triage.gate(gh, 1, labels, fmt=fmt)[0])
                 self.assertEqual(gh.writes[writes_before:], [])
+
+    def test_skill_mode_respects_a_person_who_removed_a_playbook_outcome(self) -> None:
+        # Review 2: skill mode ignored playbook markers, so it posted a second comment and closed the issue.
+        gh = skill_issue([])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=ready-for-agent -->\nPlaybook triage.", BOT)
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"),
+                         (False, "#1 was triaged and its outcome label was removed by a person"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
+        self.assertEqual(out.getvalue(), "#1 was triaged and its outcome label was removed by a person; leaving it alone.\n")
+        self.assertEqual(gh.writes, [])
+        self.assertEqual(gh.issues[1]["state"], "open")
+
+    def test_skill_triage_replaces_a_playbook_comment_in_place(self) -> None:
+        gh = skill_issue()
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=ready-for-agent -->\nPlaybook triage.", BOT)
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(run_skill(gh, 1, skill_result()), 0)
+        self.assertEqual([c["body"] for c in gh.comments(1)], [marker("ready-for-agent") + BRIEF])
+
+    def test_a_playbook_needs_info_returns_to_triage_when_its_reporter_replies(self) -> None:
+        gh = skill_issue(["needs-info"])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=needs-info -->\nWhich version?", BOT)
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"),
+                         (True, "#1 was waiting on its reporter, who replied; triaging it again"))
+
+    def test_a_reply_between_context_and_apply_is_seen_by_the_next_gate(self) -> None:
+        # Review 2: the notes were written after the reply, so comparing edit times missed it.
+        gh = skill_issue()
+        expect = triage.snapshot(gh, 1, SKILL_LABELS, None, "skill")
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        self.assertEqual(triage.apply(gh, 1, SKILL_LABELS, skill_result("needs-info"), "success", RUN_URL, "unused",
+                                      comment_on_failure=False, fmt="skill", expect=expect), 0)
+        self.assertEqual(gh.comments(1)[1]["body"], marker("needs-info", seen=0) + NOTES)
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"),
+                         (True, "#1 was waiting on its reporter, who replied; triaging it again"))
+
+    def test_seen_ignores_triage_comments_so_a_retry_keeps_it(self) -> None:
+        gh = skill_issue()
+        gh.add_comment(1, "Detail.", "reporter")
+        gh.add_comment(1, "<!-- agent-triage status=failed -->\nfailed", BOT)
+        self.assertEqual(triage.snapshot(gh, 1, SKILL_LABELS, None, "skill").seen, 100)
+
+    def test_the_reporters_own_triage_comment_is_not_a_reply(self) -> None:
+        # Owned repositories: the maintainer files the issue, and the local runner posts as the same login.
+        gh = skill_issue()
+        gh.login = "reporter"
+        trusted = {"reporter"}
+        self.assertEqual(triage.apply(gh, 1, SKILL_LABELS, skill_result("needs-info"), "success", RUN_URL, "unused",
+                                      trusted_logins=trusted, comment_on_failure=False, fmt="skill"), 0)
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, trusted_logins=trusted, fmt="skill"),
+                         (False, "#1 already has a triage decision: needs-info"))
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, trusted_logins=trusted, fmt="skill")[0])
 
     def test_interrupted_return_to_triage_finishes_on_retry(self) -> None:
         gh = self.awaiting_reply()

@@ -24,14 +24,14 @@ MARKER_RE = re.compile(
     rf"^<!-- agent-triage status=(?:(done) outcome=({_OUTCOME_PATTERN})"
     rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?|(failed)) -->(?:\r?\n|$)"
 )
-# The skill format tags its markers, so recovery never acts on a playbook decision such as an unclosed wontfix.
-# A failed marker carries no tag: it records no decision, and either format replaces it in place.
+# The skill format tags its markers, so recovery never closes on a playbook decision such as an unclosed wontfix,
+# and records the newest comment id the investigation saw. A failed marker carries no tag: it records no
+# decision, and either format replaces it in place. The skill format reads playbook markers too.
 SKILL_MARKER_TAG = "format=skill"
 SKILL_MARKER_RE = re.compile(
-    rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?:(done) outcome=({_OUTCOME_PATTERN})"
-    rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?)|status=(failed)) -->(?:\r?\n|$)"
+    rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?P<status>done|applying) outcome=(?P<outcome>{_OUTCOME_PATTERN})"
+    rf"(?: seen=(?P<seen>\d+))?(?P<new> new=1)?|status=(?P<failed>failed)) -->(?:\r?\n|$)"
 )
-MARKER_RES = {"playbook": MARKER_RE, "skill": SKILL_MARKER_RE}
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
 TYPES = ("bug", "feature", "maintenance", "other")
@@ -355,15 +355,38 @@ def label_names(issue: Dict[str, Any]) -> Set[str]:
     return {label["name"] for label in issue.get("labels", [])}
 
 
-def parse_marker(body: str, fmt: str = "playbook") -> Tuple[Optional[str], Optional[str], bool]:
-    match = MARKER_RES[fmt].match(body)
+class Marker(NamedTuple):
+    status: str
+    outcome: Optional[str]
+    is_new: bool
+    # The format that wrote it, or None for a failed marker, which records no decision.
+    fmt: Optional[str]
+    seen: Optional[int]
+
+
+def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
+    """The marker a comment opens with, in any form that `fmt` reads."""
+    match = SKILL_MARKER_RE.match(body) if fmt == "skill" else None
+    # Only an applying marker can be new.
+    if match and not (match["status"] == "done" and match["new"]):
+        if match["failed"]:
+            return Marker("failed", None, False, None, None)
+        return Marker(match["status"], match["outcome"], bool(match["new"]), "skill",
+                      int(match["seen"]) if match["seen"] else None)
+    match = MARKER_RE.match(body)
     if not match:
-        return None, None, False
+        return None
     if match.group(1):
-        return "done", match.group(2), False
+        return Marker("done", match.group(2), False, "playbook", None)
     if match.group(3):
-        return "applying", match.group(4), bool(match.group(5))
-    return "failed", None, False
+        return Marker("applying", match.group(4), bool(match.group(5)), "playbook", None)
+    return Marker("failed", None, False, None, None)
+
+
+def is_triage_comment(comment: Dict[str, Any], trusted_logins: Optional[Set[str]], fmt: str) -> bool:
+    trusted = {login.lower() for login in (trusted_logins if trusted_logins is not None else {BOT_LOGIN})}
+    login = ((comment.get("user") or {}).get("login") or "").lower()
+    return login in trusted and parse_marker(comment.get("body") or "", fmt) is not None
 
 
 def find_marker(
@@ -371,13 +394,9 @@ def find_marker(
     trusted_logins: Optional[Set[str]] = None,
     fmt: str = "playbook",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    raw_trusted = trusted_logins if trusted_logins is not None else {BOT_LOGIN}
-    trusted = {login.lower() for login in raw_trusted}
     for comment in comments:
-        status, _, _ = parse_marker(comment.get("body") or "", fmt)
-        login = ((comment.get("user") or {}).get("login") or "").lower()
-        if status and login in trusted:
-            return comment, status
+        if is_triage_comment(comment, trusted_logins, fmt):
+            return comment, parse_marker(comment.get("body") or "", fmt).status  # type: ignore[union-attr]
     return None, None
 
 
@@ -409,19 +428,21 @@ def finish_interrupted(
     if status not in ("done", "applying"):
         return False
     body = comment["body"]  # type: ignore[index]
-    _, outcome, _ = parse_marker(body, fmt)
+    marker = parse_marker(body, fmt)
+    outcome = marker.outcome  # type: ignore[union-attr]
     if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
         return False
     needs_promotion = status == "applying"
     needs_pending_removal = labels["pending"] in have
     # The issue state itself shows an unfinished close, so it is retried until it lands, whatever ran before.
-    closes = outcome in FORMATS[fmt].closing
+    # Only a skill marker records a close this script owes: the playbook never closed a wontfix.
+    closes = marker.fmt == "skill" and outcome in FORMATS[fmt].closing  # type: ignore[union-attr]
     if not needs_promotion and not needs_pending_removal and not (
             closes and close_blocker(gh, number, labels, outcome) is None):
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
-        finalised = marker_line(outcome, "done", False, fmt) + body[header_end:]
+        finalised = marker_line(outcome, "done", False, marker.fmt, marker.seen) + body[header_end:]  # type: ignore
         gh.update_comment(comment["id"], finalised)  # type: ignore[index]
     if needs_pending_removal:
         gh.remove_label(number, labels["pending"])
@@ -454,15 +475,16 @@ def reporter_replied(
     """Waiting on the reporter, who has commented since the triage notes were last written."""
     if not FORMATS[fmt].retriage_on_reply or have & outcome_labels(labels) != {labels["needs-info"]}:
         return False
-    marker, status = find_marker(comments, trusted_logins, fmt)
-    if status != "done" or parse_marker(marker["body"], fmt)[1] != "needs-info":  # type: ignore[index]
+    comment, _ = find_marker(comments, trusted_logins, fmt)
+    marker = parse_marker(comment["body"], fmt) if comment else None
+    if not marker or marker.status != "done" or marker.outcome != "needs-info":
         return False
     reporter = ((issue.get("user") or {}).get("login") or "").lower()
-    # The notes are updated in place, so their edit time, not their position, says what came after.
-    # GitHub writes every timestamp in one ISO 8601 UTC form, so they compare as text.
-    noted = marker.get("updated_at") or ""  # type: ignore[union-attr]
-    return any(comment is not marker and ((comment.get("user") or {}).get("login") or "").lower() == reporter
-               and (comment.get("created_at") or "") > noted for comment in comments)
+    # Comment ids only grow, and the notes record the newest one the investigation saw, so a reply posted
+    # while they were written still counts. A playbook marker records none, so it counts from itself.
+    seen = marker.seen if marker.seen is not None else comment["id"]  # type: ignore[index]
+    return any((reply.get("id") or 0) > seen and ((reply.get("user") or {}).get("login") or "").lower() == reporter
+               and not is_triage_comment(reply, trusted_logins, fmt) for reply in comments)
 
 
 class IssueChanged(Exception):
@@ -506,7 +528,8 @@ def snapshot(
         labels=frozenset(label_names(issue) & watched_labels(labels, fmt)),
         marker=(marker["id"] if marker else None, status) if strict else None,
         reopened=gh.reopen_count(number) if strict else None,
-        seen=max((comment.get("id") or 0 for comment in comments), default=0),
+        seen=max((comment.get("id") or 0 for comment in comments
+                  if not is_triage_comment(comment, trusted_logins, fmt)), default=0),
     )
 
 
@@ -899,10 +922,12 @@ def is_issue(gh: GitHub, number: int) -> bool:
         return False
 
 
-def marker_line(outcome: str, status: str, is_new: bool, fmt: str = "playbook") -> str:
+def marker_line(outcome: str, status: str, is_new: bool, fmt: Optional[str] = "playbook",
+                seen: Optional[int] = None) -> str:
     suffix = " new=1" if status == "applying" and is_new else ""
-    tag = f"{SKILL_MARKER_TAG} " if fmt == "skill" else ""
-    return f"<!-- agent-triage {tag}status={status} outcome={outcome}{suffix} -->"
+    if fmt == "skill":
+        return f"<!-- agent-triage {SKILL_MARKER_TAG} status={status} outcome={outcome} seen={seen or 0}{suffix} -->"
+    return f"<!-- agent-triage status={status} outcome={outcome}{suffix} -->"
 
 
 def render_done(
@@ -977,7 +1002,7 @@ def render_skill(
         if result.get("record_link"):
             lines += ["", result["record_link"]]
     lines += ["", f"**Verified:** {result['verified']}"]
-    return marker_line(result["outcome"], status, is_new, "skill") + "\n" + "\n".join(lines)
+    return marker_line(result["outcome"], status, is_new, "skill", result["seen"]) + "\n" + "\n".join(lines)
 
 
 def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
@@ -1199,7 +1224,7 @@ def apply(
     watch = Watch(gh, number, labels, trusted_logins, fmt,
                   expect or snapshot(gh, number, labels, trusted_logins, fmt, issue, comments))
     existing, existing_status = find_marker(comments, trusted_logins, fmt)
-    existing_is_new = parse_marker(existing.get("body") or "", fmt)[2] if existing else False
+    existing_is_new = parse_marker(existing.get("body") or "", fmt).is_new if existing else False  # type: ignore
     try:
         watch.require(issue, comments)
         if triage_job != "success":
@@ -1224,6 +1249,7 @@ def apply(
             gh.add_labels(number, [labels["pending"]])
         print(f"::error::Triage of #{number} failed: {error}")
         return 1
+    result = {**result, "seen": watch.expected.seen}
     done_body = spec.render(result, labels, playbook)
     # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
     add, remove = spec.label_changes(result, labels)
