@@ -78,6 +78,8 @@ It returns a structured result, and [`scripts/issue-triage.py`](../scripts/issue
   Runs for the same issue are serialised, and an issue that already has a decision label is skipped.
 - **Human decisions win:** if a person sets a decision label before or during a run, nothing is overwritten.
   `apply` checks the same rules as `gate`, so a retried or repeated `apply` also leaves alone an issue that a person closed or whose outcome label they removed.
+  It repeats one check before each write, counting its own writes, so a person's close or decision label in the middle of `apply` stops every write after it.
+  In the playbook format, leaving alone an issue whose outcome label a maintainer removed is the one behaviour change since the skill format was added: `apply` used to triage it again and restore the label.
   To re-triage, remove the decision label, add `needs-triage`, and run the workflow manually.
 - **No false success:** a missing secret or label, agent failure, or invalid result leaves `needs-triage` and fails the run.
   In GitHub Actions, it posts a failure comment with the run link; local runners can set `TRIAGE_COMMENT_ON_FAILURE=0` to keep failure diagnostics in the local orchestrator instead of commenting on GitHub.
@@ -98,45 +100,57 @@ The local workflow follows the `/triage` skill (`SKILL.md`, `AGENT-BRIEF.md`, `O
 ### Skill result format
 
 `--format skill` (on `gate`, `context`, `schema`, and `apply`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, retry, human-override, label-confirmation, and redaction behaviour above.
-`schema --format skill` prints the result shape:
+The model returns plain fields that mirror the skill's templates, and the script renders every comment, record, and PR from them.
+`schema --format skill` prints the result shape, with each field's length and list limits:
 
 | Field | Value |
 | --- | --- |
 | `category` | `bug` or `enhancement` |
 | `state` | `needs-info`, `ready-for-agent`, `ready-for-human`, or `wontfix` |
-| `wontfix_reason` | `null`, or for `wontfix` only: `already-implemented`, `rejected-bug` (category `bug`), or `rejected-enhancement` (category `enhancement`) |
-| `summary` | One line for logs |
-| `comment` | The full comment in the skill's format: agent brief, triage notes, or closing explanation |
-| `out_of_scope` | `null`, or for `rejected-enhancement` only: `concept` (a kebab-case slug) and `content` (the whole `.out-of-scope/<concept>.md` file) |
+| `summary` | One line |
+| `verified` | What the investigation checked by reading code, and what it could not check |
+| `brief` | For `ready-for-agent` and `ready-for-human`: `current_behavior`, `desired_behavior`, `key_interfaces` (each a `name` and a `detail`), `acceptance_criteria`, `out_of_scope`, and `why_human` (`ready-for-human` only); otherwise `null` |
+| `notes` | For `needs-info`: `established` and at least one of `questions`; otherwise `null` |
+| `wontfix` | For `wontfix`: `reason` (`already-implemented`, `rejected-bug` with category `bug`, or `rejected-enhancement` with category `enhancement`), `explanation`, `implemented_in` (`already-implemented` only), and `record` (`rejected-enhancement` only: `concept`, `title`, `decision`, `reason`); otherwise `null` |
 
-`apply` rejects any other combination with a specific error, and leaves `needs-triage` in place.
-Before publishing, it drops the skill's AI disclaimer line from the summary, comment, and record, and refuses text that is empty once markup and invisible characters are removed.
-It then does this, in order:
+`apply` checks the result against that same schema, including unknown fields, plus the per-state rules, and fails with a message that names the field and never echoes its value.
+Every string then goes through one publication escaper that ignores context: invisible characters are removed, secrets redacted, the skill's AI disclaimer dropped, whitespace joined to one line, `!` before `[` removed so no image loads, every `<` escaped so no HTML or marker survives, and every `@` broken so nobody is pinged.
+Inside inline code a `<` then shows as `&lt;`, which is accepted.
+Text that is empty once published is refused, and an interface name may not contain a backtick, since the script sets names in code spans.
+The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that mention the reporter, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
 
-1. For `rejected-enhancement`, opens a PR on the default branch that adds or updates `.out-of-scope/<concept>.md`, from the branch `triage/out-of-scope-<issue>`, and links the file and PR from the comment.
+`context --expect-out <file>` also writes the issue as the investigation saw it: its decision and `needs-triage` labels, its triage comment's id and status, its reopen count, and the newest comment id.
+`apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before the PR, the comment, each label, and the close, counting its own writes.
+A close, a reopen, a changed decision or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
+`apply` then does this, in order:
+
+1. For `rejected-enhancement`, records the issue in `.out-of-scope/<concept>.md` through a PR from the branch `triage/out-of-scope-<issue>` to the default branch, and links the file and PR from the comment.
+   The file is built here, never drafted by the model: a new concept gets a heading, the decision, the reason, and a `## Prior requests` list with this issue; an existing file is read from the default branch and gains one `- #<issue>: <title>` line under its last `## Prior requests` heading, with everything else kept.
+   An issue the default branch already lists opens no PR.
    The branch is keyed to the issue, so a later investigation that names the concept differently reuses the same PR.
-   An open or merged PR for the branch is reused as it is, and the comment links the record it proposes.
+   An open PR is reused with any edits a person made, and gains this issue's line if it lacks it; a merged one is reused as it is.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
    A leftover branch that never got a PR is reset to the default branch first.
-   The record is redacted, has images removed, and has HTML escaped outside code fences and inline code; a concept slug the redactor would change is refused.
-   The PR body holds only the issue number, the path, and the sanitised summary, with closing keywords broken, so merging it closes nothing.
-   Before and after this step, a person's close or new state label stops the run.
-   If this step fails, the issue keeps `needs-triage` with no comment, label, or close.
-2. Posts the marker comment: the hidden marker line, tagged `format=skill`, then the sanitised `comment`, with no footer.
+   The PR body holds only the issue number, the path, and the published title, decision, and reason, with closing keywords broken, so merging it closes nothing.
+   If this step fails, the issue keeps `needs-triage` with no comment, label, or close, and the error carries gh's message redacted, on one line, with workflow commands broken.
+2. Posts the marker comment: the hidden marker line, tagged `format=skill` and recording `seen=<id>`, the newest comment id the investigation saw, then the rendered template, with no footer.
+   An existing triage comment of either format is updated in place.
 3. Adds the category label and removes the other one, then adds and confirms the state label.
 4. Removes `needs-triage`, then, for `wontfix`, closes the issue as not planned.
-   The close re-reads the issue first, and refuses with an error when another state label appeared during the run.
    A retry closes any open issue whose skill-format marker records `wontfix` and whose only state label is `wontfix`, unless a person reopened it, so a close that failed is finished however the run stopped.
    Only the `format=skill` tag lets recovery close an issue; a playbook marker never does.
 
+The skill format reads playbook markers as triage comments too: a playbook-triaged issue whose outcome label a person removed is left alone, and re-triage replaces the playbook comment in place.
 `needs-info` returns to triage once the reporter replies, as the skill says.
-When the issue author comments after the skill-format triage notes were last written, `gate` adds `needs-triage` and removes `needs-info`.
+When the issue author posts a comment newer than the marker's `seen` id, `gate` adds `needs-triage` and removes `needs-info`; a playbook marker, which records no `seen`, counts from its own id, and triage comments never count as replies.
 `context` then carries the earlier notes as `prior_triage_note`, and `apply` updates that one comment in place with the new state.
 
 The skill format adds two label roles, `bug` and `enhancement`, overridable with `TRIAGE_LABEL_BUG` and `TRIAGE_LABEL_ENHANCEMENT`.
 It has no `duplicate` role, so a `duplicate` label never blocks it.
 The local workflow reads a repository's `docs/agents/triage-labels.md` table from GitHub's default branch, when present, and passes each mapped role as a `TRIAGE_LABEL_<ROLE>` override.
-T3 workflows have no issue-comment trigger, so the `issue-triage-sweep` workflow is what picks up reporter replies: besides untriaged issues, it starts a run for a `needs-info` issue whose reporter commented after the triage notes, and for an open `wontfix` issue, whose close the gate finishes if it never landed.
+T3 workflows have no issue-comment trigger, so the `issue-triage-sweep` workflow runs daily at 06:00 server time, and can be started by hand, to pick up reporter replies.
+It searches each repository's open issues by label, paging through up to 1,000 per search: every issue without `ready-for-agent` or `ready-for-human`, and every issue still labelled `needs-triage`.
+It starts one triage run per issue and update, keyed to the issue's update time, and the gate decides what each one needs.
 Each `apply` logs one line with the summary collapsed and any workflow command neutralised; the playbook format's line is unchanged.
 
 Duplicate detection compares the 300 most recent issues; older duplicates need a person.
@@ -163,5 +177,5 @@ Browser forms need the repository's own templates, and triage of browser and API
 ## Validation
 
 `python3 scripts/test-issue-triage.py` covers gating, outcomes, retries, interrupted label changes, repeated delivery, human overrides, label overrides, duplicates, malformed results, redaction, and context building offline.
-It covers the skill format the same way, including closes interrupted at every write, out-of-scope PRs, reporter replies, publication safeguards, and every invalid field combination.
+It covers the skill format the same way, including closes interrupted at every write, a person's change after every write, out-of-scope records and PRs, reporter replies, the publication escaper, and every invalid field.
 It runs on Python 3.9, the macOS system Python, and later.
