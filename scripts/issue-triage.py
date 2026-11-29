@@ -193,6 +193,8 @@ REDACTIONS: Sequence[Tuple[str, str]] = (
     (r"(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK_TOKEN]"),
     (r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*", "[REDACTED_JWT]"),
     (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]"),
+    # Only after an Authorization key: "basic" alone is too common a word to redact what follows it.
+    (r"""(?i)(\bauthorization["'*_~`]*\s*[:=]\s*["']?basic\s+)[A-Za-z0-9+/=_-]+""", r"\1[REDACTED]"),
     (r"(?i)((?:[?&]|&amp;)(?:sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature"
      r"|x-goog-credential|token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|code)=)[^&\s#]+",
      r"\1[REDACTED]"),

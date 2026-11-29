@@ -2692,6 +2692,29 @@ class PlainFieldTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.shown(re.sub(r"^(?:# |- #1: )", "", line))
 
+    def test_basic_auth_never_reaches_the_kept_result_or_the_comment(self) -> None:
+        # Review 6: an Authorization header's Basic credentials survived validate and publication.
+        secret = base64.b64encode(b"deploy:hunter2").decode()
+        headers = [f"Authorization: Basic {secret}", f'"authorization": "Basic {secret}"',
+                   f"-H 'Proxy-Authorization: basic {secret}'", f"**Authorization**: Basic {secret}"]
+        raw = skill_result(summary=headers[0], verified=" ".join(headers))
+        out = io.StringIO()
+        with mock.patch.object(triage, "GitHub", return_value=skill_issue()), \
+                mock.patch.dict(os.environ, {"TRIAGE_RESULT": raw}, clear=False), contextlib.redirect_stdout(out):
+            self.assertEqual(triage.main(["validate", *AttemptRecordTests.COMMAND]), 0)
+        kept = json.loads(out.getvalue())
+        self.assertNotIn(secret, out.getvalue())
+        self.assertEqual(kept["summary"], "Authorization: Basic [REDACTED]")
+        self.assertEqual(kept["verified"].count("Basic [REDACTED]") + kept["verified"].count("basic [REDACTED]"), 4)
+        for result in (raw, out.getvalue()):
+            with self.subTest(result="kept" if result != raw else "raw"):
+                gh = skill_issue()
+                self.assertEqual(run_skill(gh, 1, result), 0)
+                body = gh.comments(1)[0]["body"]
+                self.assertNotIn(secret, gfm_text(body))
+                self.assertIn("\n**Summary:** Authorization: Basic \\[REDACTED\\]\n", body)
+        # Basic as a plain word keeps what follows it.
+        self.assertEqual(triage.redact("It uses basic authentication."), "It uses basic authentication.")
 
 
 class RecordingApi(triage.GitHub):
