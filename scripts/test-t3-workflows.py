@@ -393,8 +393,8 @@ console.log(
             self.assertIn(("dockhand-git-deploy-poll", 1), names)
             self.assertIn(("silo-contract-sync", 4), names)
             self.assertIn(("silo-contract-sync-daily", 4), names)
-            self.assertIn(("ready-for-agent-worker", 1), names)
-            self.assertIn(("ready-for-agent-scanner", 1), names)
+            self.assertIn(("ready-for-agent-worker", 2), names)
+            self.assertIn(("ready-for-agent-scanner", 2), names)
 
             # Both polls skip cleanly when config is missing, and tilde in T3CODE_WORKFLOWS expanded
             expected_expanded = str(fake_home / "custom-t3-workflows" / ".config")

@@ -501,9 +501,17 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
 
 test("classifyQuotaFallback separates covered runs, real local failures and validation blockers", () => {
   const head = "abc123";
-  const done = (value) => ({ outcome: "done", value: { headSha: head, coveredChecks: [], summary: "", ...value } });
+  const done = (value) => ({
+    outcome: "done",
+    value: { headSha: head, environmentBlocked: false, coveredChecks: [], summary: "", ...value },
+  });
   assert.equal(mod.classifyQuotaFallback(done({ passed: true }), head), "covered");
   assert.equal(mod.classifyQuotaFallback(done({ passed: false, summary: "pytest: 2 failed" }), head), "local_failure");
+  // A missing tool or service is not a code failure, so it must not reach the fix agent.
+  assert.equal(
+    mod.classifyQuotaFallback(done({ passed: false, environmentBlocked: true, summary: "no postgres" }), head),
+    "blocked"
+  );
   // An agent timeout or a validation of another commit proves nothing about the code.
   assert.equal(mod.classifyQuotaFallback({ outcome: "failed", reason: "timed out" }, head), "blocked");
   assert.equal(mod.classifyQuotaFallback(done({ passed: true, headSha: "old999" }), head), "blocked");

@@ -411,6 +411,7 @@ const PrInspectionSchema = Schema.Struct({
 
 const QuotaFallbackResultSchema = Schema.Struct({
   passed: Schema.Boolean,
+  environmentBlocked: Schema.Boolean,
   headSha: Schema.String,
   coveredChecks: Schema.Array(Schema.String),
   commentId: Schema.NullOr(Schema.String),
@@ -2107,13 +2108,17 @@ export type QuotaFallbackVerdict = "covered" | "local_failure" | "blocked";
 
 export function classifyQuotaFallback(
   fallback:
-    | { readonly outcome: "done"; readonly value: { readonly passed: boolean; readonly headSha: string } }
+    | {
+        readonly outcome: "done";
+        readonly value: { readonly passed: boolean; readonly environmentBlocked: boolean; readonly headSha: string };
+      }
     | { readonly outcome: "failed" },
   headSha: string
 ): QuotaFallbackVerdict {
   // A timeout or a run against another commit says nothing about this head's code.
   if (fallback.outcome !== "done" || fallback.value.headSha !== headSha) return "blocked";
-  return fallback.value.passed ? "covered" : "local_failure";
+  if (fallback.value.passed) return fallback.value.environmentBlocked ? "blocked" : "covered";
+  return fallback.value.environmentBlocked ? "blocked" : "local_failure";
 }
 
 function buildQuotaFallbackBrief(
@@ -2138,8 +2143,9 @@ function buildQuotaFallbackBrief(
     `   - Exact quota-blocked check run names covered`,
     `   - Commands executed, host environment, and results (plus any coverage gaps)`,
     `   - ZERO agent attribution / model names.`,
-    `6. Capture the created comment's GraphQL \`node_id\` from the \`gh api\` JSON output and return \`{ passed, headSha, coveredChecks, commentId, summary }\`.`,
-    `7. If any check actually failed locally, return \`passed: false\` with exact failure details (do NOT post a passing evidence comment).`,
+    `6. Capture the created comment's GraphQL \`node_id\` from the \`gh api\` JSON output and return \`{ passed, environmentBlocked, headSha, coveredChecks, commentId, summary }\`.`,
+    `7. If any check actually failed locally, return \`passed: false\`, \`environmentBlocked: false\`, with exact failure details (do NOT post a passing evidence comment).`,
+    `8. If a check could not run because of this environment rather than the code (missing tool, service, credentials or network), return \`passed: false\`, \`environmentBlocked: true\`, and say what is missing; do not change code.`,
   ].join("\n");
 }
 
@@ -2242,7 +2248,7 @@ function buildUserRevisionBrief(
 const readyForAgentWorker = workflow(
   "ready-for-agent-worker",
   {
-    version: 1,
+    version: 2,
     payload: WorkerPayloadSchema,
     asks: {
       "external-issue": "Approve external ready-for-agent issue?",
@@ -2317,13 +2323,12 @@ const readyForAgentWorker = workflow(
       }
     }
 
-    // Acquire per-repo lock OUTSIDE global worker cap so one repo never starves another.
+    // One run per repository at a time. There is no global worker cap: host leases and the per-host
+    // pool already bound concurrency to the number of hosts, and a cap would be held by runs that
+    // are only waiting for a host.
     return yield* within(
       `repo:${repoConfig.repo}`,
       { limit: 1 },
-      within(
-        "rfa-workers",
-        { limit: 2 },
         Effect.gen(function* () {
           // Busy hosts are normal contention: wait durably rather than fail, because a failed run
           // consumes the issue's dispatch key and the scanner never retries it.
@@ -2698,8 +2703,8 @@ const readyForAgentWorker = workflow(
               let maxCycles: number = LIMITS.maxBabysitCycles;
 
               for (let cycle = 1; cycle <= maxCycles; cycle++) {
-                // Local fallback failures from this cycle, handed to the fix agent as its evidence.
-                let quotaFailureFindings = "";
+                // Evidence the fix agent can't see on GitHub: local fallback failures and post-push review findings.
+                let cycleFindings = "";
                 yield* sleep(`ci-start-${cycle}`, LIMITS.ciStartWait);
 
                 // Wait for CI checks to settle.
@@ -2941,7 +2946,7 @@ const readyForAgentWorker = workflow(
                     quotaVerifiedBySha.set(snapshot.headRefOid, mergedKeys);
                     decision = classifyCurrent();
                   } else if (fallbackVerdict === "local_failure" && fallback.outcome === "done") {
-                    quotaFailureFindings = `LOCAL QUOTA-FALLBACK VALIDATION FAILED on ${snapshot.headRefOid}:\n${fallback.value.summary}`;
+                    cycleFindings = `LOCAL QUOTA-FALLBACK VALIDATION FAILED on ${snapshot.headRefOid}:\n${fallback.value.summary}`;
                     decision = "needs_fix";
                   } else {
                     const blockedReason =
@@ -3059,6 +3064,7 @@ const readyForAgentWorker = workflow(
                     const findingsSummary = postReview.value.blockingFindings
                       .map((f, i) => `${i + 1}. [${f.severity}] ${f.fileLine} — ${f.issue} (Fix: ${f.fix})`)
                       .join("\n");
+                    cycleFindings = `POST-PUSH REVIEW REQUESTED CHANGES on ${snapshot.headRefOid}:\n${findingsSummary}`;
                     if (cycle < maxCycles) {
                       const postFix = yield* agent.try(`post-review-fix-${cycle}`, {
                         thread: implThread,
@@ -3094,7 +3100,7 @@ const readyForAgentWorker = workflow(
                         pr.prUrl,
                         snapshot,
                         cycle,
-                        quotaFailureFindings
+                        cycleFindings
                       ),
                     });
                     if (fix.outcome === "done") {
@@ -3133,6 +3139,7 @@ const readyForAgentWorker = workflow(
                       mergeStateStatus: snapshot.mergeStateStatus,
                       failingChecks: snapshot.checksFailingReal.map((c) => c.name),
                       unresolvedThreads: snapshot.unresolvedTotalThreads,
+                      findings: cycleFindings,
                     },
                   });
 
@@ -3152,7 +3159,7 @@ const readyForAgentWorker = workflow(
                         pr.prUrl,
                         snapshot,
                         cycle,
-                        quotaFailureFindings
+                        cycleFindings
                       ),
                     });
                     if (retryFix.outcome === "done") {
@@ -3297,7 +3304,6 @@ const readyForAgentWorker = workflow(
             })
           );
         })
-      )
     );
   })
 );
@@ -3309,7 +3315,7 @@ const readyForAgentWorker = workflow(
 const readyForAgentScanner = workflow(
   "ready-for-agent-scanner",
   {
-    version: 1,
+    version: 2,
     payload: Tick,
     triggers: [every("15 minutes")],
     concurrency: 1,
