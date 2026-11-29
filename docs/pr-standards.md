@@ -35,7 +35,7 @@ AGENTS.md carries the short rules; this doc is the detail behind them.
 ## Receiving review
 
 Every review finding, from a person, a bot or autoreview, gets a verdict before any code changes: wrong, out of scope, or in scope.
-A finding is **in scope** only when this PR introduced or changed the behaviour it describes: the cited code is in the diff from the merge-base, or the diff changed what that code does or exposed it on a new path.
+A finding is **in scope** only when this PR introduced or changed the behaviour it describes, or exposed it on a new path. Code the diff only moved, renamed or reformatted keeps its old behaviour, so its findings stay out of scope.
 
 - Wrong: leave the code as it is and reply with the evidence that disproves it.
 - Out of scope: leave the code as it is. Reply with the evidence, such as `git show "$(git merge-base <remote>/<PR base branch> HEAD)":<file>` or `git blame` showing the same behaviour before this branch. When the finding is a real defect, file a GitHub issue and link it in the reply. A vulnerability goes through the repository's private security reporting instead, and the public reply says only that it was reported privately.
