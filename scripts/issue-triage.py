@@ -978,18 +978,18 @@ def check_skill_rules(result: Dict[str, Any]) -> None:
         raise ValueError("wontfix.record.concept would be redacted; name the concept in plain words")
 
 
-def publish_fields(value: Any, path: str) -> Any:
+def publish_fields(value: Any, path: str, escape: Callable[[str], str] = publish) -> Any:
     """Every string in the result through the one publication escaper; enums and slugs pass through unchanged."""
     if isinstance(value, str):
-        published = publish(value)
+        published = escape(value)
         if not published:
             raise ValueError(f"{path} is empty once published")
         return published
     if isinstance(value, list):
-        return [publish_fields(item, f"{path}[{index}]") for index, item in enumerate(value)]
+        return [publish_fields(item, f"{path}[{index}]", escape) for index, item in enumerate(value)]
     if isinstance(value, dict):
         prefix = "" if path == "the triage result" else path + "."
-        return {key: publish_fields(item, prefix + key) for key, item in value.items()}
+        return {key: publish_fields(item, prefix + key, escape) for key, item in value.items()}
     return value
 
 
@@ -1456,6 +1456,17 @@ FORMATS: Dict[str, TriageFormat] = {
 }
 
 
+def stored_result(spec: TriageFormat, raw: str, gh: GitHub, number: int) -> str:
+    """The result as a caller may keep it before apply: checked, with every string redacted as it renders.
+
+    Checked again in that form, so apply accepts exactly what is kept, and raw model text is never kept.
+    """
+    spec.validate(raw, gh, number)
+    stored = json.dumps(publish_fields(json.loads(raw), "the triage result", rendered))
+    spec.validate(stored, gh, number)
+    return stored
+
+
 def write_output(name: str, value: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
@@ -1465,7 +1476,7 @@ def write_output(name: str, value: str) -> None:
 
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("gate", "context", "apply", "schema"))
+    parser.add_argument("command", choices=("gate", "context", "validate", "apply", "schema"))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--issue", type=int)
     parser.add_argument("--out", help="context: file to write")
@@ -1502,6 +1513,13 @@ def main(argv: Sequence[str]) -> int:
             return 1
         print(reason)
         write_output("run", "true" if run else "false")
+        return 0
+    if args.command == "validate":
+        try:
+            print(stored_result(FORMATS[args.format], env.get("TRIAGE_RESULT", ""), gh, args.issue))
+        except ValueError as error:
+            print(f"::error::Triage of #{args.issue} failed: {error}")
+            return 1
         return 0
     try:
         expect = parse_expectation(env["TRIAGE_EXPECT"]) if env.get("TRIAGE_EXPECT") else None

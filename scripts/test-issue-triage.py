@@ -2445,6 +2445,29 @@ class AttemptRecordTests(unittest.TestCase):
         self.assertEqual(gh.writes[writes_before:], [])
         self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
 
+    def test_validate_prints_the_result_checked_and_redacted_for_apply(self) -> None:
+        token = "ghp_" + "a" * 36
+        stored: Dict[str, str] = {}
+        for raw in (skill_result(summary=f"Fix the crash. {token}"), skill_result(state=token)):
+            gh = skill_issue()
+            with mock.patch.object(triage, "GitHub", return_value=gh), \
+                    mock.patch.dict(os.environ, {"TRIAGE_RESULT": raw}, clear=False):
+                stored[raw] = self.quiet(lambda: triage.main(["validate", *self.COMMAND]))
+            self.assertEqual(gh.writes, [])
+        printed = list(stored.values())
+        self.assertNotIn(token, "".join(printed))
+        self.assertEqual(json.loads(printed[0]), skill_data(summary="Fix the crash. [REDACTED_GITHUB_TOKEN]"))
+        self.assertEqual(printed[1], "::error::Triage of #1 failed: state must be one of needs-info, ready-for-agent,"
+                                     " ready-for-human, wontfix\n")
+        # apply takes what validate printed and posts what the raw result would have posted.
+        bodies = []
+        for raw in (printed[0], skill_result(summary=f"Fix the crash. {token}")):
+            gh = skill_issue()
+            self.assertEqual(run_skill(gh, 1, raw), 0)
+            bodies.append(gh.comments(1)[0]["body"])
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertIn("**Summary:** Fix the crash. [REDACTED_GITHUB_TOKEN]\n", bodies[0])
+
     def test_escaped_and_encoded_secrets_cannot_render(self) -> None:
         rest = "a" * 36
         cases = {
