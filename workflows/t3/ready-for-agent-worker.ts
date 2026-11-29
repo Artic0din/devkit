@@ -1011,26 +1011,24 @@ function fetchReadyLabelInfo(
   repo: string,
   issueNumber: number
 ): { labeledBy: string | null; labeledAt: string | null } {
-  try {
-    const events = runGhJson<RawTimelineEvent[]>([
-      "api",
-      "--paginate",
-      `repos/${repo}/issues/${issueNumber}/timeline`,
-      "-H",
-      "Accept: application/vnd.github+json",
-    ]);
-    let labeledBy: string | null = null;
-    let labeledAt: string | null = null;
-    for (const ev of events) {
-      if (ev.event === "labeled" && ev.label?.name?.toLowerCase() === "ready-for-agent") {
-        labeledBy = ev.actor?.login ?? null;
-        labeledAt = ev.created_at ?? null;
-      }
+  // Errors propagate to the calling step's retry: a null labeller would read as "not owner-trusted"
+  // and a null time as "labelled at creation", both wrong after a transient API failure.
+  const events = runGhJson<RawTimelineEvent[]>([
+    "api",
+    "--paginate",
+    `repos/${repo}/issues/${issueNumber}/timeline`,
+    "-H",
+    "Accept: application/vnd.github+json",
+  ]);
+  let labeledBy: string | null = null;
+  let labeledAt: string | null = null;
+  for (const ev of events) {
+    if (ev.event === "labeled" && ev.label?.name?.toLowerCase() === READY_LABEL) {
+      labeledBy = ev.actor?.login ?? null;
+      labeledAt = ev.created_at ?? null;
     }
-    return { labeledBy, labeledAt };
-  } catch {
-    return { labeledBy: null, labeledAt: null };
   }
+  return { labeledBy, labeledAt };
 }
 
 interface OpenPrRow {
