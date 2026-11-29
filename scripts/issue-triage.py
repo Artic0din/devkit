@@ -26,18 +26,17 @@ MARKER_RE = re.compile(
     rf"^<!-- agent-triage status=(?:(done) outcome=({_OUTCOME_PATTERN})"
     rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?|(failed)) -->(?:\r?\n|$)"
 )
-# The skill format tags its markers, so recovery never closes on a playbook decision such as an unclosed wontfix,
-# and records the newest comment id the investigation saw. It also records what the run that wrote it sets: its
-# category, and the issue's reopen count when it started, which recovery checks the issue against. A failed marker
-# carries no tag: it records no decision, and either format replaces it in place. The skill format reads playbook
-# markers too.
+# The skill format tags its markers, so a playbook decision such as an unclosed wontfix never reads as a skill run
+# that stopped before its close, and records the newest comment id the investigation saw. A failed marker carries no
+# tag: it records no decision, and either format replaces it in place. The skill format reads playbook markers too.
 SKILL_CATEGORIES = ("bug", "enhancement")
 SKILL_MARKER_TAG = "format=skill"
 SKILL_MARKER_RE = re.compile(
     rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?P<status>done|applying) outcome=(?P<outcome>{_OUTCOME_PATTERN})"
-    rf" category=(?P<category>{'|'.join(SKILL_CATEGORIES)}) reopened=(?P<reopened>\d+)"
     rf"(?: seen=(?P<seen>\d+))?(?P<new> new=1)?|status=(?P<failed>failed)) -->(?:\r?\n|$)"
 )
+# gate and apply exit with this when a skill run stopped before its last write: a person finishes the issue.
+INTERRUPTED_EXIT = 3
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
 TYPES = ("bug", "feature", "maintenance", "other")
@@ -213,7 +212,11 @@ class LabelNotApplied(RuntimeError):
 
 
 class TooManyComments(RuntimeError):
-    """The comment or event history is too long to read, so what it holds cannot be established."""
+    """The comment history is too long to read, so what it holds cannot be established."""
+
+
+class Interrupted(RuntimeError):
+    """A skill run stopped before its last write; no run writes to the issue until a person finishes it."""
 
 
 class GitHub:
@@ -251,16 +254,6 @@ class GitHub:
         for page in range(1, max(1, -(-total // 100)) + 1):
             found += self._api("GET", f"repos/{self.repo}/issues/{number}/comments?per_page=100&page={page}")
         return found
-
-    def events(self, number: int) -> List[Dict[str, Any]]:
-        """The issue's events, oldest first; past the cap, a person triages."""
-        found: List[Dict[str, Any]] = []
-        for page in range(1, MAX_COMMENT_PAGES + 1):
-            batch = self._api("GET", f"repos/{self.repo}/issues/{number}/events?per_page=100&page={page}")
-            found += batch
-            if len(batch) < 100:
-                return found
-        raise TooManyComments(f"#{number} has more events than automated triage reads; triage it by hand")
 
     def reopen_count(self, number: int) -> int:
         """How often the issue was reopened: a close and reopen during a run leaves no other trace."""
@@ -389,9 +382,6 @@ class Marker(NamedTuple):
     # The format that wrote it, or None for a failed marker, which records no decision.
     fmt: Optional[str]
     seen: Optional[int]
-    # A skill marker's record of its run: the category it sets, and the reopen count when it started.
-    category: Optional[str] = None
-    reopened: Optional[int] = None
 
 
 def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
@@ -402,7 +392,7 @@ def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
         if match["failed"]:
             return Marker("failed", None, False, None, None)
         return Marker(match["status"], match["outcome"], bool(match["new"]), "skill",
-                      int(match["seen"]) if match["seen"] else None, match["category"], int(match["reopened"]))
+                      int(match["seen"]) if match["seen"] else None)
     match = MARKER_RE.match(body)
     if not match:
         return None
@@ -434,68 +424,56 @@ def find_marker(
 
 
 def finish_interrupted(watch: Watch, have: Set[str], comments: List[Dict[str, Any]]) -> bool:
-    """Finish an interrupted run's applying-comment promotion, pending-label removal, or close.
+    """Playbook format: finish an interrupted run's applying-comment promotion or pending-label removal.
 
-    Only while the issue is as that run left it: its outcome the only decision label and, for a skill marker,
-    the category it records set alone and no reopen since that run started. Anything else is a person's change.
+    Only while its outcome is the only decision label; anything else is a person's change. The skill format never
+    finishes a run: it leaves one for a person (require_finished).
     """
-    labels, fmt = watch.labels, watch.fmt
-    comment, status = find_marker(comments, watch.trusted_logins, fmt)
-    if status not in ("done", "applying"):
-        return False
-    body = comment["body"]  # type: ignore[index]
-    marker = parse_marker(body, fmt)
-    outcome = marker.outcome  # type: ignore[union-attr]
-    if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
-        return False
-    # Only a skill marker records a run's category and reopen count, and a close this script owes.
-    skill = marker.fmt == "skill"  # type: ignore[union-attr]
-    if skill and (have & category_labels(labels) != {labels[marker.category]}  # type: ignore[union-attr,index]
-                  or marker.reopened != watch.expected.reopened):  # type: ignore[union-attr]
+    labels = watch.labels
+    comment, status = find_marker(comments, watch.trusted_logins, watch.fmt)
+    if not FORMATS[watch.fmt].resumes or status not in ("done", "applying"):
         return False
     needs_promotion = status == "applying"
     needs_pending_removal = labels["pending"] in have
-    # Callers read the issue open, so a closing outcome shows a close that did not land, however the run stopped.
-    closes = skill and outcome in FORMATS[fmt].closing
-    if not (needs_promotion or needs_pending_removal or closes):
+    if not (needs_promotion or needs_pending_removal):
+        return False
+    body = comment["body"]  # type: ignore[index]
+    outcome = parse_marker(body, watch.fmt).outcome  # type: ignore[union-attr]
+    if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
-        finalised = marker_line(outcome, "done", False, marker.fmt, marker.seen,  # type: ignore[union-attr]
-                                marker.category, marker.reopened) + body[header_end:]  # type: ignore[union-attr]
-        watch.put_comment(comment["id"], finalised)  # type: ignore[index]
+        watch.put_comment(comment["id"], marker_line(outcome, "done", False) + body[header_end:])  # type: ignore[index]
     if needs_pending_removal:
         watch.remove_label(labels["pending"])
-    if closes:
-        watch.close()
     return True
 
 
-def outcome_removed(
-    gh: GitHub,
-    number: int,
-    comments: List[Dict[str, Any]],
-    have: Set[str],
-    labels: Dict[str, str],
-    trusted_logins: Optional[Set[str]],
-    fmt: str,
-) -> bool:
-    """A person removed the decision: a finished triage with neither its outcome label nor the pending label, or an
-    interrupted skill run whose outcome label landed after its marker was written and is gone now.
+def require_finished(number: int, issue: Dict[str, Any], comments: List[Dict[str, Any]], have: Set[str],
+                     labels: Dict[str, str], trusted_logins: Optional[Set[str]], fmt: str) -> None:
+    """Skill format: raise Interrupted when a run stopped before its last write, which promotes its comment to done.
 
-    Whoever removed it counts as a person: no run removes the outcome an applying marker records, and a local
-    runner posts as the owner's login, so the remover's login cannot tell the two apart.
+    That is an applying marker, or a done skill marker the issue contradicts: needs-triage still set, other than by
+    the gate's return to triage after the reporter replied, or the closing state's label left on the open issue.
     """
+    if FORMATS[fmt].resumes:
+        return
     comment, status = find_marker(comments, trusted_logins, fmt)
-    if status == "done":
-        return labels["pending"] not in have
-    marker = parse_marker(comment["body"], fmt) if status == "applying" else None  # type: ignore[index]
-    if not marker or marker.fmt != "skill" or marker.outcome not in labels or labels[marker.outcome] in have:
-        return False
-    written = comment.get("updated_at") or ""  # type: ignore[union-attr]
-    # GitHub times are UTC in one format, so they order as strings; one in the same second counts as after.
-    return any(event.get("event") == "labeled" and (event.get("label") or {}).get("name") == labels[marker.outcome]
-               and (event.get("created_at") or "") >= written for event in gh.events(number))
+    marker = parse_marker(comment["body"], fmt) if comment else None  # type: ignore[index]
+    if marker is None or status == "failed":
+        return
+    skill = marker.fmt == "skill"
+    pending_left = labels["pending"] in have and not replied_since_notes(issue, comments, trusted_logins, fmt)
+    unclosed = marker.outcome in FORMATS[fmt].closing and labels[marker.outcome] in have  # type: ignore[index]
+    if status == "applying" or (skill and (pending_left or unclosed)):
+        raise Interrupted(f"#{number} was interrupted mid-triage; leaving it for a person")
+
+
+def outcome_removed(comments: List[Dict[str, Any]], have: Set[str], labels: Dict[str, str],
+                    trusted_logins: Optional[Set[str]], fmt: str) -> bool:
+    """A person removed the decision: a finished triage with neither its outcome label nor the pending label."""
+    _, status = find_marker(comments, trusted_logins, fmt)
+    return status == "done" and labels["pending"] not in have
 
 
 def reporter_replied(
@@ -507,8 +485,13 @@ def reporter_replied(
     fmt: str,
 ) -> bool:
     """Waiting on the reporter, who has commented since the triage notes were last written."""
-    if not FORMATS[fmt].retriage_on_reply or have & outcome_labels(labels) != {labels["needs-info"]}:
-        return False
+    return (FORMATS[fmt].retriage_on_reply and have & outcome_labels(labels) == {labels["needs-info"]}
+            and replied_since_notes(issue, comments, trusted_logins, fmt))
+
+
+def replied_since_notes(issue: Dict[str, Any], comments: List[Dict[str, Any]], trusted_logins: Optional[Set[str]],
+                        fmt: str) -> bool:
+    """The triage comment is finished needs-info notes, and the reporter has commented since they were written."""
     comment, _ = find_marker(comments, trusted_logins, fmt)
     marker = parse_marker(comment["body"], fmt) if comment else None
     if not marker or marker.status != "done" or marker.outcome != "needs-info":
@@ -537,6 +520,8 @@ class Expectation(NamedTuple):
     reopened: Optional[int]
     # The newest comment id the investigation saw.
     seen: int
+    # Open until apply's own close; never serialised, since the gate only hands on an open issue.
+    state: str = "open"
 
 
 def body_digest(body: Optional[str]) -> Optional[str]:
@@ -606,7 +591,8 @@ def parse_expectation(text: str) -> Expectation:
 def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Expectation,
           outcomes: Set[str]) -> Optional[str]:
     """How the issue differs from what apply expects, as the line apply prints, or None."""
-    if issue.get("state") != "open":
+    # A reopen after apply's own close shows in the reopen count below.
+    if issue.get("state") != "open" and expected.state == "open":
         return f"#{number} was closed during this run; leaving it alone."
     if current.reopened != expected.reopened:
         return f"#{number} was reopened during this run; leaving it alone."
@@ -616,8 +602,8 @@ def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Ex
             return f"#{number} gained a triage decision during this run ({decided}); leaving it alone."
         changed = ", ".join(sorted(current.labels)) or "none"
         return f"#{number} had its triage labels changed during this run ({changed}); leaving it alone."
-    # An applying or failed marker is an interrupted write of this run's own, never a decision.
-    if current.marker != expected.marker and (current.marker or (None, None, None))[1] not in ("applying", "failed"):
+    # A failed marker records no decision: a rerun of a failed run replaces it in place.
+    if current.marker != expected.marker and (current.marker or (None, None, None))[1] != "failed":
         return f"#{number} had its triage comment changed during this run; leaving it alone."
     return None
 
@@ -682,6 +668,7 @@ class Watch:
     def close(self) -> None:
         self.require()
         self.gh.close_issue(self.number)
+        self.expected = self.expected._replace(state="closed")
 
     def create_branch(self, branch: str, sha: str) -> None:
         self.require()
@@ -803,7 +790,10 @@ def gate(
     fmt: str = "playbook",
     expect_out: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Whether to triage the issue; when it does, writes the issue as the gate left it to `expect_out`."""
+    """Whether to triage the issue; when it does, writes the issue as the gate left it to `expect_out`.
+
+    Raises Interrupted, before any write, for a skill run that stopped partway.
+    """
     issue = gh.issue(number)
     if "pull_request" in issue:
         return False, f"#{number} is a pull request; triage labels apply to issues only"
@@ -813,6 +803,7 @@ def gate(
     # Labels are read after the comment fetch, which can be slow, so a decision made meanwhile counts.
     latest = gh.issue(number)
     have = label_names(latest)
+    require_finished(number, latest, comments, have, labels, trusted_logins, fmt)
     decided = have & outcome_labels(labels)
     replied = reporter_replied(issue, comments, have, labels, trusted_logins, fmt)
     watch = Watch(gh, number, labels, trusted_logins, fmt,
@@ -822,7 +813,7 @@ def gate(
             if finish_interrupted(watch, have, comments):
                 return False, f"#{number} finished an interrupted label change"
             return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-        if not decided and outcome_removed(gh, number, comments, have, labels, trusted_logins, fmt):
+        if not decided and outcome_removed(comments, have, labels, trusted_logins, fmt):
             return False, f"#{number} was triaged and its outcome label was removed by a person"
         if labels["pending"] not in have and not watch.add_label(labels["pending"]):
             reason = f"the `{labels['pending']}` label was not applied; create it in the repository (adoption step 4)"
@@ -1070,11 +1061,10 @@ def is_issue(gh: GitHub, number: int) -> bool:
 
 
 def marker_line(outcome: str, status: str, is_new: bool, fmt: Optional[str] = "playbook",
-                seen: Optional[int] = None, category: Optional[str] = None, reopened: Optional[int] = None) -> str:
+                seen: Optional[int] = None) -> str:
     suffix = " new=1" if status == "applying" and is_new else ""
     if fmt == "skill":
-        return (f"<!-- agent-triage {SKILL_MARKER_TAG} status={status} outcome={outcome} category={category}"
-                f" reopened={reopened or 0} seen={seen or 0}{suffix} -->")
+        return f"<!-- agent-triage {SKILL_MARKER_TAG} status={status} outcome={outcome} seen={seen or 0}{suffix} -->"
     return f"<!-- agent-triage status={status} outcome={outcome}{suffix} -->"
 
 
@@ -1153,8 +1143,7 @@ def render_skill(
         if result.get("record_link"):
             lines += ["", result["record_link"]]
     lines += ["", f"**Verified:** {result['verified']}"]
-    return (marker_line(result["outcome"], status, is_new, "skill", result["seen"], result["category"],
-                        result["reopened"]) + "\n" + "\n".join(lines))
+    return marker_line(result["outcome"], status, is_new, "skill", result["seen"]) + "\n" + "\n".join(lines)
 
 
 def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
@@ -1372,8 +1361,14 @@ def apply(
         print(f"#{number} was closed during this run; leaving it alone.")
         return 0
     have = label_names(issue)
+    try:
+        # The gate's rule, again here: a retried apply, or one after an interruption, must not finish it either.
+        require_finished(number, issue, comments, have, labels, trusted_logins, fmt)
+    except Interrupted as stop:
+        print(stop)
+        return INTERRUPTED_EXIT
     decided = have & outcome_labels(labels)
-    # Recovery starts from the issue as it is now, since it finishes an earlier run's writes, not this one's.
+    # Playbook recovery starts from the issue as it is now, since it finishes an earlier run's writes.
     found = snapshot(gh, number, labels, trusted_logins, fmt, issue, comments)
     try:
         if decided:
@@ -1384,7 +1379,7 @@ def apply(
                       " leaving it alone.")
             return 0
         # The gate's rule, again here: a retried or repeated apply must not undo a person's decision either.
-        if outcome_removed(gh, number, comments, have, labels, trusted_logins, fmt):
+        if outcome_removed(comments, have, labels, trusted_logins, fmt):
             print(f"#{number} was triaged and its outcome label was removed by a person; leaving it alone.")
             return 0
         # Without one from context, the expectation is the issue as apply first finds it.
@@ -1431,26 +1426,22 @@ def write_result(
             watch.add_label(labels["pending"])
         print(f"::error::Triage of #{number} failed: {error}")
         return 1
-    # The skill marker records the reopen count this run started from; recovery checks the issue against it.
-    result = {**result, "seen": watch.expected.seen, "reopened": watch.expected.reopened}
+    result = {**result, "seen": watch.expected.seen}
     done_body = spec.render(result, labels, playbook)
-    if comment_on_failure:
-        watch.put_comment(existing_id, done_body)
-        # Outcome before removing pending: a partial failure leaves a decision the gate respects.
-        missing = set_labels(watch, add, remove)
-        if missing is not None:
-            reason = f"the `{missing}` label could not be applied; check that it exists"
+    # Mark the comment as applying until the outcome label is confirmed, and tag brand-new comments with new=1 so
+    # retries can delete disposable writes without ever deleting a prior comment. A format that never resumes a run
+    # stays applying until its last write, so a run stopped anywhere leaves applying, which no later run acts on.
+    staged = not comment_on_failure or not spec.resumes
+    is_new_comment = existing is None or existing_is_new
+    target = watch.put_comment(existing_id, spec.render(result, labels, playbook, status="applying",
+                                                        is_new=is_new_comment) if staged else done_body)
+    # Outcome before removing pending: a partial failure leaves a decision the gate respects.
+    missing = set_labels(watch, add, remove)
+    if missing is not None:
+        reason = f"the `{missing}` label could not be applied; check that it exists"
+        if comment_on_failure:
             record_failure(watch, reason, run_url)
-            print(f"::error::Triage of #{number} failed: {reason}")
-            return 1
-    else:
-        # Mark the comment as applying until the outcome label is confirmed, and tag brand-new
-        # comments with new=1 so retries can delete disposable writes without ever deleting a prior comment.
-        is_new_comment = existing is None or existing_is_new
-        target = watch.put_comment(existing_id, spec.render(result, labels, playbook, status="applying",
-                                                            is_new=is_new_comment))
-        missing = set_labels(watch, add, remove)
-        if missing is not None:
+        else:
             try:
                 if existing and existing_status != "applying":
                     watch.put_comment(existing["id"], existing.get("body") or "")
@@ -1458,16 +1449,17 @@ def write_result(
                     watch.delete_comment(target)
             except subprocess.CalledProcessError:
                 pass
-            print(f"::error::Triage of #{number} failed: the `{missing}` label could not be applied;"
-                  " check that it exists")
-            return 1
-        if target is not None:
-            watch.put_comment(target, done_body)
-    # Pending goes before the close: a closed issue is never revisited, and an open one shows the close it lacks.
+        print(f"::error::Triage of #{number} failed: {reason}")
+        return 1
+    if staged and spec.resumes and target is not None:
+        watch.put_comment(target, done_body)
+    # Pending goes before the close, so a closed issue is never left labelled needs-triage.
     if labels["pending"] in have:
         watch.remove_label(labels["pending"])
     if result["outcome"] in spec.closing:
         watch.close()
+    if not spec.resumes and target is not None:
+        watch.put_comment(target, done_body)
     print(spec.success_line(number, result))
     return 0
 
@@ -1490,6 +1482,9 @@ class TriageFormat(NamedTuple):
     # Whether apply also stops for a pending label removed, another triage comment, or a close and reopen
     # during the run; the playbook stops only for a close or a decision label, as it always has.
     watch_all: bool
+    # Whether a later gate or apply finishes a run that stopped partway (the playbook, as it always has), or
+    # leaves the issue for a person (the skill), so no rerun overrides what a person did after the stop.
+    resumes: bool
 
 
 FORMATS: Dict[str, TriageFormat] = {
@@ -1504,6 +1499,7 @@ FORMATS: Dict[str, TriageFormat] = {
         success_line=lambda number, result: f"#{number} triaged as {result['outcome']}.",
         retriage_on_reply=False,
         watch_all=False,
+        resumes=True,
     ),
     "skill": TriageFormat(
         schema=SKILL_RESULT_SCHEMA,
@@ -1519,6 +1515,7 @@ FORMATS: Dict[str, TriageFormat] = {
         success_line=lambda number, result: f"#{number} triaged as {result['outcome']}: {log_text(result['summary'])}",
         retriage_on_reply=True,
         watch_all=True,
+        resumes=False,
     ),
 }
 
@@ -1578,6 +1575,10 @@ def main(argv: Sequence[str]) -> int:
         except (LabelNotApplied, TooManyComments) as error:
             print(f"::error::{error}")
             return 1
+        except Interrupted as stop:
+            print(stop)
+            write_output("run", "false")
+            return INTERRUPTED_EXIT
         print(reason)
         write_output("run", "true" if run else "false")
         return 0
