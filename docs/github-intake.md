@@ -102,7 +102,7 @@ Runs are titled with the repository and issue number, never the issue's title.
 
 ### Skill result format
 
-`--format skill` (on `gate`, `context`, `schema`, and `apply`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, retry, human-override, label-confirmation, and redaction behaviour above.
+`--format skill` (on `gate`, `context`, `validate`, `schema`, and `apply`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, retry, human-override, label-confirmation, and redaction behaviour above.
 The model returns plain fields that mirror the skill's templates, and the script renders every comment, record, and PR from them.
 `schema --format skill` prints the result shape, with each field's length and list limits:
 
