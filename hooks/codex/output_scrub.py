@@ -17,7 +17,13 @@ PATTERNS = (
     (r"(?:AKIA|ASIA)[0-9A-Z]{16}", "AWS_KEY"),
 )
 SECRET_NAME_PATTERN = re.compile(r"secret|token|passw(?:or)?d|credential|api[_-]?key|private[_-]?key", re.IGNORECASE)
-FIELD_PATTERN = re.compile(r"""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)["']?\s*([:=])(?!=)[ \t]*""")
+# A quoted name may hold spaces or escapes but no separator. It never starts at an escaped
+# quote, so no quote is scanned by two starts and matching stays linear.
+QUOTED_NAME = r"""(?<!\\)(?P<quote>["'])(?P<quoted>(?:(?!(?P=quote))[^\\\n:=]|\\.)+)(?P=quote)"""
+FIELD_PATTERN = re.compile(rf"""(?<![A-Za-z0-9_-])(?:{QUOTED_NAME}|(?P<bare>[A-Za-z0-9_-]+)["']?)\s*(?P<sep>[:=])(?!=)[ \t]*""")
+NAME_ESCAPE = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|(.))")
+SHORT_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+NAME_SPACES = re.compile(r"\s+")
 STANDALONE_FIELD_PREFIX = re.compile(r"""[ \t]*(?:-[ \t]+)?["']?""")
 INLINE_COLON_VALUE = re.compile(r"[^\n,}\]]+")
 FLOW_VALUE_END = re.compile(r"[,}\]]")
@@ -29,9 +35,10 @@ VALUE_PATTERN = re.compile(
 FLOW_CLOSERS = {"[": "]", "{": "}"}
 CLOSED_QUOTED_SCALAR = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""", re.DOTALL)
 FLOW_COLLECTION_TAIL = re.compile(r"[ \t]*(?:[,}\]#\r\n]|\Z)")
-SIBLING_FIELD = re.compile(r"""(?:-[ \t]+)?["']?[A-Za-z0-9_-]+["']?[ \t]*(?:=|:(?:[ \t\r\n]|\Z))""")
+SIBLING_FIELD = re.compile(rf"""(?:-[ \t]+)?(?:{QUOTED_NAME}(?![ \t]*==)|["']?[A-Za-z0-9_-]+["']?)[ \t]*(?:=|:(?:[ \t\r\n]|\Z))""")
 SEQUENCE_ITEM = re.compile(r"-(?=[ \t\r\n]|\Z)")
-CALL_VALUE_EXEMPTION =re.compile(r"[A-Za-z_][\w.]*\((?:[A-Za-z_][\w.]*)?\)(?![^\s;,)\]}])")
+# A complete call is code, not a value, only when a delimiter or the line end follows it.
+CALL_VALUE_EXEMPTION = re.compile(r"[A-Za-z_][\w.]*\((?:[A-Za-z_][\w.]*)?\)(?=[ \t]*(?:[;,)\]}\r\n]|\Z))")
 PRIVATE_KEY_LABEL = r"[A-Z0-9 ]{0,40}PRIVATE KEY[A-Z ]{0,20}"
 PRIVATE_KEY_PATTERN = re.compile(
     rf"-----BEGIN {PRIVATE_KEY_LABEL}-----.*?(?:-----END {PRIVATE_KEY_LABEL}-----|\Z)",
@@ -178,6 +185,17 @@ def _next_line_value_end(text: str, start: int) -> int | None:
     return value.end()
 
 
+def is_secret_name(field: re.Match[str]) -> bool:
+    if field["bare"] is not None:
+        return bool(SECRET_NAME_PATTERN.search(field["bare"]))
+    raw = field["quoted"]
+    # YAML single quotes and other formats keep a backslash literal, so the raw name counts too.
+    decoded = NAME_ESCAPE.sub(
+        lambda escape: chr(int(escape[1], 16)) if escape[1] else SHORT_ESCAPES.get(escape[2], escape[2]), raw
+    )
+    return any(SECRET_NAME_PATTERN.search(NAME_SPACES.sub("_", name)) for name in (raw, decoded))
+
+
 def redact_assignments(text: str) -> str:
     parts: list[str] = []
     end = 0
@@ -189,7 +207,7 @@ def redact_assignments(text: str) -> str:
     ignorable_run = (0, 0)
     prefix_checked_line = -1
     for field in FIELD_PATTERN.finditer(text):
-        if field.start() < end or not SECRET_NAME_PATTERN.search(field.group(1)) or CALL_VALUE_EXEMPTION.match(text, field.end()):
+        if field.start() < end or not is_secret_name(field) or CALL_VALUE_EXEMPTION.match(text, field.end()):
             continue
         previous_newline = text.rfind("\n", scanned_to, field.start())
         if previous_newline != -1:
@@ -202,7 +220,7 @@ def redact_assignments(text: str) -> str:
         if line_start != prefix_checked_line:
             prefix_checked_line = line_start
             standalone = STANDALONE_FIELD_PREFIX.fullmatch(text, line_start, field.start())
-        sep = field.group(2)
+        sep = field["sep"]
         # A YAML `#` after `:` starts a comment, not a scalar value.
         value = VALUE_PATTERN.match(text, field.end())
         if value and sep == ":" and text[field.end()] == "#":

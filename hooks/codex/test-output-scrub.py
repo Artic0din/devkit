@@ -322,6 +322,8 @@ def test_separator_on_later_line_and_flow_comments() -> None:
 
 def test_many_fields_scan_in_linear_time() -> None:
     assert run_hook("# password:\n" * 20000) == ""
+    for escaped_quotes in ('\\"' * 20000, "\\'" * 20000):
+        assert run_hook(escaped_quotes) == ""
     for text in ("# password: x\n" * 20000, '{"token":"a",' * 50000, "{token: a, " * 50000, " " * 20000 + "x " + "token=a, " * 20000):
         assert json.loads(run_hook(text))["decision"] == "block", text[:40]
 
@@ -373,6 +375,36 @@ def test_list_item_keys_keep_siblings() -> None:
         assert "user: bob" in result["reason"], f"list item sibling hidden: {text!r}"
 
 
+def test_escaped_and_spaced_names_and_call_tails() -> None:
+    for text in (
+        '{"pass\\u0077ord":"example-value","user":"bob"}',
+        '{"\\u0074oken": "example-value", "user": "bob"}',
+        '{"api key": "example-value", "user": "bob"}',
+        '{"private key": "example-value", "user": "bob"}',
+        "{'api key': 'example-value', 'user': 'bob'}",
+        '{"api\\tkey": "example-value", "user": "bob"}',
+        "'team\\token': example-value\nuser: bob\n",
+        '{"team\\token": "example-value", "user": "bob"}',
+        "'api key': example-value\nuser: bob\n",
+        "password=getToken() example-value\nuser=bob\n",
+        "token: getToken()\texample-value\nuser: bob\n",
+        'password:\n"example-value one" == "bob"\n',
+    ):
+        output = run_hook(text)
+        assert output, f"secret passed through: {text!r}"
+        result = json.loads(output)
+        assert result["decision"] == "block" and "example-value" not in output, text
+        assert "bob" in result["reason"], f"sibling hidden: {text!r}"
+    # A quoted name never swallows an assignment inside it, and a plain name before == still ends a value.
+    for text in ('{"note password=example-value": 1}', "password:\nprod==api_key: example-value\n"):
+        output = run_hook(text)
+        assert output and json.loads(output)["decision"] == "block" and "example-value" not in output, text
+    for source in ('{"user name": "bob", "file path": "/tmp/x"}', "it's the user's choice: fine", "token = getToken()",
+                   "token = getToken()  \nuser=bob", "{token: getToken(), user: bob}", "token = getToken()\r\n",
+                   '{"\\\\u0074oken": "public"}', '"private key":\n"display name": "Bob"\n'):
+        assert run_hook(source) == "", source
+
+
 if __name__ == "__main__":
     test_published_filter_contract()
     test_inline_yaml()
@@ -392,6 +424,7 @@ if __name__ == "__main__":
     test_many_fields_scan_in_linear_time()
     test_empty_key_owns_same_indent_sequence()
     test_list_item_keys_keep_siblings()
+    test_escaped_and_spaced_names_and_call_tails()
     test_combined_string_response()
     for response in ({}, {"stdout": ""}, {"stderr": ""}):
         result = subprocess.run(
