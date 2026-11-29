@@ -2696,7 +2696,9 @@ class PlainFieldTests(unittest.TestCase):
         # Review 6: an Authorization header's Basic credentials survived validate and publication.
         secret = base64.b64encode(b"deploy:hunter2").decode()
         headers = [f"Authorization: Basic {secret}", f'"authorization": "Basic {secret}"',
-                   f"-H 'Proxy-Authorization: basic {secret}'", f"**Authorization**: Basic {secret}"]
+                   f"-H 'Proxy-Authorization: basic {secret}'", f"**Authorization**: Basic {secret}",
+                   # Review 7: a value in inline code, as an agent might quote a header.
+                   f"`Authorization: Basic {secret}`", f"Authorization: `Basic {secret}`"]
         raw = skill_result(summary=headers[0], verified=" ".join(headers))
         out = io.StringIO()
         with mock.patch.object(triage, "GitHub", return_value=skill_issue()), \
@@ -2705,7 +2707,7 @@ class PlainFieldTests(unittest.TestCase):
         kept = json.loads(out.getvalue())
         self.assertNotIn(secret, out.getvalue())
         self.assertEqual(kept["summary"], "Authorization: Basic [REDACTED]")
-        self.assertEqual(kept["verified"].count("Basic [REDACTED]") + kept["verified"].count("basic [REDACTED]"), 4)
+        self.assertEqual(kept["verified"].count("Basic [REDACTED]") + kept["verified"].count("basic [REDACTED]"), 6)
         for result in (raw, out.getvalue()):
             with self.subTest(result="kept" if result != raw else "raw"):
                 gh = skill_issue()
