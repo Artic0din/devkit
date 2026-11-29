@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+    types: [opened, edited, synchronize, reopened]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
@@ -13,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # PR commits for the release notes check
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -58,6 +61,24 @@ jobs:
 
       - name: Test Codex output filtering (offline, synthetic)
         run: python3 hooks/codex/test-output-scrub.py
+
+      - name: Test release version selection
+        run: python3 scripts/test-release-version.py
+
+      - name: Test changelog generation
+        run: python3 scripts/test-generate-changelog.py
+
+      - name: Check user-facing PR release notes
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s' "${PR_BODY}" > "${RUNNER_TEMP}/pr-body.md"
+          python3 scripts/generate-changelog.py check-pr --title "${PR_TITLE}" --body-file "${RUNNER_TEMP}/pr-body.md" \
+            ${BASE_SHA:+--base-sha "${BASE_SHA}"} ${HEAD_SHA:+--head-sha "${HEAD_SHA}"}
 
       - name: Build browser helper
         run: |

@@ -1,16 +1,21 @@
 ---
-summary: 'Checklist for curating CHANGELOG.md from recent commits'
+summary: 'DevKit generates CHANGELOG.md automatically; manual curation checklist for repositories without that automation'
 read_when:
   - Updating CHANGELOG.md or drafting release notes.
 ---
 # Update CHANGELOG.md
 
-Purpose: curate user-facing changes since the last release tag and record them in `CHANGELOG.md` (Unreleased section) for this repo. Derived from the `/update-changelog` prompt, the macOS release notes guide, and CodexBar/Trimmy AGENTS notes.
+DevKit generates `CHANGELOG.md` automatically through `.github/workflows/release.yml`.
+Do not edit `CHANGELOG.md` by hand in DevKit pull requests.
+Write the pull request's `## Release Notes` section instead, as [RELEASING.md](RELEASING.md) describes.
+
+The checklist below is only for repositories without automated changelog generation.
+Use it to curate user-facing changes since the last release tag into their `CHANGELOG.md`.
 
 ## Scope & Inputs
-- Read the repo’s `AGENTS.MD` first (and the repo-local release doc if it exists, e.g., `docs/RELEASING.md` in app projects).
+- Read the repo's `AGENTS.MD` first, and its release doc if it has one.
 - Baseline version: use the provided baseline; otherwise the latest tag from `git describe --tags --abbrev=0`.
-- Target file: the repo’s `CHANGELOG.md` (keep Trimmy/CodexBar entries app-specific).
+- Target file: the repo's `CHANGELOG.md`, kept specific to that project.
 
 ## Steps
 1) **Pick baseline**
@@ -24,19 +29,18 @@ Purpose: curate user-facing changes since the last release tag and record them i
    - Include: shipped features, fixes, breaking changes, notable UX or behavior tweaks.
    - Exclude: internal refactors, typo-only edits, dependency bumps without user impact, features added then removed in the same window.
    - Order by impact: breaking → features → fixes → misc.
-   - Add PR/issue numbers when available (`#123`)—if you work commit-only, skip the reference and keep the bullet concise (avoid raw hashes).
-   - For Trimmy and CodexBar: changelog must stay user-focused; add entries only relevant to that app.
+   - Add PR/issue numbers when available (`#123`); if you work commit-only, skip the reference and keep the bullet concise (avoid raw hashes).
 4) **Edit `CHANGELOG.md`**
-   - Ensure there is an `## Unreleased` section at the top; create it if missing.
-   - Append bullets under `Unreleased`; keep existing style (bullets, past-tense verbs or short descriptors, code in backticks).
-   - If preparing a release, keep the “Unreleased” block separate from the versioned section and move the curated notes under the new version when tagging.
+   - Ensure there is an `## [Unreleased]` section at the top; create it if missing.
+   - Append bullets under `[Unreleased]`; keep existing style (bullets, past-tense verbs or short descriptors, code in backticks).
+   - When tagging a release, move the curated notes from `[Unreleased]` into the new version's section.
 5) **Sanity checks**
    - Markdown renders; no duplicate entries; wording concise.
-   - If a release just shipped, start a fresh `Unreleased` section for the next patch (per `docs/RELEASING.md` guidance).
+   - After a release ships, start a fresh `[Unreleased]` section for the next one.
 
 ## Quick format example
 ```markdown
-## Unreleased
+## [Unreleased]
 - Added configurable status probe refresh interval. #123
 - Fixed menu bar icon dimming on sleep/wake. #128
 ```
