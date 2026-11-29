@@ -506,6 +506,32 @@ class ApplyTests(unittest.TestCase):
         self.assertIn("`agent-ready`", gh.comments(1)[0]["body"])
 
 
+class PlaybookCompatibilityTests(unittest.TestCase):
+    """The one deliberate playbook change from before the skill format; everything else is unchanged."""
+
+    def test_apply_leaves_alone_an_issue_whose_outcome_a_maintainer_removed(self) -> None:
+        # Before, apply re-triaged it, restoring the label the maintainer had removed.
+        for case in ("outcome label removed after triage", "restored needs-triage removed during the run"):
+            with self.subTest(case=case):
+                gh = FakeGitHub()
+                gh.add_issue(1, ["needs-triage"])
+                self.assertEqual(run_apply(gh, 1, result()), 0)
+                if case.startswith("outcome"):
+                    gh.issues[1]["labels"] = []
+                else:
+                    gh.issues[1]["labels"] = [{"name": "needs-triage"}]
+                    self.assertTrue(triage.gate(gh, 1, LABELS)[0])
+                    gh.issues[1]["labels"] = []
+                writes_before = len(gh.writes)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(run_apply(gh, 1, result("needs-info", questions=["Which version?"])), 0)
+                self.assertEqual(out.getvalue(),
+                                 "#1 was triaged and its outcome label was removed by a person; leaving it alone.\n")
+                self.assertEqual(gh.writes[writes_before:], [])
+                self.assertEqual(gh.labels_of(1), [])
+
+
 class SanitiseTests(unittest.TestCase):
     def test_secrets_and_personal_data_are_redacted(self) -> None:
         text = triage.sanitise(
