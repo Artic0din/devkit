@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.21.0] - 2026-11-29
+
+### Features
+
+- **Workflows**: Add the ready-for-agent issue worker ([#135](https://github.com/Artic0din/devkit/pull/135), [`d6e6304f`](https://github.com/Artic0din/devkit/commit/d6e6304f))
+
 ## [0.20.0] - 2026-11-29
 
 ### Features
