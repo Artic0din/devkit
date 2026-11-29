@@ -136,17 +136,33 @@ class FakeGitHub:
         self.branches[branch][path] = content
         self.commit_messages.append(message)
 
+    def reset_branch(self, branch: str, sha: str) -> None:
+        self.writes.append(f"reset {branch} to {sha}")
+        self.branches[branch] = dict(self.branches["main"])
+
     def find_pull(self, branch: str) -> Optional[Dict[str, Any]]:
         found = [p for p in self.pulls if p["head"] == branch]
         return json.loads(json.dumps(found[-1])) if found else None
 
+    def pull_files(self, number: int) -> List[str]:
+        pull = next(p for p in self.pulls if p["number"] == number)
+        head = self.branches.get(pull["head"], {})
+        return sorted(path for path, content in head.items() if self.branches["main"].get(path) != content) \
+            if pull["merged_at"] is None else pull["merged_files"]
+
     def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
         self.writes.append(f"pull {head}")
         number = 50 + len(self.pulls)
-        pull = {"number": number, "html_url": f"https://github.com/o/r/pull/{number}",
-                "title": title, "head": head, "base": base, "body": body}
+        pull = {"number": number, "html_url": f"https://github.com/o/r/pull/{number}", "state": "open",
+                "merged_at": None, "title": title, "head": head, "base": base, "body": body}
         self.pulls.append(pull)
         return json.loads(json.dumps(pull))
+
+    def merge_pull(self, number: int) -> None:
+        pull = next(p for p in self.pulls if p["number"] == number)
+        pull["merged_files"] = self.pull_files(number)
+        self.branches["main"].update(self.branches.pop(pull["head"]))
+        pull.update(state="closed", merged_at="2026-01-01T00:00:00Z")
 
 
 def result(outcome: str = "ready-for-agent", kind: str = "bug", questions: Optional[List[str]] = None,
@@ -995,7 +1011,7 @@ class LocalRunnerTests(unittest.TestCase):
 SKILL_LABELS = triage.label_map({}, "skill")
 BRIEF = "## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash."
 OOS_PATH = ".out-of-scope/dark-mode.md"
-OOS_BRANCH = "triage/out-of-scope-dark-mode-1"
+OOS_BRANCH = "triage/out-of-scope-1"
 OOS_CONTENT = "# Dark Mode\n\nThis project does not support theming.\n\n## Prior requests\n\n- #1: \"Dark mode\"\n"
 
 
@@ -1154,6 +1170,61 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(len(gh.comments(1)), 1)
         self.assertIn("https://github.com/o/r/pull/50", gh.comments(1)[0]["body"])
         self.assertEqual(rerun.count("close 1"), 1)
+
+    def first_run_opens_the_pull_request_but_fails(self) -> FakeGitHub:
+        gh = FakeGitHub()
+        gh.repo_labels = {"needs-triage", "bug", "enhancement"}
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual([p["head"] for p in gh.pulls], [OOS_BRANCH])
+        gh.repo_labels = None
+        return gh
+
+    def test_a_fresh_investigation_with_another_concept_reuses_the_issues_pull_request(self) -> None:
+        gh = self.first_run_opens_the_pull_request_but_fails()
+        writes_before = len(gh.writes)
+        other = skill_result("wontfix", "enhancement", "rejected-enhancement",
+                             {"concept": "night-theme", "content": "# Night Theme\n\nNo.\n"}, comment="Not planned.")
+        self.assertEqual(run_skill(gh, 1, other), 0)
+        self.assertEqual(len(gh.pulls), 1)
+        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put ", "reset "))])
+        self.assertEqual(gh.comments(1)[0]["body"].split("\n", 1)[1],
+                         f"Not planned.\n\nRecorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
+                         ", proposed in https://github.com/o/r/pull/50.")
+        self.assertEqual(gh.issues[1]["state"], "closed")
+
+    def test_merged_pull_request_is_reused_without_branch_writes(self) -> None:
+        gh = self.first_run_opens_the_pull_request_but_fails()
+        gh.merge_pull(50)
+        writes_before = len(gh.writes)
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put ", "reset "))])
+        self.assertIn(f"[`{OOS_PATH}`]", gh.comments(1)[0]["body"])
+        self.assertIn("https://github.com/o/r/pull/50", gh.comments(1)[0]["body"])
+        self.assertEqual(gh.issues[1]["state"], "closed")
+
+    def test_pull_request_closed_by_a_person_fails_triage_and_leaves_the_branch(self) -> None:
+        gh = self.first_run_opens_the_pull_request_but_fails()
+        gh.pulls[0]["state"] = "closed"
+        branch_before = dict(gh.branches[OOS_BRANCH])
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertIn("https://github.com/o/r/pull/50 was closed without merging", out.getvalue())
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.branches[OOS_BRANCH], branch_before)
+        self.assertEqual(gh.labels_of(1), ["enhancement", "needs-triage"])
+        self.assertEqual(gh.comments(1), [])
+        self.assertEqual(gh.issues[1]["state"], "open")
+
+    def test_leftover_branch_without_a_pull_request_is_reset_to_the_default_branch(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        gh.branches[OOS_BRANCH] = {".out-of-scope/old-name.md": "# Old\n"}
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertIn(f"reset {OOS_BRANCH} to sha-main", gh.writes)
+        self.assertEqual(gh.pull_files(50), [OOS_PATH])
 
     def test_pull_request_failure_leaves_the_issue_pending(self) -> None:
         for broken in ("create_pull", "put_file", "create_branch"):
@@ -1482,25 +1553,29 @@ class RecordingApi(triage.GitHub):
 
 class OutOfScopeApiTests(unittest.TestCase):
     def test_requests_use_the_documented_endpoints(self) -> None:
-        branch = "triage/out-of-scope-dark-mode-7"
+        branch = "triage/out-of-scope-7"
         api = RecordingApi({
             "GET repos/o/r": {"default_branch": "trunk"},
             "GET repos/o/r/git/ref/heads/trunk": {"object": {"sha": "abc"}},
-            f"GET repos/o/r/contents/{OOS_PATH}?ref=triage%2Fout-of-scope-dark-mode-7":
+            f"GET repos/o/r/contents/{OOS_PATH}?ref=triage%2Fout-of-scope-7":
                 {"content": base64.b64encode(b"old\n").decode() + "\n", "sha": "blob1"},
-            "GET repos/o/r/pulls?head=o%3Atriage%2Fout-of-scope-dark-mode-7&state=all&per_page=1":
+            "GET repos/o/r/pulls?head=o%3Atriage%2Fout-of-scope-7&state=all&per_page=1":
                 [{"html_url": "https://github.com/o/r/pull/9"}],
+            "GET repos/o/r/pulls/9/files?per_page=100": [{"filename": OOS_PATH}, {"filename": "README.md"}],
         })
         self.assertEqual(api.default_branch(), "trunk")
         self.assertEqual(api.branch_sha("trunk"), "abc")
         self.assertIsNone(api.branch_sha(branch))
         self.assertEqual(api.file_on_branch(OOS_PATH, branch), ("old\n", "blob1"))
         self.assertEqual(api.find_pull(branch), {"html_url": "https://github.com/o/r/pull/9"})
+        self.assertEqual(api.pull_files(9), [OOS_PATH, "README.md"])
+        api.reset_branch(branch, "abc")
         api.create_branch(branch, "abc")
         api.put_file(OOS_PATH, branch, "new\n", "docs(out-of-scope): record dark-mode", "blob1")
         api.create_pull("t", branch, "trunk", "b")
         api.close_issue(7)
-        self.assertEqual(api.calls[-4:], [
+        self.assertEqual(api.calls[-5:], [
+            ("PATCH", f"repos/o/r/git/refs/heads/{branch}", {"sha": "abc", "force": True}),
             ("POST", "repos/o/r/git/refs", {"ref": f"refs/heads/{branch}", "sha": "abc"}),
             ("PUT", f"repos/o/r/contents/{OOS_PATH}",
              {"message": "docs(out-of-scope): record dark-mode", "content": base64.b64encode(b"new\n").decode(),

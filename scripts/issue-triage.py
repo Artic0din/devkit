@@ -65,6 +65,7 @@ RESULT_SCHEMA: Dict[str, Any] = {
 SKILL_CATEGORIES = ("bug", "enhancement")
 CONCEPT_PATTERN = "^[a-z0-9]+(-[a-z0-9]+)*$"
 MAX_CONCEPT_CHARS = 64
+OUT_OF_SCOPE_PATH_RE = re.compile(r"\.out-of-scope/[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 MAX_SKILL_COMMENT_CHARS = 12000
 MAX_OUT_OF_SCOPE_CHARS = 20000
 
@@ -227,6 +228,9 @@ class GitHub:
     def create_branch(self, branch: str, sha: str) -> None:
         self._api("POST", f"repos/{self.repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
+    def reset_branch(self, branch: str, sha: str) -> None:
+        self._api("PATCH", f"repos/{self.repo}/git/refs/heads/{branch}", {"sha": sha, "force": True})
+
     def file_on_branch(self, path: str, branch: str) -> Optional[Tuple[str, str]]:
         """The file's text and blob sha on the branch, or None when it does not exist there."""
         found = self._api("GET", f"repos/{self.repo}/contents/{path}?ref={urllib.parse.quote(branch, safe='')}",
@@ -245,6 +249,10 @@ class GitHub:
         head = urllib.parse.quote(f"{self.repo.split('/')[0]}:{branch}", safe="")
         pulls = self._api("GET", f"repos/{self.repo}/pulls?head={head}&state=all&per_page=1")
         return pulls[0] if pulls else None
+
+    def pull_files(self, number: int) -> List[str]:
+        # shortcut: reads the first 100 files; a triage pull request changes one.
+        return [f["filename"] for f in self._api("GET", f"repos/{self.repo}/pulls/{number}/files?per_page=100")]
 
     def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
         return self._api("POST", f"repos/{self.repo}/pulls", {"title": title, "head": head, "base": base, "body": body})
@@ -731,8 +739,17 @@ def out_of_scope_body(number: int, path: str, result: Dict[str, Any]) -> str:
     ])
 
 
+def proposed_record(gh: GitHub, pull: Dict[str, Any]) -> str:
+    """The one .out-of-scope/ file an existing triage pull request records."""
+    paths = [path for path in gh.pull_files(pull["number"]) if OUT_OF_SCOPE_PATH_RE.fullmatch(path)]
+    if len(paths) != 1:
+        raise ValueError(f"the out-of-scope pull request {pull['html_url']} does not record exactly one"
+                         " .out-of-scope/ file; triage this issue by hand")
+    return paths[0]
+
+
 def record_out_of_scope(gh: GitHub, number: int, result: Dict[str, Any]) -> Dict[str, Any]:
-    """Open, or reuse, the pull request that records a rejected enhancement, and link it from the comment.
+    """Open, or reuse, the one pull request that records this issue's rejection, and link it from the comment.
 
     Runs before any issue write: if it fails, the issue keeps its pending label and nothing is posted.
     """
@@ -740,23 +757,37 @@ def record_out_of_scope(gh: GitHub, number: int, result: Dict[str, Any]) -> Dict
     if not record:
         return result
     concept = record["concept"]
-    path = f".out-of-scope/{concept}.md"
-    branch = f"triage/out-of-scope-{concept}-{number}"
-    title = f"docs(out-of-scope): record {concept}"
+    # Keyed to the issue, not the concept, so a second investigation that names the concept differently
+    # finds the first one's pull request instead of opening another.
+    branch = f"triage/out-of-scope-{number}"
     try:
         base = gh.default_branch()
-        if gh.branch_sha(branch) is None:
+        pull = gh.find_pull(branch)
+        if pull is None:
+            path = f".out-of-scope/{concept}.md"
+            title = f"docs(out-of-scope): record {concept}"
             base_sha = gh.branch_sha(base)
             if base_sha is None:
                 raise ValueError(f"the default branch `{base}` could not be read")
-            gh.create_branch(branch, base_sha)
-        current = gh.file_on_branch(path, branch)
-        if current is None or current[0] != record["content"]:
-            gh.put_file(path, branch, record["content"], title, current[1] if current else None)
-        pull = gh.find_pull(branch) or gh.create_pull(title, branch, base, out_of_scope_body(number, path, result))
+            branch_sha = gh.branch_sha(branch)
+            if branch_sha is None:
+                gh.create_branch(branch, base_sha)
+            elif branch_sha != base_sha:
+                # No pull request was ever opened from it, so this is a leftover of an interrupted run.
+                gh.reset_branch(branch, base_sha)
+            current = gh.file_on_branch(path, branch)
+            if current is None or current[0] != record["content"]:
+                gh.put_file(path, branch, record["content"], title, current[1] if current else None)
+            pull = gh.create_pull(title, branch, base, out_of_scope_body(number, path, result))
+        elif pull.get("state") == "open" or pull.get("merged_at"):
+            # Reused as it is: a person may be reviewing it, or has already merged it.
+            path = proposed_record(gh, pull)
+        else:
+            raise ValueError(f"the out-of-scope pull request {pull['html_url']} was closed without merging,"
+                             " so a person rejected the record; triage this issue by hand")
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or "").strip() or str(error)
-        raise ValueError(f"the out-of-scope pull request for `{path}` could not be opened: {detail}") from error
+        raise ValueError(f"the out-of-scope pull request from `{branch}` could not be opened: {detail}") from error
     link = (f"Recorded as out of scope in [`{path}`](https://github.com/{gh.repo}/blob/{base}/{path})"
             f", proposed in {pull['html_url']}.")
     return {**result, "comment": result["comment"] + "\n\n" + link}
