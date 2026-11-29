@@ -21,6 +21,7 @@ SCRIPT = REPO_ROOT / "scripts" / "t3-workflows"
 TEST_SCRIPT = Path(__file__).resolve()
 WORKFLOWS_DIR = REPO_ROOT / "workflows" / "t3"
 DOCS_FILE = REPO_ROOT / "docs" / "t3-workflows.md"
+READY_FOR_AGENT_TESTS = REPO_ROOT / "scripts" / "test-ready-for-agent-worker.mjs"
 
 
 def make_git_repo(root: Path, files: dict[str, tuple[str, int]]) -> Path:
@@ -148,8 +149,8 @@ class T3WorkflowsInstallerTest(unittest.TestCase):
 
 class T3WorkflowDefinitionsTest(unittest.TestCase):
     def test_no_private_host_data_in_public_files(self) -> None:
-        files = [*sorted(WORKFLOWS_DIR.glob("*.ts")), DOCS_FILE, SCRIPT, TEST_SCRIPT]
-        self.assertGreaterEqual(len(files), 5)
+        files = [*sorted(WORKFLOWS_DIR.glob("*.ts")), DOCS_FILE, SCRIPT, TEST_SCRIPT, READY_FOR_AGENT_TESTS]
+        self.assertGreaterEqual(len(files), 7)
 
         forbidden_patterns = [
             (r"/" + "Users/[A-Za-z0-9._-]+", "hardcoded macOS user path"),
@@ -324,7 +325,7 @@ helpers.bashArray = modules["silo-contract-sync"].parseBashArray(
 const byName = new Map(registered.map((r) => [r.name, r]));
 const results = {};
 
-for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily"]) {
+for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner"]) {
   try {
     await byName.get(pollName).body({ scheduledAt: "2026-11-29T09:00:00Z" }, { id: "run-1" });
     results[pollName] = { skipped: false };
@@ -337,7 +338,7 @@ for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily"])
   }
 }
 
-for (const manualName of ["dockhand-git-deploy", "silo-contract-sync"]) {
+for (const manualName of ["dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker"]) {
   try {
     await byName.get(manualName).body({}, { id: "run-2" });
     results[manualName] = { threw: false };
@@ -392,10 +393,12 @@ console.log(
             self.assertIn(("dockhand-git-deploy-poll", 1), names)
             self.assertIn(("silo-contract-sync", 4), names)
             self.assertIn(("silo-contract-sync-daily", 4), names)
+            self.assertIn(("ready-for-agent-worker", 1), names)
+            self.assertIn(("ready-for-agent-scanner", 1), names)
 
             # Both polls skip cleanly when config is missing, and tilde in T3CODE_WORKFLOWS expanded
             expected_expanded = str(fake_home / "custom-t3-workflows" / ".config")
-            for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily"):
+            for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner"):
                 self.assertTrue(payload["results"][poll_name]["skipped"], poll_name)
                 self.assertIn(expected_expanded, payload["results"][poll_name]["reason"])
 
@@ -417,9 +420,16 @@ console.log(
             self.assertTrue((delete_root / "bar" / "__pycache__" / "a.pyc").exists())
             self.assertFalse((delete_root / "bar" / "b.py").exists())
 
-            for manual_name in ("dockhand-git-deploy", "silo-contract-sync"):
+            for manual_name in ("dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker"):
                 self.assertTrue(payload["results"][manual_name]["threw"], manual_name)
                 self.assertIn(expected_expanded, payload["results"][manual_name]["message"])
+
+    def test_ready_for_agent_worker_unit_tests(self) -> None:
+        runner = shutil.which("bun") or shutil.which("node")
+        self.assertIsNotNone(runner, "bun or node must be installed to validate TS workflows")
+        res = subprocess.run([runner, str(READY_FOR_AGENT_TESTS)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        self.assertNotIn("not ok", res.stdout + res.stderr)
 
     def test_idle_probe_python_handles_null_api_probe(self) -> None:
         # Verify the exact json.loads(...) pattern used in dockhand-git-deploy.ts executes cleanly with null.

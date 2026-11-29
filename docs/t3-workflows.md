@@ -102,6 +102,54 @@ Example `~/.t3/workflows/.config/silo-contract-sync.json`:
 }
 ```
 
+### `ready-for-agent-worker.ts`
+
+Picks up GitHub issues labelled `ready-for-agent` and carries each one through to a merged pull request without a human in the loop, unless a brake trips:
+
+- `ready-for-agent-scanner` runs every 15 minutes and starts one `ready-for-agent-worker` run per new issue, within each repository's `dailyCap`.
+  With `drainBacklog: false`, only issues labelled after the repository was first scanned are picked up.
+- Each worker checks the issue was written or labelled by `ownerLogin`, claims one free reachable host from `hosts`, and has an agent implement the fix in a fresh worktree on that host and run the repository's `localChecks`.
+- An agent from a second model family reviews the change before the PR opens and again on every new head commit.
+- The worker waits for CI, gives review bots five minutes to report, and squash-merges with the head commit pinned.
+- It merges only when every job in `requiredCiChecks` succeeded as a GitHub Actions job on that commit.
+  Checks from other apps and legacy commit statuses never count toward `requiredCiChecks`.
+- When GitHub Actions billing stopped a job before it got a runner, the worker runs the local equivalents instead, following the quota fallback in [agent-operations.md](agent-operations.md#github-actions-quota-fallback).
+- Failing checks and unresolved review threads go back to the implementing agent, for up to three fix rounds.
+- Human comments or reviews, changes to workflow files or `CODEOWNERS`, large diffs and missing required jobs stop the run and ask what to do instead of merging.
+
+Example `~/.t3/workflows/.config/ready-for-agent-worker.json`:
+
+```json
+{
+  "ownerLogin": "example-owner",
+  "hosts": [
+    { "key": "build-mac", "label": "Build Mac", "environmentId": "<T3 environment id>", "sshAlias": "build-mac" }
+  ],
+  "repos": [
+    {
+      "repo": "example-owner/example-app",
+      "shortName": "example-app",
+      "localPath": "~/Projects/example-app",
+      "baseBranch": "main",
+      "isFork": false,
+      "expectsCiChecks": true,
+      "requiredCiChecks": ["Lint", "Unit tests"],
+      "drainBacklog": false,
+      "dailyCap": 2,
+      "preferredHost": null,
+      "requiredTools": ["gh", "node"],
+      "githubDeletesBranchOnMerge": true,
+      "repoGuidance": ["Read AGENTS.md before changing anything."],
+      "localChecks": ["npm test"]
+    }
+  ]
+}
+```
+
+`localPath` must exist at the same path on the T3 server machine and on every host.
+`requiredCiChecks` lists GitHub Actions job names as they appear on a pull request's checks.
+Leave out jobs that do not run on worker branches, such as push-only workflows filtered to branch names without `/`.
+
 ## Validation
 
-Run `python3 scripts/test-t3-workflows.py` offline to test the installer, validate erasable TypeScript registration for every file in `workflows/t3/`, and verify no private host paths, LAN IPs, or secret names appear in committed files.
+Run `python3 scripts/test-t3-workflows.py` offline to test the installer, validate erasable TypeScript registration for every file in `workflows/t3/`, run the `ready-for-agent-worker` unit tests in `scripts/test-ready-for-agent-worker.mjs`, and verify no private host paths, LAN IPs, or secret names appear in committed files.
