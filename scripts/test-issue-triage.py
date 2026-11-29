@@ -1020,25 +1020,76 @@ class LocalRunnerTests(unittest.TestCase):
 
 
 SKILL_LABELS = triage.label_map({}, "skill")
-BRIEF = "## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash."
-NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes.\n\n"
-         "**What we still need from you (@reporter):**\n\n- Which version?")
+VERIFIED = "Read the launch path; could not run the app."
+BRIEF_FIELDS: Dict[str, Any] = {
+    "current_behavior": "The app crashes on launch.",
+    "desired_behavior": "The app opens to the home screen.",
+    "key_interfaces": [{"name": "AppDelegate.launch()", "detail": "must not throw on a missing config"}],
+    "acceptance_criteria": ["Launching with no config shows the home screen"],
+    "out_of_scope": ["Crash reporting"],
+    "why_human": None,
+}
+WHY_HUMAN = "It needs a signing key."
+NOTES_FIELDS: Dict[str, Any] = {"established": ["It crashes on launch."], "questions": ["Which version?"]}
+EXPLANATION = "This works as designed."
+IMPLEMENTED_IN = [{"name": "ThemeConfig.mode", "detail": "already switches themes"}]
+RECORD: Dict[str, str] = {"concept": "dark-mode", "title": "Dark Mode",
+                          "decision": "This project does not support theming.",
+                          "reason": "One palette is chosen at build time."}
 OOS_PATH = ".out-of-scope/dark-mode.md"
 OOS_BRANCH = "triage/out-of-scope-1"
-OOS_CONTENT = "# Dark Mode\n\nThis project does not support theming.\n\n## Prior requests\n\n- #1: \"Dark mode\"\n"
+ISSUE_TITLE = "Dark mode"
+OOS_CONTENT = ("# Dark Mode\n\nThis project does not support theming.\n\n## Why this is out of scope\n\n"
+               "One palette is chosen at build time.\n\n## Prior requests\n\n- #1: Dark mode\n")
+BRIEF = ("## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash.\n\n"
+         "**Current behavior:** The app crashes on launch.\n\n"
+         "**Desired behavior:** The app opens to the home screen.\n\n"
+         "**Key interfaces:**\n- `AppDelegate.launch()`: must not throw on a missing config\n\n"
+         "**Acceptance criteria:**\n- [ ] Launching with no config shows the home screen\n\n"
+         "**Out of scope:**\n- Crash reporting\n\n"
+         f"**Verified:** {VERIFIED}")
+NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes on launch.\n\n"
+         "**What we still need from you (@reporter):**\n\n- Which version?\n\n"
+         f"**Verified:** {VERIFIED}")
+REJECTED_BUG = f"{EXPLANATION}\n\n**Verified:** {VERIFIED}"
+
+
+def marker(state: str) -> str:
+    return f"<!-- agent-triage format=skill status=done outcome={state} -->\n"
+
+
+def wontfix_section(reason: str, **overrides: Any) -> Dict[str, Any]:
+    section: Dict[str, Any] = {"reason": reason, "explanation": EXPLANATION, "implemented_in": None, "record": None}
+    if reason == "already-implemented":
+        section["implemented_in"] = [dict(item) for item in IMPLEMENTED_IN]
+    if reason == "rejected-enhancement":
+        section["record"] = dict(RECORD)
+    section.update(overrides)
+    return section
+
+
+def skill_data(state: str = "ready-for-agent", category: str = "bug", reason: Optional[str] = None,
+               **fields: Any) -> Dict[str, Any]:
+    data: Dict[str, Any] = {"category": category, "state": state, "summary": "Fix the crash.", "verified": VERIFIED,
+                            "brief": None, "notes": None, "wontfix": None}
+    if state in ("ready-for-agent", "ready-for-human"):
+        data["brief"] = {**BRIEF_FIELDS, "why_human": WHY_HUMAN if state == "ready-for-human" else None}
+    elif state == "needs-info":
+        data["notes"] = dict(NOTES_FIELDS)
+    elif state == "wontfix" and reason:
+        data["wontfix"] = wontfix_section(reason)
+    data.update(fields)
+    return data
 
 
 def skill_result(state: str = "ready-for-agent", category: str = "bug", reason: Optional[str] = None,
-                 out_of_scope: Optional[Dict[str, str]] = None, **extra: Any) -> str:
-    data: Dict[str, Any] = {"category": category, "state": state, "wontfix_reason": reason,
-                            "summary": "One line.", "comment": BRIEF, "out_of_scope": out_of_scope}
-    data.update(extra)
-    return json.dumps(data)
+                 **fields: Any) -> str:
+    return json.dumps(skill_data(state, category, reason, **fields))
 
 
-def rejected_enhancement(content: str = OOS_CONTENT) -> str:
-    return skill_result("wontfix", "enhancement", "rejected-enhancement",
-                        {"concept": "dark-mode", "content": content}, comment="We will not add dark mode.")
+def rejected_enhancement(**record: str) -> str:
+    return skill_result("wontfix", "enhancement",
+                        wontfix=wontfix_section("rejected-enhancement", record={**RECORD, **record}))
 
 
 def run_skill(gh: FakeGitHub, number: int, raw: str, labels: Optional[Dict[str, str]] = None,
@@ -1047,23 +1098,41 @@ def run_skill(gh: FakeGitHub, number: int, raw: str, labels: Optional[Dict[str, 
                         comment_on_failure=comment_on_failure, fmt="skill")
 
 
+def skill_issue(labels: Optional[List[str]] = None) -> FakeGitHub:
+    gh = FakeGitHub()
+    gh.add_issue(1, ["needs-triage"] if labels is None else labels, title=ISSUE_TITLE)
+    return gh
+
+
 class SkillFormatTests(unittest.TestCase):
     def test_schema_command_prints_the_skill_schema(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(triage.main(["schema", "--format", "skill"]), 0)
         schema = json.loads(out.getvalue())
-        self.assertEqual(schema["required"],
-                         ["category", "state", "wontfix_reason", "summary", "comment", "out_of_scope"])
+        self.assertEqual(schema, triage.SKILL_RESULT_SCHEMA)
+        self.assertEqual(schema["required"], ["category", "state", "summary", "verified", "brief", "notes", "wontfix"])
         self.assertFalse(schema["additionalProperties"])
         props = schema["properties"]
         self.assertEqual(props["category"]["enum"], ["bug", "enhancement"])
         self.assertEqual(props["state"]["enum"], ["needs-info", "ready-for-agent", "ready-for-human", "wontfix"])
-        self.assertEqual(props["wontfix_reason"]["enum"],
-                         ["already-implemented", "rejected-bug", "rejected-enhancement", None])
-        self.assertEqual(props["out_of_scope"]["type"], ["object", "null"])
-        self.assertEqual(props["out_of_scope"]["required"], ["concept", "content"])
-        self.assertEqual(props["out_of_scope"]["properties"]["concept"]["pattern"], "^[a-z0-9]+(-[a-z0-9]+)*$")
+        self.assertEqual(props["brief"]["required"], ["current_behavior", "desired_behavior", "key_interfaces",
+                                                      "acceptance_criteria", "out_of_scope", "why_human"])
+        self.assertEqual(props["notes"]["required"], ["established", "questions"])
+        self.assertEqual(props["notes"]["properties"]["questions"]["minItems"], 1)
+        self.assertEqual(props["wontfix"]["properties"]["reason"]["enum"],
+                         ["already-implemented", "rejected-bug", "rejected-enhancement"])
+        self.assertEqual(props["wontfix"]["properties"]["record"]["required"], ["concept", "title", "decision", "reason"])
+
+        def objects(node: Any) -> List[Dict[str, Any]]:
+            if isinstance(node, dict):
+                found = [node] if "properties" in node else []
+                return found + [o for value in node.values() for o in objects(value)]
+            return [o for value in node for o in objects(value)] if isinstance(node, list) else []
+
+        for node in objects(schema):
+            self.assertFalse(node["additionalProperties"])
+            self.assertEqual(node["required"], list(node["properties"]))
 
     def test_schema_command_defaults_to_the_playbook_schema(self) -> None:
         out = io.StringIO()
@@ -1071,35 +1140,48 @@ class SkillFormatTests(unittest.TestCase):
             self.assertEqual(triage.main(["schema"]), 0)
         self.assertEqual(json.loads(out.getvalue()), triage.RESULT_SCHEMA)
 
-    def test_open_states_label_and_comment_without_closing(self) -> None:
-        for state in ("needs-info", "ready-for-agent", "ready-for-human"):
+    def test_each_state_publishes_its_skill_template(self) -> None:
+        human = BRIEF.replace(f"\n\n**Verified:**", f"\n\n**Why this needs a human:** {WHY_HUMAN}\n\n**Verified:**")
+        for state, text in (("ready-for-agent", BRIEF), ("ready-for-human", human), ("needs-info", NOTES)):
             with self.subTest(state=state):
-                gh = FakeGitHub()
-                gh.add_issue(1, ["needs-triage"])
+                gh = skill_issue()
                 self.assertEqual(run_skill(gh, 1, skill_result(state)), 0)
                 self.assertEqual(gh.labels_of(1), sorted(["bug", state]))
-                comments = gh.comments(1)
-                self.assertEqual(len(comments), 1)
-                self.assertEqual(comments[0]["body"], f"<!-- agent-triage format=skill status=done outcome={state} -->\n{BRIEF}")
+                self.assertEqual([c["body"] for c in gh.comments(1)], [marker(state) + text])
                 self.assertEqual(gh.issues[1]["state"], "open")
                 self.assertEqual(gh.pulls, [])
 
-    def test_wontfix_without_record_closes_as_not_planned_without_a_pull_request(self) -> None:
-        for reason, category in (("already-implemented", "enhancement"), ("rejected-bug", "bug")):
+    def test_needs_info_with_nothing_established_says_so(self) -> None:
+        gh = skill_issue()
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", notes={**NOTES_FIELDS, "established": []})), 0)
+        self.assertIn("**What we've established so far:**\n\n- Nothing yet.\n\n", gh.comments(1)[0]["body"])
+
+    def test_reporter_login_that_is_not_a_login_is_not_mentioned(self) -> None:
+        gh = skill_issue()
+        gh.issues[1]["user"]["login"] = "x y"
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info")), 0)
+        self.assertIn("**What we still need from you:**", gh.comments(1)[0]["body"])
+
+    def test_wontfix_comment_follows_its_reason_and_closes_as_not_planned(self) -> None:
+        cases = (
+            ("rejected-bug", "bug", REJECTED_BUG),
+            ("already-implemented", "enhancement",
+             f"{EXPLANATION}\n\n**Already implemented in:**\n- `ThemeConfig.mode`: already switches themes\n\n"
+             f"**Verified:** {VERIFIED}"),
+        )
+        for reason, category, text in cases:
             with self.subTest(reason=reason):
-                gh = FakeGitHub()
-                gh.add_issue(1, ["needs-triage"])
+                gh = skill_issue()
                 self.assertEqual(run_skill(gh, 1, skill_result("wontfix", category, reason)), 0)
                 self.assertEqual(gh.labels_of(1), sorted([category, "wontfix"]))
                 self.assertEqual(gh.issues[1]["state"], "closed")
                 self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
                 self.assertEqual(gh.pulls, [])
                 self.assertEqual(list(gh.branches), ["main"])
-                self.assertEqual(gh.comments(1)[0]["body"], f"<!-- agent-triage format=skill status=done outcome=wontfix -->\n{BRIEF}")
+                self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix") + text])
 
     def test_wontfix_closes_only_after_the_label_is_confirmed_and_the_marker_is_done(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
+        gh = skill_issue()
         self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
         # Pending goes before the close, so a closed issue is never left labelled needs-triage.
         self.assertEqual(gh.writes[-2:], ["remove 1 needs-triage", "close 1"])
@@ -1107,9 +1189,8 @@ class SkillFormatTests(unittest.TestCase):
         self.assertLess(max(i for i, w in enumerate(gh.writes) if w.startswith("update ")), gh.writes.index("close 1"))
 
     def test_unconfirmed_wontfix_label_never_closes(self) -> None:
-        gh = FakeGitHub()
+        gh = skill_issue()
         gh.repo_labels = {"needs-triage", "bug", "enhancement"}
-        gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 1)
         self.assertEqual(gh.issues[1]["state"], "open")
         self.assertEqual(gh.comments(1), [])
@@ -1117,59 +1198,99 @@ class SkillFormatTests(unittest.TestCase):
         self.assertIn("needs-triage", gh.labels_of(1))
 
     def test_category_label_replaces_the_other_category(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["bug", "needs-triage"])
+        gh = skill_issue(["bug", "needs-triage"])
         self.assertEqual(run_skill(gh, 1, skill_result("ready-for-human", "enhancement")), 0)
         self.assertEqual(gh.labels_of(1), ["enhancement", "ready-for-human"])
         self.assertIn("remove 1 bug", gh.writes)
 
     def test_missing_category_label_fails_before_the_state_label(self) -> None:
-        gh = FakeGitHub()
+        gh = skill_issue()
         gh.repo_labels = {"needs-triage", "ready-for-agent"}
-        gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, skill_result()), 1)
         self.assertEqual(gh.labels_of(1), ["needs-triage"])
         self.assertEqual(gh.comments(1), [])
         self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
 
-    def test_rejected_enhancement_opens_one_pull_request_and_links_it(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
+    def test_rejected_enhancement_records_a_new_concept_and_links_it(self) -> None:
+        gh = skill_issue()
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
         self.assertEqual(len(gh.pulls), 1)
         pull = gh.pulls[0]
-        self.assertEqual(pull["head"], OOS_BRANCH)
-        self.assertEqual(pull["base"], "main")
-        self.assertEqual(pull["title"], "docs(out-of-scope): record dark-mode")
+        self.assertEqual((pull["head"], pull["base"], pull["title"]),
+                         (OOS_BRANCH, "main", "docs(out-of-scope): record dark-mode"))
         self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], OOS_CONTENT)
         self.assertEqual(gh.commit_messages, ["docs(out-of-scope): record dark-mode"])
-        self.assertIn("Refs #1", pull["body"])
-        self.assertIn("One line.", pull["body"])
-        self.assertNotIn("We will not add dark mode.", pull["body"])
-        self.assertTrue(pull["body"].rstrip().split("\n\n")[-2].startswith("## ELI5"))
-        for attribution in ("Claude", "Co-Authored-By", "Generated with", "AI"):
-            self.assertNotIn(attribution, pull["body"])
-        body = gh.comments(1)[0]["body"]
-        self.assertEqual(body, "<!-- agent-triage format=skill status=done outcome=wontfix -->\nWe will not add dark mode.\n\n"
-                               f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
-                               ", proposed in https://github.com/o/r/pull/50.")
+        self.assertEqual(pull["body"], "\n".join([
+            f"Triage rejected the enhancement requested in #1 and records the decision in `{OOS_PATH}`,",
+            "so a later request for the same thing gets the same answer.",
+            "",
+            "Refs #1",
+            "",
+            "## What was rejected",
+            "",
+            "Dark Mode: This project does not support theming.",
+            "",
+            "## Why",
+            "",
+            "One palette is chosen at build time.",
+            "",
+            "## ELI5",
+            "",
+            "Someone asked for something this project has decided not to build.",
+            "This file writes down why, so the next person who asks gets the same answer.",
+        ]))
+        self.assertEqual([c["body"] for c in gh.comments(1)], [
+            marker("wontfix") + f"{EXPLANATION}\n\n"
+            f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
+            f", proposed in https://github.com/o/r/pull/50.\n\n**Verified:** {VERIFIED}"])
         self.assertEqual(gh.labels_of(1), ["enhancement", "wontfix"])
         self.assertEqual(gh.issues[1]["state"], "closed")
         self.assertLess(gh.writes.index(f"pull {OOS_BRANCH}"), gh.writes.index("comment 1"))
 
-    def test_existing_record_is_updated_with_its_blob_sha(self) -> None:
-        gh = FakeGitHub()
-        old = "# Dark Mode\n\n## Prior requests\n\n- #0\n"
-        gh.branches["main"][OOS_PATH] = old
-        gh.add_issue(1, ["needs-triage"])
+    def test_existing_record_on_the_default_branch_gains_this_issue_and_keeps_everything_else(self) -> None:
+        # The model never drafts the file, so a newer default branch can never lose a prior request.
+        newer = "# Theming\n\nNo themes.\n\n```ts\nArray<string>\n```\n\n## Prior requests\n\n- #0: \"Night theme\"\n"
+        gh = skill_issue()
+        gh.branches["main"][OOS_PATH] = newer
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement(title="Ignored", reason="Ignored too.")), 0)
+        self.assertIn(f"put {OOS_BRANCH} {OOS_PATH} sha={file_sha(newer)}", gh.writes)
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], newer + "- #1: Dark mode\n")
+
+    def test_prior_requests_line_is_added_under_the_last_heading_only(self) -> None:
+        line = "- #7: Night theme"
+        cases = (
+            ("# T\n\n## Prior requests\n\n- #3: a\n  more about a\n\n## Notes\n\nx\n",
+             "# T\n\n## Prior requests\n\n- #3: a\n  more about a\n- #7: Night theme\n\n## Notes\n\nx\n"),
+            ("# T\n\nNo section.", "# T\n\nNo section.\n\n## Prior requests\n\n- #7: Night theme\n"),
+            ("# T\n\n## Prior requests", "# T\n\n## Prior requests\n\n- #7: Night theme"),
+            ("# T\r\n\r\n## Prior requests\r\n\r\n- #3: a\r\n", "# T\r\n\r\n## Prior requests\r\n\r\n- #3: a\r\n- #7: Night theme\r\n"),
+            ("# T\n\n## Prior requests\n\n- #77: a\n", "# T\n\n## Prior requests\n\n- #77: a\n- #7: Night theme\n"),
+            ("# T\n\n## Prior requests\n\n- #7: already here\n", "# T\n\n## Prior requests\n\n- #7: already here\n"),
+            ("# T\n\n- #7 in the reasons\n\n## Prior requests\n\n- #3: a\n",
+             "# T\n\n- #7 in the reasons\n\n## Prior requests\n\n- #3: a\n- #7: Night theme\n"),
+        )
+        for content, expected in cases:
+            with self.subTest(content=content):
+                self.assertEqual(triage.with_request(content, 7, line), expected)
+
+    def test_issue_already_listed_on_the_default_branch_opens_no_pull_request(self) -> None:
+        gh = skill_issue()
+        gh.branches["main"][OOS_PATH] = OOS_CONTENT
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
-        self.assertIn(f"put {OOS_BRANCH} {OOS_PATH} sha={file_sha(old)}", gh.writes)
-        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], OOS_CONTENT)
+        self.assertEqual((gh.pulls, list(gh.branches)), ([], ["main"]))
+        self.assertIn(f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH}).\n",
+                      gh.comments(1)[0]["body"])
+
+    def test_issue_title_in_the_record_is_published_text(self) -> None:
+        gh = skill_issue()
+        gh.issues[1]["title"] = "<img src=x> @maintainer ghp_" + "a" * 36
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertIn("- #1: &lt;img src=x> @​maintainer [REDACTED_GITHUB_TOKEN]\n",
+                      gh.branches[OOS_BRANCH][OOS_PATH])
 
     def test_rerun_after_partial_failure_reuses_the_pull_request(self) -> None:
-        gh = FakeGitHub()
+        gh = skill_issue()
         gh.repo_labels = {"needs-triage", "bug", "enhancement"}
-        gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
         self.assertEqual(len(gh.pulls), 1)
         self.assertEqual(gh.comments(1), [])
@@ -1186,9 +1307,8 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(rerun.count("close 1"), 1)
 
     def first_run_opens_the_pull_request_but_fails(self) -> FakeGitHub:
-        gh = FakeGitHub()
+        gh = skill_issue()
         gh.repo_labels = {"needs-triage", "bug", "enhancement"}
-        gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
         self.assertEqual([p["head"] for p in gh.pulls], [OOS_BRANCH])
         gh.repo_labels = None
@@ -1197,15 +1317,21 @@ class SkillFormatTests(unittest.TestCase):
     def test_a_fresh_investigation_with_another_concept_reuses_the_issues_pull_request(self) -> None:
         gh = self.first_run_opens_the_pull_request_but_fails()
         writes_before = len(gh.writes)
-        other = skill_result("wontfix", "enhancement", "rejected-enhancement",
-                             {"concept": "night-theme", "content": "# Night Theme\n\nNo.\n"}, comment="Not planned.")
-        self.assertEqual(run_skill(gh, 1, other), 0)
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement(concept="night-theme", title="Night Theme")), 0)
         self.assertEqual(len(gh.pulls), 1)
         self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put ", "reset "))])
-        self.assertEqual(gh.comments(1)[0]["body"].split("\n", 1)[1],
-                         f"Not planned.\n\nRecorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
-                         ", proposed in https://github.com/o/r/pull/50.")
+        self.assertIn(f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
+                      ", proposed in https://github.com/o/r/pull/50.", gh.comments(1)[0]["body"])
         self.assertEqual(gh.issues[1]["state"], "closed")
+
+    def test_reused_pull_request_keeps_a_persons_edits_and_lists_the_issue(self) -> None:
+        gh = self.first_run_opens_the_pull_request_but_fails()
+        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
+        gh.branches[OOS_BRANCH][OOS_PATH] = edited
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited + "- #1: Dark mode\n")
+        self.assertEqual(gh.commit_messages[-1], f"docs(out-of-scope): add #1 to {OOS_PATH}")
+        self.assertEqual(len(gh.pulls), 1)
 
     def test_merged_pull_request_is_reused_without_branch_writes(self) -> None:
         gh = self.first_run_opens_the_pull_request_but_fails()
@@ -1233,8 +1359,7 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.issues[1]["state"], "open")
 
     def test_leftover_branch_without_a_pull_request_is_reset_to_the_default_branch(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
+        gh = skill_issue()
         gh.branches[OOS_BRANCH] = {".out-of-scope/old-name.md": "# Old\n"}
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
         self.assertIn(f"reset {OOS_BRANCH} to sha-main", gh.writes)
@@ -1243,8 +1368,7 @@ class SkillFormatTests(unittest.TestCase):
     def test_pull_request_failure_leaves_the_issue_pending(self) -> None:
         for broken in ("create_pull", "put_file", "create_branch"):
             with self.subTest(broken=broken):
-                gh = FakeGitHub()
-                gh.add_issue(1, ["needs-triage"])
+                gh = skill_issue()
 
                 def fail(*_: Any) -> None:
                     raise subprocess.CalledProcessError(1, ["gh", "api"])
@@ -1256,143 +1380,142 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.issues[1]["state"], "open")
                 self.assertNotIn("close 1", gh.writes)
 
-    def test_invalid_results_are_rejected_with_specific_errors(self) -> None:
-        oos = {"concept": "dark-mode", "content": OOS_CONTENT}
+    def test_invalid_results_fail_with_fixed_messages(self) -> None:
+        def brief(**changes: Any) -> Dict[str, Any]:
+            return {**BRIEF_FIELDS, **changes}
+
+        def wontfix(reason: str, **changes: Any) -> Dict[str, Any]:
+            return wontfix_section(reason, **changes)
+
+        token = "ghp_" + "z" * 36
         cases = (
             ("not json", "the triage result was not valid JSON"),
-            ("[]", "the triage result was not an object"),
-            (json.dumps({"state": "wontfix"}), "the triage result is missing category, wontfix_reason, summary, comment, out_of_scope"),
-            (skill_result("needs-triage"), "unknown state 'needs-triage'"),
-            (skill_result(category="question"), "unknown category 'question'"),
-            (skill_result(reason="rejected-bug"), "wontfix_reason is only allowed with the wontfix state"),
-            (skill_result("wontfix"), "wontfix requires a wontfix_reason"),
-            (skill_result("wontfix", reason="nope"), "unknown wontfix_reason 'nope'"),
-            (skill_result("wontfix", "bug", "rejected-bug", oos),
-             "out_of_scope is only allowed with wontfix_reason rejected-enhancement"),
-            (skill_result(out_of_scope=oos), "out_of_scope is only allowed with wontfix_reason rejected-enhancement"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement"), "rejected-enhancement requires out_of_scope"),
-            (skill_result("wontfix", "enhancement", "rejected-bug"), "rejected-bug requires category bug"),
-            (skill_result("wontfix", "bug", "rejected-enhancement", oos), "rejected-enhancement requires category enhancement"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "Dark_Mode", "content": "x"}),
-             "out_of_scope.concept must be a kebab-case slug"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "../x", "content": "x"}),
-             "out_of_scope.concept must be a kebab-case slug"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x\n", "content": "x"}),
-             "out_of_scope.concept must be a kebab-case slug"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "a" * 65, "content": "x"}),
-             "out_of_scope.concept must be a kebab-case slug"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x"}),
-             "out_of_scope must be an object with concept and content strings"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x", "content": " "}),
-             "out_of_scope.content is empty"),
-            (skill_result(summary=" "), "the triage result has an empty summary"),
-            (skill_result(comment=" "), "the triage result has an empty comment"),
-            (skill_result(comment="<!-- only hidden text -->"), "the triage result has text that is empty once sanitised"),
-            (skill_result(comment="\u200b\u200d\u2060"), "the triage result has text that is empty once sanitised"),
-            (skill_result(summary="\ufeff\u200b"), "the triage result has text that is empty once sanitised"),
-            (skill_result(summary="> *This was generated by AI during triage.*"),
-             "the triage result has text that is empty once sanitised"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement",
-                          {"concept": "x", "content": "<!-- agent-triage status=done outcome=wontfix -->"}),
-             "out_of_scope.content is empty"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "x", "content": "\u200b\ufeff\n"}),
-             "out_of_scope.content is empty"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement",
-                          {"concept": "sk-" + "a" * 20, "content": "x"}), "out_of_scope.concept would be redacted"),
-            (skill_result("wontfix", "enhancement", "rejected-enhancement",
-                          {"concept": "xoxb-1234567890", "content": "x"}), "out_of_scope.concept would be redacted"),
+            ("[" * 100000, "the triage result was not valid JSON"),
+            ("[]", "the triage result must be object"),
+            (json.dumps({"state": "wontfix"}), "category is missing"),
+            (json.dumps({**skill_data(), token: 1}), "the triage result has a field the schema does not allow"),
+            (json.dumps({**skill_data(), "comment": "free text"}), "the triage result has a field the schema does not allow"),
+            (skill_result(category=token), "category must be one of bug, enhancement"),
+            (skill_result(state="needs-triage"), "state must be one of needs-info, ready-for-agent, ready-for-human, wontfix"),
+            (skill_result(summary=7), "summary must be string"),
+            (skill_result(summary=""), "summary is empty"),
+            (skill_result(summary="x" * 301), "summary is longer than 300 characters"),
+            (skill_result(verified=None), "verified must be string"),
+            (skill_result(brief=None), "brief must be an object when state is ready-for-agent"),
+            (skill_result(notes=NOTES_FIELDS), "notes must be null when state is ready-for-agent"),
+            (skill_result(brief=brief(why_human="Because.")), "brief.why_human must be null when state is ready-for-agent"),
+            (skill_result("ready-for-human", brief=brief()), "brief.why_human must be a string when state is ready-for-human"),
+            (skill_result(brief=brief(extra=token)), "brief has a field the schema does not allow"),
+            (skill_result(brief=brief(key_interfaces=[])), "brief.key_interfaces needs at least 1 item"),
+            (skill_result(brief=brief(acceptance_criteria=[])), "brief.acceptance_criteria needs at least 1 item"),
+            (skill_result(brief=brief(out_of_scope=[])), "brief.out_of_scope needs at least 1 item"),
+            (skill_result(brief=brief(acceptance_criteria=["x"] * 11)), "brief.acceptance_criteria has more than 10 items"),
+            (skill_result(brief=brief(acceptance_criteria=[token, 3])), "brief.acceptance_criteria[1] must be string"),
+            (skill_result(brief=brief(key_interfaces=[{"name": "a"}])), "brief.key_interfaces[0].detail is missing"),
+            (skill_result(brief=brief(key_interfaces=[{"name": "`a`", "detail": "b"}])),
+             "interface names must not contain a backtick"),
+            (skill_result(brief=brief(current_behavior="​﻿")), "brief.current_behavior is empty once published"),
+            (skill_result(brief=brief(current_behavior="> *This was generated by AI during triage.*")),
+             "brief.current_behavior is empty once published"),
+            (skill_result("needs-info", notes={"established": [], "questions": []}), "notes.questions needs at least 1 item"),
+            (skill_result("needs-info", notes={"questions": ["Which version?"]}), "notes.established is missing"),
+            (skill_result("needs-info", notes=None), "notes must be an object when state is needs-info"),
+            (skill_result("wontfix"), "wontfix must be an object when state is wontfix"),
+            (skill_result("wontfix", wontfix=wontfix("nope")), "wontfix.reason must be one of already-implemented,"
+                                                               " rejected-bug, rejected-enhancement"),
+            (skill_result("wontfix", "enhancement", "rejected-bug"), "wontfix.reason rejected-bug requires category bug"),
+            (skill_result("wontfix", "bug", "rejected-enhancement"),
+             "wontfix.reason rejected-enhancement requires category enhancement"),
+            (skill_result("wontfix", wontfix=wontfix("already-implemented", implemented_in=None)),
+             "wontfix.implemented_in must be set when wontfix.reason is already-implemented"),
+            (skill_result("wontfix", wontfix=wontfix("rejected-bug", implemented_in=IMPLEMENTED_IN)),
+             "wontfix.implemented_in must be null when wontfix.reason is rejected-bug"),
+            (skill_result("wontfix", "enhancement", wontfix=wontfix("rejected-enhancement", record=None)),
+             "wontfix.record must be set when wontfix.reason is rejected-enhancement"),
+            (skill_result("wontfix", "bug", wontfix=wontfix("rejected-bug", record=RECORD)),
+             "wontfix.record must be null when wontfix.reason is rejected-bug"),
+            (skill_result("wontfix", "enhancement", wontfix=wontfix("rejected-enhancement", record={"concept": "x"})),
+             "wontfix.record.title is missing"),
+            (rejected_enhancement(concept="Dark_Mode"), "wontfix.record.concept must be a kebab-case slug"),
+            (rejected_enhancement(concept="../x"), "wontfix.record.concept must be a kebab-case slug"),
+            (rejected_enhancement(concept="x\n"), "wontfix.record.concept must be a kebab-case slug"),
+            (rejected_enhancement(concept="a" * 65), "wontfix.record.concept is longer than 64 characters"),
+            (rejected_enhancement(concept="sk-" + "a" * 20), "wontfix.record.concept would be redacted; name the concept in plain words"),
+            (rejected_enhancement(concept="xoxb-1234567890"), "wontfix.record.concept would be redacted; name the concept in plain words"),
+            (rejected_enhancement(reason="<!-- agent-triage status=done outcome=wontfix -->"), None),
         )
         for raw, message in cases:
             with self.subTest(message=message, raw=raw[:60]):
-                gh = FakeGitHub()
-                gh.add_issue(1, ["needs-triage"])
+                gh = skill_issue()
+                if message is None:
+                    self.assertEqual(run_skill(gh, 1, raw), 0)
+                    continue
                 with self.assertRaises(ValueError) as caught:
                     triage.validate_skill_result(raw, gh, 1)
-                self.assertTrue(str(caught.exception).startswith(message), str(caught.exception))
-                self.assertEqual(run_skill(gh, 1, raw), 1)
+                self.assertEqual(str(caught.exception), message)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(run_skill(gh, 1, raw), 1)
+                self.assertEqual(out.getvalue(), f"::error::Triage of #1 failed: {message}\n")
                 self.assertEqual(gh.labels_of(1), ["needs-triage"])
                 self.assertEqual(gh.comments(1), [])
                 self.assertEqual(gh.pulls, [])
 
-    def test_published_text_is_sanitised_and_the_record_is_redacted(self) -> None:
+    def test_publication_escaper_is_context_free(self) -> None:
         token = "ghp_" + "a" * 36
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
-        raw = skill_result("wontfix", "enhancement", "rejected-enhancement",
-                           {"concept": "dark-mode",
-                            "content": f"# Dark Mode\n\nkey {token} ![p](https://e/p.png) <img src=https://e/p.png>\n"},
-                           comment=f"Ping @maintainer {token} <img src=x>")
-        self.assertEqual(run_skill(gh, 1, raw), 0)
-        body = gh.comments(1)[0]["body"]
-        record = gh.branches[OOS_BRANCH][OOS_PATH]
-        for text in (body, record, gh.pulls[0]["body"]):
-            self.assertNotIn(token, text)
-            self.assertNotIn("![", text)
-            self.assertNotIn("<img", text)
-        self.assertNotIn("@maintainer", body)
-
-    def test_out_of_scope_record_escapes_html_outside_code_only(self) -> None:
-        content = ('# Dark Mode\n\n<img src="https://e/p.png"> <!-- hidden --> a < b\n\n'
-                   "```ts\nconst a: Array<string> = [];\n```\n\nUse `Array<string>`, not \\`<b>x</b>`.\n\n"
-                   "````\n<i>code</i>\n`````\n<b>after</b>\n\n"
-                   "- a\n  ```\n  x\n<img src=x>\n  ```\n")
-        expected = ('# Dark Mode\n\n&lt;img src="https://e/p.png"> &lt;!-- hidden --> a &lt; b\n\n'
-                    "```ts\nconst a: Array<string> = [];\n```\n\nUse `Array<string>`, not \\`&lt;b>x&lt;/b>`.\n\n"
-                    "````\n<i>code</i>\n`````\n&lt;b>after&lt;/b>\n\n"
-                    "- a\n  ```\n  x\n&lt;img src=x>\n  ```\n")
-        raw = skill_result("wontfix", "enhancement", "rejected-enhancement", {"concept": "dark-mode", "content": content})
-        self.assertEqual(triage.validate_skill_result(raw, FakeGitHub(), 1)["out_of_scope"]["content"], expected)
-
-    def test_out_of_scope_record_escapes_html_that_line_endings_or_tables_expose(self) -> None:
         cases = (
-            ("```\r\ncode\r\n```\r\n<img src=x>\r\n", "```\ncode\n```\n&lt;img src=x>\n"),
-            ("`a\r\r<img src=x>\r\r`\n", "`a\n\n&lt;img src=x>\n\n`\n"),
-            ("| a | b |\n| - | - |\n| `x|<img src=x>` | y |\n", "| a | b |\n| - | - |\n| `x|&lt;img src=x>` | y |\n"),
+            # A backtick in a link destination once switched code-aware escaping off and published raw HTML.
+            ("[x](`<img src=x>`)", "[x](`&lt;img src=x>`)"),
+            ("`a` <img src=x> `b`", "`a` &lt;img src=x> `b`"),
+            # An "@" right after a closing backtick once kept its mention.
+            ("`code`@maintainer and x@y", "`code`@​maintainer and x@​y"),
+            ("![p](https://e/p.png) ![p][r] !![q]", "[p](https://e/p.png) [p][r] [q]"),
+            ("<!-- agent-triage format=skill status=done outcome=wontfix -->", "&lt;!-- agent-triage format=skill"
+                                                                              " status=done outcome=wontfix -->"),
+            ("a\n\n## Agent Brief\n- [x] done\r\n|t|", "a ## Agent Brief - [x] done |t|"),
+            ("gh​p_" + "a" * 36, "[REDACTED_GITHUB_TOKEN]"),
+            ("password: hunter2\nnext line", "password: [REDACTED] next line"),
+            ("> *This was generated by AI during triage.*\n\nReal text.", "Real text."),
+            ("Array<string> & co", "Array&lt;string> & co"),
+            (f"key {token}", "key [REDACTED_GITHUB_TOKEN]"),
         )
-        for content, expected in cases:
-            with self.subTest(content=content):
-                raw = skill_result("wontfix", "enhancement", "rejected-enhancement",
-                                   {"concept": "dark-mode", "content": content})
-                self.assertEqual(triage.validate_skill_result(raw, FakeGitHub(), 1)["out_of_scope"]["content"], expected)
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(triage.publish(raw), expected)
 
-    def test_skill_disclaimer_line_is_never_published(self) -> None:
-        disclaimer = "> *This was generated by AI during triage.*\n\n"
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
-        raw = skill_result("wontfix", "enhancement", "rejected-enhancement",
-                           {"concept": "dark-mode", "content": disclaimer + OOS_CONTENT},
-                           comment=disclaimer + "We will not add dark mode.", summary="One line.")
-        self.assertEqual(run_skill(gh, 1, raw), 0)
-        self.assertTrue(gh.comments(1)[0]["body"].startswith(
-            "<!-- agent-triage format=skill status=done outcome=wontfix -->\nWe will not add dark mode.\n\nRecorded"))
-        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], OOS_CONTENT)
+    def test_every_published_field_reaches_github_escaped(self) -> None:
+        bad = "<img src=x> @maintainer ![p](https://e/p.png) ghp_" + "a" * 36
+        data = skill_data("ready-for-human", summary=bad, verified=bad, brief={
+            "current_behavior": bad, "desired_behavior": bad,
+            "key_interfaces": [{"name": "Array<T>@x", "detail": bad}],
+            "acceptance_criteria": [bad], "out_of_scope": [bad], "why_human": bad})
+        gh = skill_issue()
+        self.assertEqual(run_skill(gh, 1, json.dumps(data)), 0)
+        body = gh.comments(1)[0]["body"]
+        self.assertEqual(body.count("&lt;img src=x> @​maintainer [p](https://e/p.png) [REDACTED_GITHUB_TOKEN]"), 8)
+        self.assertIn("- `Array&lt;T>@​x`: ", body)
+        for leaked in ("<img", "ghp_", "![", "@maintainer"):
+            self.assertNotIn(leaked, body)
+        gh = skill_issue()
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement(title=bad, decision=bad, reason=bad)), 0)
+        for text in (gh.branches[OOS_BRANCH][OOS_PATH], gh.pulls[0]["body"], gh.comments(1)[0]["body"]):
+            for leaked in ("<img", "ghp_", "![", "@maintainer"):
+                self.assertNotIn(leaked, text)
 
-    def test_pull_request_body_has_only_trusted_text_and_no_closing_keyword(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
-        raw = skill_result("wontfix", "enhancement", "rejected-enhancement",
-                           {"concept": "dark-mode", "content": OOS_CONTENT},
-                           summary="Fixes #12. Closes o/r#3, resolved: https://github.com/o/r/issues/4",
-                           comment="Fixes #13 from the comment.")
+    def test_pull_request_body_has_no_closing_keyword(self) -> None:
+        gh = skill_issue()
+        raw = rejected_enhancement(title="Fixes #12", decision="Closes o/r#3.",
+                                   reason="resolved: https://github.com/o/r/issues/4")
         self.assertEqual(run_skill(gh, 1, raw), 0)
         body = gh.pulls[0]["body"]
-        self.assertNotIn("from the comment", body)
         self.assertIsNone(re.search(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b", body), body)
         self.assertIn("#12", body)
         self.assertIn("Refs #1\n", body)
 
-    def test_long_comment_is_capped(self) -> None:
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage"])
-        self.assertEqual(run_skill(gh, 1, skill_result(comment="x" * 20000)), 0)
-        marker = "<!-- agent-triage format=skill status=done outcome=ready-for-agent -->\n"
-        self.assertEqual(len(gh.comments(1)[0]["body"]), len(marker) + triage.MAX_SKILL_COMMENT_CHARS)
-
     def test_label_overrides_cover_categories(self) -> None:
         labels = triage.label_map({"TRIAGE_LABEL_BUG": "type: bug", "TRIAGE_LABEL_ENHANCEMENT": "type: feature",
                                    "TRIAGE_LABEL_WONTFIX": "declined"}, "skill")
-        gh = FakeGitHub()
-        gh.add_issue(1, ["needs-triage", "type: bug"])
+        gh = skill_issue(["needs-triage", "type: bug"])
         self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "enhancement", "already-implemented"), labels), 0)
         self.assertEqual(gh.labels_of(1), ["declined", "type: feature"])
         with self.assertRaises(ValueError):
@@ -1504,8 +1627,7 @@ class SkillFormatTests(unittest.TestCase):
                     self.assertEqual(gh.issues[1]["state"], "closed")
                     self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
                     self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
-                    self.assertEqual([c["body"] for c in gh.comments(1)],
-                                     [f"<!-- agent-triage format=skill status=done outcome=wontfix -->\n{BRIEF}"])
+                    self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix") + REJECTED_BUG])
 
     def test_repeated_apply_respects_a_reopen_that_removed_wontfix(self) -> None:
         gh = FakeGitHub()
@@ -1580,7 +1702,7 @@ class SkillFormatTests(unittest.TestCase):
     def awaiting_reply(self) -> FakeGitHub:
         gh = FakeGitHub()
         gh.add_issue(1, ["needs-triage"])
-        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", comment=NOTES)), 0)
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info")), 0)
         self.assertEqual(gh.labels_of(1), ["bug", "needs-info"])
         return gh
 
@@ -1591,19 +1713,18 @@ class SkillFormatTests(unittest.TestCase):
                          (True, "#1 was waiting on its reporter, who replied; triaging it again"))
         self.assertEqual(gh.labels_of(1), ["bug", "needs-triage"])
         context = triage.build_context(gh, 1, fmt="skill")
-        self.assertEqual(context["issue"]["prior_triage_note"], NOTES.replace("@reporter", "@\u200breporter"))
+        self.assertEqual(context["issue"]["prior_triage_note"], NOTES)
         self.assertEqual([c["body"] for c in context["issue"]["comments"]], ["It crashes on launch, version 2.1."])
         self.assertEqual(run_skill(gh, 1, skill_result("ready-for-agent")), 0)
         self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
         self.assertEqual([c["body"] for c in gh.comments(1)],
-                         [f"<!-- agent-triage format=skill status=done outcome=ready-for-agent -->\n{BRIEF}",
-                          "It crashes on launch, version 2.1."])
+                         [marker("ready-for-agent") + BRIEF, "It crashes on launch, version 2.1."])
 
     def test_retriaged_needs_info_waits_for_a_newer_reply(self) -> None:
         gh = self.awaiting_reply()
         gh.add_comment(1, "Version 2.1.", "reporter")
         self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
-        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", comment=NOTES + "\n- which OS?")), 0)
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", notes={**NOTES_FIELDS, "questions": ["Which OS?"]})), 0)
         self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
         gh.add_comment(1, "macOS 27.", "reporter")
         self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
