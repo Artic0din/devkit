@@ -154,6 +154,13 @@ class T3WorkflowDefinitionsTest(unittest.TestCase):
             (r"\b192\.168\.\d+\.\d+\b", "private RFC1918 192.168.x.x IP"),
             (r"\b10\.\d+\.\d+\.\d+\b", "private RFC1918 10.x.x.x IP"),
             (r"\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b", "private RFC1918 172.16-31.x.x IP"),
+            # Split literals so this file does not match its own patterns.
+            (r"\bgh" + r"[pousr]_[A-Za-z0-9]{36,}", "GitHub token"),
+            (r"\bgithub" + r"_pat_[A-Za-z0-9_]{20,}", "GitHub fine-grained token"),
+            (r"\bsk" + r"-(?:ant-)?[A-Za-z0-9_-]{20,}", "API secret key"),
+            (r"\bAK" + r"IA[0-9A-Z]{16}\b", "AWS access key"),
+            (r"-----BEGIN [A-Z ]*" + r"PRIVATE KEY-----", "private key"),
+            (r"(?i)bearer\s+" + r"[A-Za-z0-9._~+/-]{24,}", "bearer token"),
         ]
 
         for f in files:
