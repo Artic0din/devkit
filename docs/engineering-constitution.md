@@ -1,3 +1,10 @@
+---
+summary: 'Binding engineering standard: MVP scope, YAGNI/KISS/DRY, root cause first, safeguards, and the definition of done.'
+read_when:
+  - Choosing scope, design, or safeguards for a change.
+  - Deciding whether work is done.
+  - Two rules conflict and you need the one that wins.
+---
 # Engineering Constitution
 
 ## Core principle

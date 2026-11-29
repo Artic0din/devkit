@@ -1,3 +1,10 @@
+---
+summary: 'Full PR, commit, review-fixup, and dependency-bump playbook behind the Git + PRs rules in AGENTS.MD.'
+read_when:
+  - Writing a commit message or PR body.
+  - Splitting work into PRs or commits.
+  - Responding to review or bumping a dependency.
+---
 # PR Standards — Full Playbook
 
 Canonical PR/commit/review practice for all coding agents (Claude Code, Codex, Antigravity).
