@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.21.1] - 2026-11-29
+
+### Fixes
+
+- **Hooks**: Redact escaped, spaced and call-tail secret fields ([#134](https://github.com/Artic0din/devkit/pull/134), [`3b6c8683`](https://github.com/Artic0din/devkit/commit/3b6c8683))
+
 ## [0.21.0] - 2026-11-29
 
 ### Features
