@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -17,7 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("issue_triage", Path(__file__).with_name("issue-triage.py"))
@@ -2031,6 +2032,238 @@ class SkillFormatTests(unittest.TestCase):
         with mock.patch.object(triage, "GitHub", return_value=gh), mock.patch.dict(os.environ, env, clear=False):
             self.assertEqual(triage.main(["apply", "--format", "skill", "--repo", "o/r", "--issue", "1"]), 0)
         self.assertEqual(gh.labels_of(1), ["feature", "ready-for-agent"])
+
+
+MUTATIONS = ("add_labels", "remove_label", "create_comment", "update_comment", "delete_comment", "close_issue",
+             "create_branch", "reset_branch", "put_file", "create_pull")
+APPLYING_WONTFIX = "<!-- agent-triage format=skill status=applying outcome=wontfix seen=0 new=1 -->\n" + REJECTED_BUG
+
+# What a person may do mid-run.
+MAINTAINER_CHANGES: Dict[str, Callable[[FakeGitHub], None]] = {
+    "decision": lambda gh: gh.issues[1]["labels"].append({"name": "ready-for-human"}),
+    "closed": lambda gh: gh.issues[1].update(state="closed", state_reason="completed"),
+}
+
+
+def trace(gh: FakeGitHub, before: Callable[[str], None]) -> None:
+    """Call `before` with the name of each issue read and each write, ahead of the call."""
+    for name in ("issue",) + MUTATIONS:
+        def call(*args: Any, real: Any = getattr(gh, name), name: str = name) -> Any:
+            before(name)
+            return real(*args)
+
+        setattr(gh, name, call)
+
+
+def fails(*_: Any) -> None:
+    raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+
+class CheckedWriteTests(unittest.TestCase):
+    """Review 3: writes that skipped the one check, and what the check left out."""
+
+    def quiet(self, run: Callable[[], Any]) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run()
+        return out.getvalue()
+
+    def test_a_close_after_the_record_branch_is_created_stops_the_record(self) -> None:
+        gh = skill_issue()
+        real = gh.create_branch
+
+        def create_then_close(*args: Any) -> None:
+            real(*args)
+            gh.issues[1].update(state="closed", state_reason="completed")
+
+        gh.create_branch = create_then_close  # type: ignore[method-assign]
+        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0))
+        self.assertEqual(out, "#1 was closed during this run; leaving it alone.\n")
+        self.assertEqual(gh.writes, [f"branch {OOS_BRANCH} from sha-main"])
+        self.assertEqual((gh.pulls, gh.branches[OOS_BRANCH]), ([], {}))
+
+    def test_a_record_pull_request_closed_before_its_update_gets_no_commit(self) -> None:
+        gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
+        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
+        gh.branches[OOS_BRANCH][OOS_PATH] = edited
+        real = gh.file_on_branch
+
+        def read_then_close(path: str, branch: str) -> Optional[tuple]:
+            found = real(path, branch)
+            gh.pulls[0]["state"] = "closed"
+            return found
+
+        gh.file_on_branch = read_then_close  # type: ignore[method-assign]
+        writes_before = len(gh.writes)
+        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
+        self.assertEqual(out, "::error::Triage of #1 failed: the out-of-scope pull request https://github.com/o/r/pull/50"
+                              " was closed without merging, so a person rejected the record; triage this issue by hand\n")
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
+
+    def interrupted_wontfix(self) -> FakeGitHub:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage", "bug", "wontfix"])
+        gh.add_comment(1, APPLYING_WONTFIX, BOT)
+        return gh
+
+    def test_a_decision_during_recovery_stops_the_rest_of_it(self) -> None:
+        line = "#1 gained a triage decision during this run (ready-for-human, wontfix); leaving it alone."
+        for retry in ("gate", "apply"):
+            with self.subTest(retry=retry):
+                gh = self.interrupted_wontfix()
+                real = gh.update_comment
+
+                def promote_then_decide(*args: Any) -> None:
+                    real(*args)
+                    gh.issues[1]["labels"].append({"name": "ready-for-human"})
+
+                gh.update_comment = promote_then_decide  # type: ignore[method-assign]
+                if retry == "gate":
+                    self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"), (False, line))
+                else:
+                    self.assertEqual(self.quiet(lambda: run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))),
+                                     line + "\n")
+                self.assertEqual(gh.writes, ["update 100"])
+                self.assertEqual(gh.labels_of(1), ["bug", "needs-triage", "ready-for-human", "wontfix"])
+                self.assertEqual(gh.issues[1]["state"], "open")
+
+    def test_a_decision_during_failure_cleanup_stops_it(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, [])
+        gh.add_comment(1, "<!-- agent-triage format=skill status=applying outcome=ready-for-agent seen=0 new=1 -->\nx", BOT)
+        real = gh.delete_comment
+
+        def delete_then_decide(comment_id: int) -> None:
+            real(comment_id)
+            gh.issues[1]["labels"].append({"name": "ready-for-human"})
+
+        gh.delete_comment = delete_then_decide  # type: ignore[method-assign]
+        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, "not json"), 0))
+        self.assertEqual(out, "#1 gained a triage decision during this run (ready-for-human); leaving it alone.\n")
+        self.assertEqual(gh.writes, ["delete 100"])
+
+    def test_a_decision_during_the_return_to_triage_stops_it(self) -> None:
+        gh = SkillFormatTests.awaiting_reply(self)  # type: ignore[arg-type]
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        real = gh.add_labels
+
+        def add_then_decide(*args: Any) -> None:
+            real(*args)
+            gh.issues[1]["labels"].append({"name": "ready-for-human"})
+
+        gh.add_labels = add_then_decide  # type: ignore[method-assign]
+        writes_before = len(gh.writes)
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"), (
+            False, "#1 gained a triage decision during this run (needs-info, ready-for-human); leaving it alone."))
+        self.assertEqual(gh.writes[writes_before:], ["add 1 ['needs-triage']"])
+        self.assertEqual(gh.labels_of(1), ["bug", "needs-info", "needs-triage", "ready-for-human"])
+
+    def test_every_write_goes_through_the_one_checked_path(self) -> None:
+        # Only Watch calls a GitHub write, so no path can write without first checking the issue.
+        tree = ast.parse(Path(triage.__file__).read_text(encoding="utf-8"))
+        outside = [(node.lineno, node.attr) for owner in tree.body if not (
+            isinstance(owner, ast.ClassDef) and owner.name == "Watch")
+            for node in ast.walk(owner) if isinstance(node, ast.Attribute) and node.attr in MUTATIONS
+            and isinstance(node.value, (ast.Name, ast.Attribute)) and getattr(node.value, "id", getattr(
+                node.value, "attr", None)) == "gh"]
+        self.assertEqual(outside, [])
+
+    def interleave(self, setup: Callable[[], FakeGitHub], run: Callable[[FakeGitHub], str]) -> None:
+        """A maintainer change before each write stops that write and every one after it."""
+        gh = setup()
+        calls: List[str] = []
+        trace(gh, calls.append)
+        writes_before = len(gh.writes)
+        run(gh)
+        self.assertTrue(len(gh.writes) > writes_before)
+        # The change lands right after the previous write, or for the first write at its check's issue read,
+        # so only that write's own check can stop it.
+        writes = [at for at, name in enumerate(calls) if name in MUTATIONS]
+        checks = [(calls[at], writes[n - 1] + 1 if n else max(i for i in range(at) if calls[i] == "issue"))
+                  for n, at in enumerate(writes)]
+        for name, change in MAINTAINER_CHANGES.items():
+            for index, (write, check) in enumerate(checks):
+                with self.subTest(change=name, write=index, call=write):
+                    gh = setup()
+                    seen = [0]
+
+                    def before(_: str, check: int = check, change: Any = change, gh: FakeGitHub = gh) -> None:
+                        if seen[0] == check:
+                            state = json.dumps(gh.issues[1])
+                            change(gh)
+                            gh.writes.append("CHANGED" if json.dumps(gh.issues[1]) != state else "UNCHANGED")
+                        seen[0] += 1
+
+                    trace(gh, before)
+                    said = run(gh)
+                    if "UNCHANGED" in gh.writes:
+                        continue
+                    self.assertEqual(gh.writes[gh.writes.index("CHANGED") + 1:], [], gh.writes)
+                    self.assertRegex(said, r"^#1 (was closed|gained a triage decision|had its triage labels changed)"
+                                           r" during this run.*; leaving it alone\.$")
+
+    def applied(self, raw: str, comment_on_failure: bool = False) -> Callable[[FakeGitHub], str]:
+        return lambda gh: self.quiet(lambda: run_skill(gh, 1, raw, comment_on_failure=comment_on_failure)).strip()
+
+    def gated(self, gh: FakeGitHub) -> str:
+        try:
+            return triage.gate(gh, 1, SKILL_LABELS, comment_on_failure=True, fmt="skill")[1]
+        except triage.LabelNotApplied as error:
+            return str(error)
+
+    def test_each_path_stops_at_a_change_before_any_of_its_writes(self) -> None:
+        def reused_pull() -> FakeGitHub:
+            gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
+            gh.branches[OOS_BRANCH][OOS_PATH] = "# Dark Mode\n\n## Prior requests\n\n- #9: other\n"
+            return gh
+
+        def leftover_branch() -> FakeGitHub:
+            gh = skill_issue()
+            gh.branches[OOS_BRANCH] = {".out-of-scope/old-name.md": "# Old\n"}
+            return gh
+
+        def pending_gone(body: Optional[str]) -> Callable[[], FakeGitHub]:
+            def setup() -> FakeGitHub:
+                gh = skill_issue([])
+                if body:
+                    gh.add_comment(1, body, BOT)
+                return gh
+            return setup
+
+        def missing_state_label() -> FakeGitHub:
+            gh = skill_issue()
+            gh.repo_labels = {"needs-triage", "bug", "enhancement"}
+            return gh
+
+        def replied() -> FakeGitHub:
+            gh = SkillFormatTests.awaiting_reply(self)  # type: ignore[arg-type]
+            gh.add_comment(1, "Version 2.1.", "reporter")
+            return gh
+
+        def no_pending_label() -> FakeGitHub:
+            gh = skill_issue([])
+            gh.repo_labels = set()
+            return gh
+
+        applying = "<!-- agent-triage format=skill status=applying outcome=ready-for-agent seen=0 new=1 -->\nx"
+        paths: Dict[str, tuple] = {
+            "apply": (lambda: skill_issue(["needs-triage", "enhancement"]), self.applied(skill_result())),
+            "apply with a new record": (skill_issue, self.applied(rejected_enhancement())),
+            "record pull request update": (reused_pull, self.applied(rejected_enhancement())),
+            "record branch reset": (leftover_branch, self.applied(rejected_enhancement())),
+            "recovery in the gate": (self.interrupted_wontfix, self.gated),
+            "recovery in apply": (self.interrupted_wontfix, self.applied(skill_result("wontfix", "bug", "rejected-bug"))),
+            "failure cleanup": (pending_gone(applying), self.applied("not json")),
+            "failure comment": (pending_gone(None), self.applied("not json", comment_on_failure=True)),
+            "label rollback": (missing_state_label, self.applied(skill_result())),
+            "return to triage": (replied, self.gated),
+            "gate pending label": (pending_gone(None), self.gated),
+            "gate failure comment": (no_pending_label, self.gated),
+        }
+        for path, (setup, run) in paths.items():
+            with self.subTest(path=path):
+                self.interleave(setup, run)
 
 
 class RecordingApi(triage.GitHub):

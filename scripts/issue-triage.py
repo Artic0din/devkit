@@ -414,17 +414,10 @@ def close_blocker(gh: GitHub, number: int, labels: Dict[str, str], outcome: str)
     return None
 
 
-def finish_interrupted(
-    gh: GitHub,
-    number: int,
-    labels: Dict[str, str],
-    have: Set[str],
-    comments: List[Dict[str, Any]],
-    trusted_logins: Optional[Set[str]] = None,
-    fmt: str = "playbook",
-) -> bool:
+def finish_interrupted(watch: Watch, have: Set[str], comments: List[Dict[str, Any]]) -> bool:
     """Finish an interrupted applying-comment promotion, pending-label removal, or close."""
-    comment, status = find_marker(comments, trusted_logins, fmt)
+    labels, fmt = watch.labels, watch.fmt
+    comment, status = find_marker(comments, watch.trusted_logins, fmt)
     if status not in ("done", "applying"):
         return False
     body = comment["body"]  # type: ignore[index]
@@ -436,19 +429,18 @@ def finish_interrupted(
     needs_pending_removal = labels["pending"] in have
     # The issue state itself shows an unfinished close, so it is retried until it lands, whatever ran before.
     # Only a skill marker records a close this script owes: the playbook never closed a wontfix.
-    closes = marker.fmt == "skill" and outcome in FORMATS[fmt].closing  # type: ignore[union-attr]
-    if not needs_promotion and not needs_pending_removal and not (
-            closes and close_blocker(gh, number, labels, outcome) is None):
+    closes = (marker.fmt == "skill" and outcome in FORMATS[fmt].closing  # type: ignore[union-attr]
+              and close_blocker(watch.gh, watch.number, labels, outcome) is None)
+    if not (needs_promotion or needs_pending_removal or closes):
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
         finalised = marker_line(outcome, "done", False, marker.fmt, marker.seen) + body[header_end:]  # type: ignore
-        gh.update_comment(comment["id"], finalised)  # type: ignore[index]
+        watch.put_comment(comment["id"], finalised)  # type: ignore[index]
     if needs_pending_removal:
-        gh.remove_label(number, labels["pending"])
-    # Read again just before closing: a person may have reopened it or set another state meanwhile.
-    if closes and close_blocker(gh, number, labels, outcome) is None:
-        gh.close_issue(number)
+        watch.remove_label(labels["pending"])
+    if closes:
+        watch.close()
     return True
 
 
@@ -578,28 +570,85 @@ def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Ex
 
 
 class Watch:
-    """The one check apply makes before each write: is the issue still as expected, its own writes included?"""
+    """The one path for every GitHub write: each write reads the issue first and stops unless it is as expected.
+
+    Expected is the issue as the investigation saw it, plus the writes made through this object since.
+    Branch, file, and pull request writes change nothing on the issue, so they only check.
+    A person's change that lands between a check and its write is not seen: GitHub has no conditional write.
+    """
 
     def __init__(self, gh: GitHub, number: int, labels: Dict[str, str], trusted_logins: Optional[Set[str]],
                  fmt: str, expected: Expectation) -> None:
         self.gh, self.number, self.labels, self.trusted_logins, self.fmt = gh, number, labels, trusted_logins, fmt
         self.expected = expected
 
-    def require(self, issue: Optional[Dict[str, Any]] = None, comments: Optional[List[Dict[str, Any]]] = None) -> None:
-        """Raise IssueChanged unless the issue, read fresh unless given, is as expected."""
-        if comments is None and FORMATS[self.fmt].watch_all:
-            comments = self.gh.comments(self.number)
-        issue = self.gh.issue(self.number) if issue is None else issue
-        current = snapshot(self.gh, self.number, self.labels, self.trusted_logins, self.fmt, issue, comments or [])
+    def require(self) -> None:
+        """Raise IssueChanged unless the issue, read fresh, is as expected."""
+        comments = self.gh.comments(self.number) if FORMATS[self.fmt].watch_all else []
+        issue = self.gh.issue(self.number)
+        current = snapshot(self.gh, self.number, self.labels, self.trusted_logins, self.fmt, issue, comments)
         changed = drift(self.number, self.expected, issue, current, outcome_labels(self.labels))
         if changed:
             raise IssueChanged(changed)
 
-    def wrote_labels(self, added: Sequence[str] = (), removed: Sequence[str] = ()) -> None:
+    def add_label(self, label: str) -> bool:
+        """Add the label and confirm it landed: GitHub silently drops a label the repository lacks."""
+        self.require()
+        try:
+            self.gh.add_labels(self.number, [label])
+        except subprocess.CalledProcessError:
+            pass  # The write may have landed before the response was lost; the read below decides.
+        if label not in label_names(self.gh.issue(self.number)):
+            return False
+        self._count(added=[label])
+        return True
+
+    def remove_label(self, label: str) -> None:
+        self.require()
+        self.gh.remove_label(self.number, label)
+        self._count(removed=[label])
+
+    def put_comment(self, comment_id: Optional[int], body: str) -> Optional[int]:
+        """Replace the triage comment `comment_id`, or post one when it is None; returns the comment's id."""
+        self.require()
+        if comment_id is None:
+            comment_id = (self.gh.create_comment(self.number, body) or {}).get("id")
+        else:
+            self.gh.update_comment(comment_id, body)
+        marker = parse_marker(body, self.fmt)
+        self._marker(comment_id, marker.status if marker else None)
+        return comment_id
+
+    def delete_comment(self, comment_id: int) -> None:
+        self.require()
+        self.gh.delete_comment(comment_id)
+        self._marker(None, None)
+
+    def close(self) -> None:
+        self.require()
+        self.gh.close_issue(self.number)
+
+    def create_branch(self, branch: str, sha: str) -> None:
+        self.require()
+        self.gh.create_branch(branch, sha)
+
+    def reset_branch(self, branch: str, sha: str) -> None:
+        self.require()
+        self.gh.reset_branch(branch, sha)
+
+    def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str]) -> None:
+        self.require()
+        self.gh.put_file(path, branch, content, message, sha)
+
+    def create_pull(self, title: str, head: str, base: str, body: str) -> Dict[str, Any]:
+        self.require()
+        return self.gh.create_pull(title, head, base, body)
+
+    def _count(self, added: Sequence[str] = (), removed: Sequence[str] = ()) -> None:
         kept = (self.expected.labels | (set(added) & watched_labels(self.labels, self.fmt))) - set(removed)
         self.expected = self.expected._replace(labels=frozenset(kept))
 
-    def wrote_marker(self, comment_id: Optional[int], status: str) -> None:
+    def _marker(self, comment_id: Optional[int], status: Optional[str]) -> None:
         if self.expected.marker is not None:
             self.expected = self.expected._replace(marker=(comment_id, status))
 
@@ -679,27 +728,31 @@ def gate(
         return False, f"#{number} is closed"
     comments = gh.comments(number)
     # Labels are read after the comment fetch, which can be slow, so a decision made meanwhile counts.
-    have = label_names(gh.issue(number))
+    latest = gh.issue(number)
+    have = label_names(latest)
     decided = have & outcome_labels(labels)
     replied = reporter_replied(issue, comments, have, labels, trusted_logins, fmt)
-    if decided and not replied:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
-            return False, f"#{number} finished an interrupted label change"
-        return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-    if not decided and outcome_removed(comments, have, labels, trusted_logins, fmt):
-        return False, f"#{number} was triaged and its outcome label was removed by a person"
-    if labels["pending"] not in have:
-        gh.add_labels(number, [labels["pending"]])
-        if labels["pending"] not in label_names(gh.issue(number)):
+    watch = Watch(gh, number, labels, trusted_logins, fmt,
+                  snapshot(gh, number, labels, trusted_logins, fmt, latest, comments))
+    try:
+        if decided and not replied:
+            if finish_interrupted(watch, have, comments):
+                return False, f"#{number} finished an interrupted label change"
+            return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
+        if not decided and outcome_removed(comments, have, labels, trusted_logins, fmt):
+            return False, f"#{number} was triaged and its outcome label was removed by a person"
+        if labels["pending"] not in have and not watch.add_label(labels["pending"]):
             reason = f"the `{labels['pending']}` label was not applied; create it in the repository (adoption step 4)"
             if comment_on_failure:
-                record_failure(gh, number, labels, reason, run_url, trusted_logins, fmt)
+                record_failure(watch, reason, run_url)
             raise LabelNotApplied(reason)
-    if replied:
-        # The skill's needs-info returns to needs-triage once the reporter replies. Pending was added first,
-        # so an interrupted swap is retried by the next gate, and apply then updates the notes in place.
-        gh.remove_label(number, labels["needs-info"])
-        return True, f"#{number} was waiting on its reporter, who replied; triaging it again"
+        if replied:
+            # The skill's needs-info returns to needs-triage once the reporter replies. Pending was added first,
+            # so an interrupted swap is retried by the next gate, and apply then updates the notes in place.
+            watch.remove_label(labels["needs-info"])
+            return True, f"#{number} was waiting on its reporter, who replied; triaging it again"
+    except IssueChanged as change:
+        return False, str(change)
     return True, f"#{number} is pending triage"
 
 
@@ -1019,29 +1072,10 @@ def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
     ])
 
 
-def upsert_marker(
-    gh: GitHub,
-    number: int,
-    existing: Optional[Dict[str, Any]],
-    body: str,
-) -> Optional[Dict[str, Any]]:
-    if existing:
-        gh.update_comment(existing["id"], body)
-        return None
-    return gh.create_comment(number, body)
-
-
-def record_failure(
-    gh: GitHub,
-    number: int,
-    labels: Dict[str, str],
-    reason: str,
-    run_url: str,
-    trusted_logins: Optional[Set[str]] = None,
-    fmt: str = "playbook",
-) -> None:
-    marker, _ = find_marker(gh.comments(number), trusted_logins, fmt)
-    upsert_marker(gh, number, marker, render_failed(reason, number, labels["pending"], run_url))
+def record_failure(watch: Watch, reason: str, run_url: str) -> None:
+    marker, _ = find_marker(watch.gh.comments(watch.number), watch.trusted_logins, watch.fmt)
+    watch.put_comment(marker["id"] if marker else None,
+                      render_failed(reason, watch.number, watch.labels["pending"], run_url))
 
 
 def out_of_scope_body(number: int, path: str, record: Dict[str, str]) -> str:
@@ -1108,7 +1142,16 @@ def proposed_record(gh: GitHub, pull: Dict[str, Any]) -> str:
     return paths[0]
 
 
-def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any]) -> Optional[str]:
+def record_pull(gh: GitHub, branch: str) -> Optional[Dict[str, Any]]:
+    """The issue's out-of-scope pull request, or None; one closed without merging means a person rejected it."""
+    pull = gh.find_pull(branch)
+    if pull is not None and pull.get("state") != "open" and not pull.get("merged_at"):
+        raise ValueError(f"the out-of-scope pull request {pull['html_url']} was closed without merging,"
+                         " so a person rejected the record; triage this issue by hand")
+    return pull
+
+
+def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, Any]) -> Optional[str]:
     """Open, or reuse, the one pull request that lists this issue in its record; returns the comment's link.
 
     The file is built here, never drafted by the model: a new concept from the record fields, an existing
@@ -1118,6 +1161,7 @@ def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any
     record = (result["wontfix"] or {}).get("record")
     if not record:
         return None
+    gh = watch.gh
     number = issue["number"]
     request = request_line(number, issue.get("title") or "")
     # Keyed to the issue, not the concept, so a second investigation that names the concept differently
@@ -1126,7 +1170,7 @@ def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any
     proposed = ""
     try:
         base = gh.default_branch()
-        pull = gh.find_pull(branch)
+        pull = record_pull(gh, branch)
         if pull is None:
             path = f".out-of-scope/{record['concept']}.md"
             title = f"docs(out-of-scope): record {record['concept']}"
@@ -1138,22 +1182,21 @@ def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any
             if current is None or content != current[0]:
                 branch_sha = gh.branch_sha(branch)
                 if branch_sha is None:
-                    gh.create_branch(branch, base_sha)
+                    watch.create_branch(branch, base_sha)
                 elif branch_sha != base_sha:
                     # No pull request was ever opened from it, so this is a leftover of an interrupted run.
-                    gh.reset_branch(branch, base_sha)
-                gh.put_file(path, branch, content, title, current[1] if current else None)
-                pull = gh.create_pull(title, branch, base, out_of_scope_body(number, path, record))
-        elif pull.get("state") == "open" or pull.get("merged_at"):
+                    watch.reset_branch(branch, base_sha)
+                watch.put_file(path, branch, content, title, current[1] if current else None)
+                pull = watch.create_pull(title, branch, base, out_of_scope_body(number, path, record))
+        else:
             # Reused as it stands: a person may be reviewing or editing it, or has already merged it.
             path = proposed_record(gh, pull)
             current = gh.file_on_branch(path, branch) if pull.get("state") == "open" else None
-            if current is not None and with_request(current[0], number, request) != current[0]:
-                gh.put_file(path, branch, with_request(current[0], number, request),
-                            f"docs(out-of-scope): add #{number} to {path}", current[1])
-        else:
-            raise ValueError(f"the out-of-scope pull request {pull['html_url']} was closed without merging,"
-                             " so a person rejected the record; triage this issue by hand")
+            # Read again just before the write: a person may have merged or closed it since.
+            if (current is not None and with_request(current[0], number, request) != current[0]
+                    and (record_pull(gh, branch) or {}).get("state") == "open"):
+                watch.put_file(path, branch, with_request(current[0], number, request),
+                               f"docs(out-of-scope): add #{number} to {path}", current[1])
     except subprocess.CalledProcessError as error:
         detail = log_text(error.stderr or "") or f"gh exited with status {error.returncode}"
         raise ValueError(f"the out-of-scope pull request from `{branch}` could not be opened: {detail}") from error
@@ -1162,32 +1205,23 @@ def record_out_of_scope(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any
     return f"Recorded as out of scope in [`{path}`](https://github.com/{gh.repo}/blob/{base}/{path}){proposed}."
 
 
-def prepare_skill(gh: GitHub, issue: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+def prepare_skill(watch: Watch, issue: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """Add what the comment takes from GitHub, not the model: the reporter, and the out-of-scope record."""
     login = (issue.get("user") or {}).get("login") or ""
     reporter = login if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", login) else None
-    return {**result, "reporter": reporter, "record_link": record_out_of_scope(gh, issue, result)}
+    return {**result, "reporter": reporter, "record_link": record_out_of_scope(watch, issue, result)}
 
 
-def set_labels(gh: GitHub, number: int, add: Sequence[str], remove: Sequence[str], watch: Watch) -> Optional[str]:
+def set_labels(watch: Watch, add: Sequence[str], remove: Sequence[str]) -> Optional[str]:
     """Remove stale labels, then add each label in order and confirm it; returns the first that did not land."""
     if remove:
-        have = label_names(gh.issue(number))
+        have = label_names(watch.gh.issue(watch.number))
         for label in remove:
             if label in have:
-                watch.require()
-                gh.remove_label(number, label)
-                watch.wrote_labels(removed=[label])
+                watch.remove_label(label)
     for label in add:
-        watch.require()
-        try:
-            gh.add_labels(number, [label])
-        except subprocess.CalledProcessError:
-            pass  # The write may have landed before the response was lost; the read below decides.
-        # GitHub also silently drops a label the repository lacks, so only a confirmed label counts.
-        if label not in label_names(gh.issue(number)):
+        if not watch.add_label(label):
             return label
-        watch.wrote_labels(added=[label])
     return None
 
 
@@ -1204,7 +1238,6 @@ def apply(
     fmt: str = "playbook",
     expect: Optional[Expectation] = None,
 ) -> int:
-    spec = FORMATS[fmt]
     comments = gh.comments(number)
     # Read after the comment fetch, which can be slow, so a decision made meanwhile counts, as in the gate.
     issue = gh.issue(number)
@@ -1213,97 +1246,100 @@ def apply(
         return 0
     have = label_names(issue)
     decided = have & outcome_labels(labels)
-    if decided:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
-            print(f"#{number} finished an interrupted label change.")
-        else:
-            print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
-        return 0
-    # The gate's rule, again here: a retried or repeated apply must not undo a person's decision either.
-    if outcome_removed(comments, have, labels, trusted_logins, fmt):
-        print(f"#{number} was triaged and its outcome label was removed by a person; leaving it alone.")
-        return 0
-    # Without one from context, the expectation is the issue as apply first finds it.
-    watch = Watch(gh, number, labels, trusted_logins, fmt,
-                  expect or snapshot(gh, number, labels, trusted_logins, fmt, issue, comments))
-    existing, existing_status = find_marker(comments, trusted_logins, fmt)
-    existing_is_new = parse_marker(existing.get("body") or "", fmt).is_new if existing else False  # type: ignore
+    # Recovery starts from the issue as it is now, since it finishes an earlier run's writes, not this one's.
+    found = snapshot(gh, number, labels, trusted_logins, fmt, issue, comments)
     try:
-        watch.require(issue, comments)
-        if triage_job != "success":
-            raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
-        result = spec.validate(raw_result, gh, number)
-        # Validation made requests; a person may have decided meanwhile, and their decision wins.
-        watch.require()
-        if spec.prepare is not None:
-            result = spec.prepare(gh, issue, result)
+        if decided:
+            if finish_interrupted(Watch(gh, number, labels, trusted_logins, fmt, found), have, comments):
+                print(f"#{number} finished an interrupted label change.")
+            else:
+                print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))});"
+                      " leaving it alone.")
+            return 0
+        # The gate's rule, again here: a retried or repeated apply must not undo a person's decision either.
+        if outcome_removed(comments, have, labels, trusted_logins, fmt):
+            print(f"#{number} was triaged and its outcome label was removed by a person; leaving it alone.")
+            return 0
+        # Without one from context, the expectation is the issue as apply first finds it.
+        watch = Watch(gh, number, labels, trusted_logins, fmt, expect or found)
+        return write_result(watch, issue, comments, raw_result, triage_job, run_url, playbook, comment_on_failure)
     except IssueChanged as change:
         print(change)
         return 0
+
+
+def write_result(
+    watch: Watch,
+    issue: Dict[str, Any],
+    comments: List[Dict[str, Any]],
+    raw_result: str,
+    triage_job: str,
+    run_url: str,
+    playbook: str,
+    comment_on_failure: bool,
+) -> int:
+    """Validate the result and make apply's writes; IssueChanged stops them wherever a person changed the issue."""
+    gh, number, labels, spec = watch.gh, watch.number, watch.labels, FORMATS[watch.fmt]
+    have = label_names(issue)
+    existing, existing_status = find_marker(comments, watch.trusted_logins, watch.fmt)
+    existing_id = existing["id"] if existing else None
+    existing_is_new = parse_marker(existing.get("body") or "", watch.fmt).is_new if existing else False  # type: ignore
+    try:
+        if triage_job != "success":
+            raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
+        result = spec.validate(raw_result, gh, number)
+        # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
+        add, remove = spec.label_changes(result, labels)
+        if spec.prepare is not None:
+            result = spec.prepare(watch, issue, result)
     except ValueError as error:
         if comment_on_failure:
-            upsert_marker(gh, number, existing, render_failed(str(error), number, labels["pending"], run_url))
+            watch.put_comment(existing_id, render_failed(str(error), number, labels["pending"], run_url))
         elif existing and existing_status == "applying" and existing_is_new:
             try:
-                gh.delete_comment(existing["id"])
+                watch.delete_comment(existing["id"])
             except subprocess.CalledProcessError:
                 pass
         if labels["pending"] not in have:
-            gh.add_labels(number, [labels["pending"]])
+            watch.add_label(labels["pending"])
         print(f"::error::Triage of #{number} failed: {error}")
         return 1
     result = {**result, "seen": watch.expected.seen}
     done_body = spec.render(result, labels, playbook)
-    # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
-    add, remove = spec.label_changes(result, labels)
-    try:
-        if comment_on_failure:
-            watch.require()
-            created = upsert_marker(gh, number, existing, done_body)
-            watch.wrote_marker(existing["id"] if existing else (created or {}).get("id"), "done")
-            # Outcome before removing pending: a partial failure leaves a decision the gate respects.
-            missing = set_labels(gh, number, add, remove, watch)
-            if missing is not None:
-                reason = f"the `{missing}` label could not be applied; check that it exists"
-                record_failure(gh, number, labels, reason, run_url, trusted_logins, fmt)
-                print(f"::error::Triage of #{number} failed: {reason}")
-                return 1
-        else:
-            # Mark the comment as applying until the outcome label is confirmed, and tag brand-new
-            # comments with new=1 so retries can delete disposable writes without ever deleting a prior comment.
-            is_new_comment = existing is None or existing_is_new
-            applying_body = spec.render(result, labels, playbook, status="applying", is_new=is_new_comment)
-            watch.require()
-            created = upsert_marker(gh, number, existing, applying_body)
-            target_comment_id = existing["id"] if existing else (created["id"] if created and "id" in created else None)
-            watch.wrote_marker(target_comment_id, "applying")
-            missing = set_labels(gh, number, add, remove, watch)
-            if missing is not None:
-                reason = f"the `{missing}` label could not be applied; check that it exists"
-                try:
-                    if existing and existing_status != "applying":
-                        gh.update_comment(existing["id"], existing.get("body") or "")
-                    elif is_new_comment and target_comment_id is not None:
-                        gh.delete_comment(target_comment_id)
-                except subprocess.CalledProcessError:
-                    pass
-                print(f"::error::Triage of #{number} failed: {reason}")
-                return 1
-            if target_comment_id is not None:
-                watch.require()
-                gh.update_comment(target_comment_id, done_body)
-                watch.wrote_marker(target_comment_id, "done")
-        # Pending goes before the close: a closed issue is never revisited, and an open one shows the close it lacks.
-        if labels["pending"] in have:
-            watch.require()
-            gh.remove_label(number, labels["pending"])
-            watch.wrote_labels(removed=[labels["pending"]])
-        if result["outcome"] in spec.closing:
-            watch.require()
-            gh.close_issue(number)
-    except IssueChanged as change:
-        print(change)
-        return 0
+    if comment_on_failure:
+        watch.put_comment(existing_id, done_body)
+        # Outcome before removing pending: a partial failure leaves a decision the gate respects.
+        missing = set_labels(watch, add, remove)
+        if missing is not None:
+            reason = f"the `{missing}` label could not be applied; check that it exists"
+            record_failure(watch, reason, run_url)
+            print(f"::error::Triage of #{number} failed: {reason}")
+            return 1
+    else:
+        # Mark the comment as applying until the outcome label is confirmed, and tag brand-new
+        # comments with new=1 so retries can delete disposable writes without ever deleting a prior comment.
+        is_new_comment = existing is None or existing_is_new
+        target = watch.put_comment(existing_id, spec.render(result, labels, playbook, status="applying",
+                                                            is_new=is_new_comment))
+        missing = set_labels(watch, add, remove)
+        if missing is not None:
+            try:
+                if existing and existing_status != "applying":
+                    watch.put_comment(existing["id"], existing.get("body") or "")
+                elif is_new_comment and target is not None:
+                    watch.delete_comment(target)
+            except subprocess.CalledProcessError:
+                pass
+            print(f"::error::Triage of #{number} failed: the `{missing}` label could not be applied;"
+                  " check that it exists")
+            return 1
+        if target is not None:
+            watch.put_comment(target, done_body)
+    # Pending goes before the close: a closed issue is never revisited, and an open one shows the close it lacks.
+    if labels["pending"] in have:
+        watch.remove_label(labels["pending"])
+    if result["outcome"] in spec.closing:
+        watch.close()
     print(spec.success_line(number, result))
     return 0
 
@@ -1314,7 +1350,7 @@ class TriageFormat(NamedTuple):
     schema: Dict[str, Any]
     validate: Callable[[str, GitHub, int], Dict[str, Any]]
     # A write that must succeed before anything is posted on the issue, or None.
-    prepare: Optional[Callable[[GitHub, Dict[str, Any], Dict[str, Any]], Dict[str, Any]]]
+    prepare: Optional[Callable[[Watch, Dict[str, Any], Dict[str, Any]], Dict[str, Any]]]
     render: Callable[..., str]
     # Labels to add in order (outcome last) and labels to remove.
     label_changes: Callable[[Dict[str, Any], Dict[str, str]], Tuple[List[str], List[str]]]
