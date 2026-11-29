@@ -188,12 +188,8 @@ function hasGitCommit(repo: string, sha: string | null): boolean {
 
 function listTreeBlobs(repo: string, ref: string, subPath: string): Map<string, string> {
   const map = new Map<string, string>();
-  let raw = "";
-  try {
-    raw = runGit(repo, ["ls-tree", "-r", ref, "--", subPath]);
-  } catch {
-    return map;
-  }
+  // Let Git failures throw: an empty map here would read as upstream deletions.
+  const raw = runGit(repo, ["ls-tree", "-r", ref, "--", subPath]);
   const prefix = subPath.endsWith("/") ? subPath : `${subPath}/`;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;

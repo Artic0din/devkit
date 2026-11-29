@@ -36,6 +36,9 @@ Polls a Git remote branch every 15 minutes (`dockhand-git-deploy-poll`) and depl
 2. Revalidates the target commit inside a per-container lock, waits durably until `/proc/<pid>/comm` and optional daemon job endpoints are idle, uploads changed files atomically in compressed batches, and verifies every file blob.
 3. Restarts the target container idempotently through the Dockhand container (`docker stop` / `docker start`), checks startup logs for zero tracebacks (and an optional `loadedLogPattern`), runs optional live health/service probes, and stamps `.deployed-sha` only after live verification passes.
 
+Every tracked entry in the target commit must be a regular `100644` file.
+An executable, symlink, or submodule anywhere in the tree aborts the deploy before any file is written.
+
 Example `~/.t3/workflows/.config/dockhand-git-deploy.json`:
 
 ```json

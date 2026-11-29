@@ -673,8 +673,12 @@ async function deleteRemoteFiles(cfg: DockhandDeployConfig, relPaths: readonly s
     "        os.unlink(dest)",
     "    cur = os.path.dirname(dest)",
     "    while cur != root and cur.startswith(root + os.sep):",
-    "        # Untracked bytecode caches would otherwise keep an emptied directory alive.",
-    "        shutil.rmtree(os.path.join(cur, '__pycache__'), ignore_errors=True)",
+    "        # A leftover bytecode cache would otherwise keep an emptied directory alive.",
+    "        try:",
+    "            if os.listdir(cur) == ['__pycache__']:",
+    "                shutil.rmtree(os.path.join(cur, '__pycache__'))",
+    "        except OSError:",
+    "            break",
     "        try:",
     "            os.rmdir(cur)",
     "        except OSError:",
@@ -1081,7 +1085,8 @@ const dockhandGitDeployWorkflow = workflow(
 
         const restarted = yield* step(
           "restart-container",
-          { returns: RestartResultSchema },
+          // Safe to retry: a stopped target is started and an already-completed restart is reused.
+          { returns: RestartResultSchema, retry: { times: 2, schedule: Schedule.exponential("10 seconds") } },
           Effect.tryPromise(async () => {
             const cfg = requireConfig();
             if (targetConfigFingerprint(cfg) !== plan.configFingerprint) {

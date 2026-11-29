@@ -23,7 +23,7 @@ DOCS_FILE = REPO_ROOT / "docs" / "t3-workflows.md"
 
 def make_git_repo(root: Path, files: dict[str, tuple[str, int]]) -> Path:
     root.mkdir(parents=True)
-    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false"]
     subprocess.run([*git, "init", "-q"], check=True)
     for rel, (text, mode) in files.items():
         dest = root / rel
