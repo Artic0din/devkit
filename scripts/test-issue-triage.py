@@ -1414,6 +1414,18 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.pull_files(50), [OOS_PATH])
         self.stops_without_writes(gh, "https://github.com/o/r/pull/50 no longer lists #1; a person edited it")
 
+    def test_a_reused_pull_request_without_exactly_one_record_stops_triage(self) -> None:
+        for case in ("no record", "two records"):
+            with self.subTest(case=case):
+                gh = self.first_run_opens_the_pull_request_but_fails()
+                if case == "no record":
+                    del gh.branches[OOS_BRANCH][OOS_PATH]
+                else:
+                    gh.branches[OOS_BRANCH][".out-of-scope/night-theme.md"] = "# Night Theme\n"
+                self.assertEqual(len(gh.pull_files(50)), 0 if case == "no record" else 2)
+                self.stops_without_writes(gh, "the out-of-scope pull request https://github.com/o/r/pull/50 does not"
+                                              " record exactly one .out-of-scope/ file; triage this issue by hand")
+
     def test_merged_pull_request_is_reused_without_branch_writes(self) -> None:
         gh = self.first_run_opens_the_pull_request_but_fails()
         gh.merge_pull(50)
