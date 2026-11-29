@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.20.0] - 2026-11-29
+
+### Features
+
+- **Workflows**: Add config-driven T3 Code workflows and installer ([#129](https://github.com/Artic0din/devkit/pull/129), [`908cc5bc`](https://github.com/Artic0din/devkit/commit/908cc5bc))
+
 ## [0.19.0] - 2026-11-29
 
 ### Features
