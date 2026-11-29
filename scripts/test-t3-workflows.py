@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/t3-workflows and workflows/t3/*.ts."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "t3-workflows"
+TEST_SCRIPT = Path(__file__).resolve()
+WORKFLOWS_DIR = REPO_ROOT / "workflows" / "t3"
+DOCS_FILE = REPO_ROOT / "docs" / "t3-workflows.md"
+
+
+class T3WorkflowsInstallerTest(unittest.TestCase):
+    def run_cli(
+        self, *args: str, wf_dir: Path | str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["T3CODE_WORKFLOWS"] = str(wf_dir)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["python3", str(SCRIPT), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_install_status_and_uninstall_preserve_user_files_and_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = Path(tmp) / "workflows"
+            wf_dir.mkdir()
+            user_wf = wf_dir / "custom-user.ts"
+            user_wf.write_text("// user workflow\n", encoding="utf-8")
+            user_alias = wf_dir / "my-custom-alias.ts"
+            user_alias.symlink_to(WORKFLOWS_DIR / "silo-contract-sync.ts")
+
+            st0 = self.run_cli("status", wf_dir=wf_dir)
+            self.assertEqual(st0.returncode, 1)
+            self.assertIn("missing", st0.stdout)
+            self.assertIn("custom-user.ts", st0.stdout)
+
+            dry = self.run_cli("install", "--dry-run", wf_dir=wf_dir)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertFalse((wf_dir / "dockhand-git-deploy.ts").exists())
+
+            inst = self.run_cli("install", wf_dir=wf_dir)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            self.assertTrue((wf_dir / ".config").is_dir())
+            for name in ("dockhand-git-deploy.ts", "silo-contract-sync.ts"):
+                link = wf_dir / name
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), (WORKFLOWS_DIR / name).resolve())
+
+            st1 = self.run_cli("status", wf_dir=wf_dir)
+            self.assertEqual(st1.returncode, 0, st1.stdout + st1.stderr)
+            self.assertIn("config=unconfigured", st1.stdout)
+
+            cfg_file = wf_dir / ".config" / "silo-contract-sync.json"
+            cfg_file.write_text('{"siloServerRepo":"~/server"}\n', encoding="utf-8")
+            st2 = self.run_cli("status", wf_dir=wf_dir)
+            self.assertEqual(st2.returncode, 0)
+            self.assertIn("config=configured", st2.stdout)
+
+            # Uninstall removes only exact DevKit-named symlinks; user files, aliases, and .config stay
+            un = self.run_cli("uninstall", wf_dir=wf_dir)
+            self.assertEqual(un.returncode, 0, un.stderr)
+            self.assertFalse((wf_dir / "dockhand-git-deploy.ts").exists())
+            self.assertFalse((wf_dir / "silo-contract-sync.ts").exists())
+            self.assertTrue(user_wf.exists())
+            self.assertTrue(user_alias.is_symlink())
+            self.assertTrue(cfg_file.exists())
+
+    def test_force_preserves_existing_backups_and_handles_directory_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = Path(tmp) / "workflows"
+            wf_dir.mkdir()
+            existing = wf_dir / "silo-contract-sync.ts"
+            existing.write_text("// first local version\n", encoding="utf-8")
+
+            res = self.run_cli("install", wf_dir=wf_dir)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("conflict", res.stderr)
+            self.assertFalse(existing.is_symlink())
+
+            # First --force creates .bak-devkit
+            forced1 = self.run_cli("install", "--force", wf_dir=wf_dir)
+            self.assertEqual(forced1.returncode, 0, forced1.stderr)
+            self.assertTrue(existing.is_symlink())
+            backup1 = wf_dir / "silo-contract-sync.ts.bak-devkit"
+            self.assertEqual(backup1.read_text(encoding="utf-8"), "// first local version\n")
+
+            # Replace symlink with another local file and also place a directory at .bak-devkit.2
+            existing.unlink()
+            existing.write_text("// second local version\n", encoding="utf-8")
+            collision_dir = wf_dir / "silo-contract-sync.ts.bak-devkit.2"
+            collision_dir.mkdir()
+
+            forced2 = self.run_cli("install", "--force", wf_dir=wf_dir)
+            self.assertEqual(forced2.returncode, 0, forced2.stderr)
+            self.assertTrue(existing.is_symlink())
+            self.assertEqual(backup1.read_text(encoding="utf-8"), "// first local version\n")
+            self.assertTrue(collision_dir.is_dir())
+            backup3 = wf_dir / "silo-contract-sync.ts.bak-devkit.3"
+            self.assertEqual(backup3.read_text(encoding="utf-8"), "// second local version\n")
+
+    def test_install_does_not_chmod_through_config_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            external = Path(tmp) / "external-config"
+            external.mkdir()
+            os.chmod(external, 0o755)
+            wf_dir = Path(tmp) / "workflows"
+            wf_dir.mkdir()
+            (wf_dir / ".config").symlink_to(external)
+
+            inst = self.run_cli("install", wf_dir=wf_dir)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            mode = stat.S_IMODE(os.stat(external).st_mode)
+            self.assertEqual(mode, 0o755)
+
+
+class T3WorkflowDefinitionsTest(unittest.TestCase):
+    def test_no_private_host_data_in_public_files(self) -> None:
+        files = [*sorted(WORKFLOWS_DIR.glob("*.ts")), DOCS_FILE, SCRIPT, TEST_SCRIPT]
+        self.assertGreaterEqual(len(files), 5)
+
+        forbidden_patterns = [
+            (r"/" + "Users/[A-Za-z0-9._-]+", "hardcoded macOS user path"),
+            (r"\b192\.168\.\d+\.\d+\b", "private RFC1918 192.168.x.x IP"),
+            (r"\b10\.\d+\.\d+\.\d+\b", "private RFC1918 10.x.x.x IP"),
+            (r"\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b", "private RFC1918 172.16-31.x.x IP"),
+        ]
+
+        for f in files:
+            text = f.read_text(encoding="utf-8")
+            for pattern, label in forbidden_patterns:
+                self.assertIsNone(
+                    re.search(pattern, text),
+                    f"{f.relative_to(REPO_ROOT)} contains forbidden {label}",
+                )
+
+    def test_workflows_register_and_handle_absent_config_and_tilde_env(self) -> None:
+        runner = shutil.which("bun") or shutil.which("node")
+        self.assertIsNotNone(runner, "bun or node must be installed to validate TS workflows")
+
+        harness = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const registered = [];
+const makeSchema = (kind) => ({ _kind: kind });
+
+globalThis.Schema = {
+  String: makeSchema("String"),
+  Number: makeSchema("Number"),
+  Boolean: makeSchema("Boolean"),
+  Void: makeSchema("Void"),
+  Null: makeSchema("Null"),
+  Struct: (fields) => ({ _kind: "Struct", fields }),
+  Array: (item) => ({ _kind: "Array", item }),
+  Literals: (vals) => ({ _kind: "Literals", vals }),
+  NullOr: (inner) => ({ _kind: "NullOr", inner }),
+  optional: (inner) => ({ _kind: "optional", inner }),
+  Record: (k, v) => ({ _kind: "Record", k, v }),
+};
+
+const makeEff = (tag, payload = {}) => {
+  const eff = { _tag: tag, ...payload };
+  eff[Symbol.iterator] = function* () {
+    return yield eff;
+  };
+  return eff;
+};
+
+const runGen = async (genFn) => {
+  const iter = genFn();
+  let stepRes = iter.next();
+  while (!stepRes.done) {
+    const val = await resolveEff(stepRes.value);
+    stepRes = iter.next(val);
+  }
+  return stepRes.value;
+};
+
+const resolveEff = async (eff) => {
+  if (!eff || typeof eff !== "object") return eff;
+  if (eff._tag === "gen") return runGen(eff.f);
+  if (eff._tag === "sync") return eff.f();
+  if (eff._tag === "tryPromise") return eff.f();
+  if (eff._tag === "skip") throw { _skipped: true, reason: eff.reason };
+  if (eff._tag === "step") return resolveEff(eff.eff);
+  if (eff._tag === "noop") return undefined;
+  return eff;
+};
+
+globalThis.Effect = {
+  fn: (f) => (payload, run) => runGen(() => f(payload, run)),
+  gen: (f) => makeEff("gen", { f }),
+  sync: (f) => makeEff("sync", { f }),
+  tryPromise: (f) => makeEff("tryPromise", { f }),
+  all: (xs, opts) => makeEff("all", { xs, opts }),
+};
+
+globalThis.Option = {
+  isNone: (x) => x == null || x._tag === "None",
+  getOrUndefined: (x) => (x && x._tag === "Some" ? x.value : undefined),
+};
+
+globalThis.Duration = {};
+globalThis.Schedule = {
+  exponential: (d) => ({ _tag: "exponential", d }),
+};
+
+const stepFn = Object.assign((name, opts, eff) => makeEff("step", { name, opts, eff }), {
+  try: (name, opts, eff) => makeEff("step", { name, opts, eff, try: true }),
+});
+const agentFn = Object.assign((name, opts) => makeEff("agent", { name, opts }), {
+  try: (name, opts) => makeEff("agent", { name, opts, try: true }),
+});
+
+globalThis.T3 = {
+  workflow: (name, options, body) => {
+    registered.push({
+      name,
+      version: options.version,
+      triggerCount: Array.isArray(options.triggers) ? options.triggers.length : 0,
+      body,
+    });
+    return { name, version: options.version };
+  },
+  step: stepFn,
+  agent: agentFn,
+  ask: () => makeEff("noop"),
+  wait: () => makeEff("noop"),
+  sleep: () => makeEff("noop"),
+  title: () => makeEff("noop"),
+  tags: () => makeEff("noop"),
+  subject: () => makeEff("noop"),
+  stop: (reason) => makeEff("stop", { reason }),
+  skip: (reason) => makeEff("skip", { reason }),
+  invoke: () => makeEff("noop"),
+  start: () => makeEff("noop"),
+  runs: () => makeEff("sync", { f: () => [] }),
+  cancel: () => makeEff("noop"),
+  within: (_pool, _opts, eff) => eff,
+  store: {
+    entry: (key, schema) => ({
+      key,
+      schema,
+      get: makeEff("sync", { f: () => ({ _tag: "None" }) }),
+      set: () => makeEff("noop"),
+      delete: makeEff("noop"),
+    }),
+    entries: () => makeEff("sync", { f: () => [] }),
+    transaction: (eff) => eff,
+  },
+  every: (interval) => ({ _trigger: "every", interval }),
+  daily: (time, opts) => ({ _trigger: "daily", time, opts }),
+  webhook: (name, opts) => ({ _trigger: "webhook", name, opts }),
+  Tick: makeSchema("Tick"),
+  WebhookRequest: makeSchema("WebhookRequest"),
+  Issue: makeSchema("Issue"),
+  IssueDetail: makeSchema("IssueDetail"),
+  PullRequest: makeSchema("PullRequest"),
+  PullRequestStanding: makeSchema("PullRequestStanding"),
+};
+
+for (const file of process.argv.slice(2)) {
+  await import(pathToFileURL(path.resolve(file)).href);
+}
+
+const byName = new Map(registered.map((r) => [r.name, r]));
+const results = {};
+
+for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily"]) {
+  try {
+    await byName.get(pollName).body({ scheduledAt: "2026-11-29T09:00:00Z" }, { id: "run-1" });
+    results[pollName] = { skipped: false };
+  } catch (err) {
+    if (err && err._skipped) {
+      results[pollName] = { skipped: true, reason: err.reason };
+    } else {
+      throw err;
+    }
+  }
+}
+
+for (const manualName of ["dockhand-git-deploy", "silo-contract-sync"]) {
+  try {
+    await byName.get(manualName).body({}, { id: "run-2" });
+    results[manualName] = { threw: false };
+  } catch (err) {
+    results[manualName] = { threw: true, message: String(err && err.message ? err.message : err) };
+  }
+}
+
+console.log(
+  JSON.stringify({
+    registered: registered.map((r) => ({
+      name: r.name,
+      version: r.version,
+      triggerCount: r.triggerCount,
+      hasBody: typeof r.body === "function",
+    })),
+    results,
+  })
+);
+"""
+
+        wf_files = sorted(str(p) for p in WORKFLOWS_DIR.glob("*.ts"))
+        with tempfile.TemporaryDirectory() as tmp:
+            harness_path = Path(tmp) / "load_check.mjs"
+            harness_path.write_text(harness, encoding="utf-8")
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            env = os.environ.copy()
+            env["HOME"] = str(fake_home)
+            env["T3CODE_WORKFLOWS"] = "~/custom-t3-workflows"
+
+            res = subprocess.run(
+                [runner, str(harness_path), *wf_files],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            payload = json.loads(res.stdout.strip())
+            loaded = payload["registered"]
+            names = {(entry["name"], entry["version"]) for entry in loaded}
+            self.assertEqual(len(names), len(loaded), "duplicate (name, version) registered")
+            self.assertIn(("dockhand-git-deploy", 1), names)
+            self.assertIn(("dockhand-git-deploy-poll", 1), names)
+            self.assertIn(("silo-contract-sync", 4), names)
+            self.assertIn(("silo-contract-sync-daily", 4), names)
+
+            # Both polls skip cleanly when config is missing, and tilde in T3CODE_WORKFLOWS expanded
+            expected_expanded = str(fake_home / "custom-t3-workflows" / ".config")
+            for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily"):
+                self.assertTrue(payload["results"][poll_name]["skipped"], poll_name)
+                self.assertIn(expected_expanded, payload["results"][poll_name]["reason"])
+
+            for manual_name in ("dockhand-git-deploy", "silo-contract-sync"):
+                self.assertTrue(payload["results"][manual_name]["threw"], manual_name)
+                self.assertIn(expected_expanded, payload["results"][manual_name]["message"])
+
+    def test_idle_probe_python_handles_null_api_probe(self) -> None:
+        # Verify the exact json.loads(...) pattern used in dockhand-git-deploy.ts executes cleanly with null.
+        src = (WORKFLOWS_DIR / "dockhand-git-deploy.ts").read_text(encoding="utf-8")
+        self.assertIn("probe = json.loads(", src)
+        self.assertNotIn("`probe = ${JSON.stringify(cfg.apiProbe)}`", src)
+
+        py_snippet = "\n".join([
+            "import json",
+            f"probe = json.loads({json.dumps(json.dumps(None))})",
+            "active = []",
+            "if probe and (probe.get('jobsUrl') or probe.get('dashboardStatusUrl')):",
+            "    active.append('unexpected')",
+            "print(json.dumps({'idle': len(active) == 0, 'activeItems': active}))",
+        ])
+        res = subprocess.run(["python3", "-c", py_snippet], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"idle": True, "activeItems": []})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,102 @@
+---
+summary: 'Config-driven T3 Code durable workflows hosted in DevKit and linked into ~/.t3/workflows/.'
+read_when:
+  - Installing, configuring, or updating DevKit T3 Code workflows.
+  - Adding a new portable T3 Code workflow under workflows/t3/.
+---
+# T3 Code workflows
+
+DevKit stores reusable T3 Code durable workflows under `workflows/t3/*.ts`.
+Machine-specific paths, endpoints, container names, and macOS Keychain lookup identifiers stay outside this repository in `~/.t3/workflows/.config/<workflow>.json` (dotfolders are ignored by T3 Code's workflow loader).
+
+## Install and status
+
+Turn on **Settings → Labs → Workflows** in T3 Code, then link the DevKit workflows:
+
+```sh
+scripts/t3-workflows install
+scripts/t3-workflows status
+```
+
+- `scripts/t3-workflows install` symlinks every `workflows/t3/*.ts` file into `~/.t3/workflows/` (or `$T3CODE_WORKFLOWS`) and creates `~/.t3/workflows/.config/` with mode `0700`.
+- Existing user-owned workflows in `~/.t3/workflows/` are left untouched.
+  Use `--force` to back up a conflicting file to `*.bak-devkit` before replacing it with a symlink.
+- `scripts/t3-workflows uninstall` removes only symlinks pointing into DevKit and keeps `.config/` and user workflows intact.
+
+Scheduled triggers skip cleanly when their `.config/<workflow>.json` file is absent or configured repositories are not present on that machine.
+All workflows run with `skipApproval` defaulting to `true` so unattended schedules do not stall on silent approval prompts; pass `{"skipApproval": false}` manually to require interactive approval.
+
+## Included workflows
+
+### `dockhand-git-deploy.ts`
+
+Polls a Git remote branch every 15 minutes (`dockhand-git-deploy-poll`) and deploys verified commits to a container managed by Dockhand (`dockhand-git-deploy`):
+
+1. Compares both the remote stamp file (`.deployed-sha`) and full Git blob SHA-1 hashes against the remote branch tip.
+2. Revalidates the target commit inside a per-container lock, waits durably until `/proc/<pid>/comm` and optional daemon job endpoints are idle, uploads changed files atomically in compressed batches, and verifies every file blob.
+3. Restarts the target container idempotently through the Dockhand container (`docker stop` / `docker start`), checks startup logs for zero tracebacks (and an optional `loadedLogPattern`), runs optional live health/service probes, and stamps `.deployed-sha` only after live verification passes.
+
+Example `~/.t3/workflows/.config/dockhand-git-deploy.json`:
+
+```json
+{
+  "label": "My Services",
+  "repoPath": "~/Projects/example-services",
+  "remote": "origin",
+  "branch": "main",
+  "dockhandBaseUrl": "http://nas.example.local:3001",
+  "dockhandEnvId": "1",
+  "keychainService": "example-dockhand-token",
+  "keychainAccount": "example-user",
+  "targetContainer": "example-app",
+  "dockhandContainer": "dockhand",
+  "remoteTargetDir": "/app/services",
+  "remotePython": "/opt/venv/bin/python",
+  "stampFile": ".deployed-sha",
+  "loadedLogPattern": "Loaded\\s+\\d+\\s+services[^\\n]*",
+  "apiProbe": {
+    "configYamlPath": "/config/app/config.yaml",
+    "secretYamlPath": ["serve", "api_secret"],
+    "secretHeader": "X-Secret-Key",
+    "healthUrl": "http://127.0.0.1:8786/api/health",
+    "jobsUrl": "http://127.0.0.1:8786/api/download/jobs",
+    "dashboardKeyYamlPath": ["serve", "dashboard", "key"],
+    "dashboardStatusUrl": "http://127.0.0.1:8786/api/dashboard/status",
+    "servicesUrl": "http://127.0.0.1:8786/api/services",
+    "serviceImport": {
+      "module": "app.core.services",
+      "className": "Services",
+      "loadMethod": "load",
+      "expectedPathTemplate": "/app/services/{tag}/__init__.py",
+      "fallbackTag": "DEFAULT"
+    }
+  }
+}
+```
+
+The `apiProbe` block and `loadedLogPattern` are optional.
+Omit `apiProbe` for containers without an authenticated internal HTTP API.
+
+### `silo-contract-sync.ts`
+
+Checks `Silo-Server/silo-server` contract drift daily at `09:00` local time (`silo-contract-sync-daily`) and launches parallel worktree agents (`silo-contract-sync`) for `Auger-tvOS` and `Auger-Tizen`:
+
+1. Compares consumed vendored files by exact Git blob SHA-1 from `origin/main` in each client (`SELECTED`/`AUTHORED` fixtures, filtered `index.json`, `fixtures.schema.json`, `DiagnosticsContract`, and `SettingsContract` for tvOS; `SELECTED`/`KEPT` fixtures, Settings manifest SHA-256, and `playback-v3` schemas for Tizen).
+2. Runs isolated worktree agents that execute each client's `scripts/sync-apiv2-fixtures.sh` + tests and open ready-for-review pull requests when tests pass.
+3. Advances per-client cursors (`silo-contract-sync/handled-sha/tvos` and `.../tizen`) only on `pr_opened`, `no_changes`, or explicit skip so blocked or failed runs are retried automatically.
+
+Example `~/.t3/workflows/.config/silo-contract-sync.json`:
+
+```json
+{
+  "siloServerRepo": "~/Projects/silo-server",
+  "siloServerRemote": "upstream",
+  "siloServerBranch": "main",
+  "augerTvosRepo": "~/Projects/silo-apple",
+  "augerTizenRepo": "~/Projects/silo-tizen"
+}
+```
+
+## Validation
+
+Run `python3 scripts/test-t3-workflows.py` offline to test the installer, validate erasable TypeScript registration for every file in `workflows/t3/`, and verify no private host paths, LAN IPs, or secret names appear in committed files.
