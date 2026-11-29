@@ -461,6 +461,10 @@ def require_finished(number: int, issue: Dict[str, Any], comments: List[Dict[str
     """
     if FORMATS[fmt].resumes:
         return
+    stop = Interrupted(f"#{number} was interrupted mid-triage; leaving it for a person")
+    # A run keeps one triage comment, so a second is another run's or a person's.
+    if sum(is_triage_comment(comment, trusted_logins, fmt) for comment in comments) > 1:
+        raise stop
     comment, status = find_marker(comments, trusted_logins, fmt)
     marker = parse_marker(comment["body"], fmt) if comment else None  # type: ignore[index]
     if marker is None or status == "failed":
@@ -470,7 +474,7 @@ def require_finished(number: int, issue: Dict[str, Any], comments: List[Dict[str
                     and not replied_since_notes(issue, comments, trusted_logins, fmt))
     unclosed = marker.outcome in FORMATS[fmt].closing and labels[marker.outcome] in have  # type: ignore[index]
     if status == "applying" or (skill and (pending_left or unclosed)):
-        raise Interrupted(f"#{number} was interrupted mid-triage; leaving it for a person")
+        raise stop
 
 
 def outcome_removed(comments: List[Dict[str, Any]], have: Set[str], labels: Dict[str, str],
@@ -526,6 +530,9 @@ class Expectation(NamedTuple):
     seen: int
     # Open until apply's own close; never serialised, since the gate only hands on an open issue.
     state: str = "open"
+    # Every triage comment's id, where the format watches comments; never serialised, since a run starts with at
+    # most one and keeps one, so a second is another writer's.
+    marker_ids: FrozenSet[int] = frozenset()
 
 
 def body_digest(body: Optional[str]) -> Optional[str]:
@@ -563,6 +570,8 @@ def snapshot(
         reopened=gh.reopen_count(number) if strict else None,
         seen=max((comment.get("id") or 0 for comment in comments
                   if not is_triage_comment(comment, trusted_logins, fmt)), default=0),
+        marker_ids=frozenset(comment.get("id") or 0 for comment in comments
+                             if is_triage_comment(comment, trusted_logins, fmt)),
     )
 
 
@@ -607,7 +616,8 @@ def drift(number: int, expected: Expectation, issue: Dict[str, Any], current: Ex
         changed = ", ".join(sorted(current.labels)) or "none"
         return f"#{number} had its triage labels changed during this run ({changed}); leaving it alone."
     # A failed marker records no decision: a rerun of a failed run replaces it in place.
-    if current.marker != expected.marker and (current.marker or (None, None, None))[1] != "failed":
+    if (current.marker != expected.marker and (current.marker or (None, None, None))[1] != "failed"
+            or len(current.marker_ids) > 1):
         return f"#{number} had its triage comment changed during this run; leaving it alone."
     return None
 

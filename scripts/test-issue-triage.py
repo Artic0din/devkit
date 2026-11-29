@@ -1702,6 +1702,9 @@ class SkillFormatTests(unittest.TestCase):
             "state label added": lambda gh: gh.issues[1]["labels"].append({"name": "ready-for-human"}),
             "closed": lambda gh: gh.issues[1].update(state="closed", state_reason="completed"),
             "triage comment deleted": lambda gh: gh.comment_store[1].clear(),
+            # Review 8: only the first trusted marker was watched, so a later one went unseen.
+            "another triage comment": lambda gh: gh.add_comment(
+                1, marker("ready-for-human", status="applying") + "Another run.", BOT),
         }
         messages = {
             "reopened": r"#1 was reopened during this run; leaving it alone\.\n",
@@ -1712,6 +1715,7 @@ class SkillFormatTests(unittest.TestCase):
                                  r" leaving it alone\.\n",
             "closed": r"#1 was closed during this run; leaving it alone\.\n",
             "triage comment deleted": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
+            "another triage comment": r"#1 had its triage comment changed during this run; leaving it alone\.\n",
         }
         writes = ("create_pull", "create_comment", "update_comment", "add_labels", "remove_label")
         for name, change in changes.items():
@@ -2612,6 +2616,30 @@ class InterruptedRunTests(unittest.TestCase):
                 self.quiet(lambda: self.assertEqual(run_skill(gh, 1, skill_result("needs-info")), 0))
                 self.assertEqual([c["body"] for c in gh.comments(1)], [marker("needs-info") + NOTES])
                 self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "needs-info"], "open"))
+
+    def test_more_than_one_triage_comment_is_left_for_a_person(self) -> None:
+        # Review 8: only the first trusted marker was read, so a later one, applying or done, went unseen.
+        def two(first: str, later: str, labels: List[str]) -> Callable[[], FakeGitHub]:
+            def setup() -> FakeGitHub:
+                gh = skill_issue(labels)
+                gh.add_comment(1, first, BOT)
+                gh.add_comment(1, later, BOT)
+                return gh
+            return setup
+
+        cases = {
+            "a later applying marker": two(marker("ready-for-agent") + BRIEF,
+                                           marker("ready-for-human", status="applying") + BRIEF, ["bug", "ready-for-agent"]),
+            "a done marker after a failed one": two("<!-- agent-triage status=failed -->\nfailed",
+                                                    marker("ready-for-human") + BRIEF, ["needs-triage"]),
+        }
+        for case, setup in cases.items():
+            with self.subTest(case=case):
+                self.stopped(setup())
+                gh = setup()
+                with mock.patch.object(triage, "GitHub", return_value=gh):
+                    self.assertEqual(self.quiet(lambda: self.assertEqual(
+                        triage.main(["check", *AttemptRecordTests.COMMAND]), triage.INTERRUPTED_EXIT)), self.LINE + "\n")
 
     def test_a_rollback_that_fails_leaves_the_issue_for_a_person(self) -> None:
         for broken in ("missing state label", "label write"):

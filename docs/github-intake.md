@@ -136,7 +136,7 @@ The comment is the skill's template with each field after its label or in a list
 `apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting only the writes it made itself.
 When a label does not land, `apply` puts back the labels it changed before it, so a retry that reuses the expectation finds the issue as the investigation saw it.
 The gate's own label changes check the issue as they first read it in the same way.
-A close, a reopen, a changed decision, category, or `needs-triage` label, another triage comment, or an edit to the triage comment that keeps its marker stops the run with no further writes.
+A close, a reopen, a changed decision, category, or `needs-triage` label, another triage comment, whether or not the issue had one, or an edit to the triage comment that keeps its marker stops the run with no further writes.
 `apply` then does this, in order:
 
 1. For `rejected-enhancement`, records the issue in `.out-of-scope/<concept>.md` through a PR from the branch `triage/out-of-scope-<issue>` to the default branch, and links the file and PR from the comment.
@@ -161,7 +161,7 @@ A close, a reopen, a changed decision, category, or `needs-triage` label, anothe
 #### Interrupted skill runs
 
 A run that stopped partway is never finished or resumed, since a person may have acted on the issue after it stopped.
-`gate`, `apply`, and `check` treat an issue as interrupted when its triage comment's marker says `status=applying`, or a `format=skill` marker says `status=done` while the issue contradicts it: `needs-triage` is set beside a state label, other than by the gate's return to triage after the reporter replied, or the marker records `wontfix` and the open issue still has the `wontfix` label.
+`gate`, `apply`, and `check` treat an issue as interrupted when it has more than one triage comment, since a run keeps one, when its triage comment's marker says `status=applying`, or when a `format=skill` marker says `status=done` while the issue contradicts it: `needs-triage` is set beside a state label, other than by the gate's return to triage after the reporter replied, or the marker records `wontfix` and the open issue still has the `wontfix` label.
 They then make no write, print `#<issue> was interrupted mid-triage; leaving it for a person`, and exit with status 3; `gate` also writes `run=false`.
 `check` makes that test alone and only reads, so the sweep can list interrupted issues without starting a run for them; it exits 0 with no output for any other issue.
 A run stopped between its close and its last write leaves a closed issue, which no run acts on; once reopened, it reads as interrupted.
