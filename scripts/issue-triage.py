@@ -308,8 +308,9 @@ class GitHub:
     def create_branch(self, branch: str, sha: str) -> None:
         self._api("POST", f"repos/{self.repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
-    def reset_branch(self, branch: str, sha: str) -> None:
-        self._api("PATCH", f"repos/{self.repo}/git/refs/heads/{branch}", {"sha": sha, "force": True})
+    def compare(self, base: str, head: str) -> Dict[str, Any]:
+        """The commits and changed files `head` has beyond its merge base with `base`."""
+        return self._api("GET", f"repos/{self.repo}/compare/{urllib.parse.quote(f'{base}...{head}')}")
 
     def file_on_branch(self, path: str, branch: str) -> Optional[Tuple[str, str]]:
         """The file's text and blob sha on the branch, or None when it does not exist there."""
@@ -408,10 +409,13 @@ def parse_marker(body: str, fmt: str = "playbook") -> Optional[Marker]:
     return Marker("failed", None, False, None, None)
 
 
-def is_triage_comment(comment: Dict[str, Any], trusted_logins: Optional[Set[str]], fmt: str) -> bool:
+def is_trusted(user: Optional[Dict[str, Any]], trusted_logins: Optional[Set[str]]) -> bool:
     trusted = {login.lower() for login in (trusted_logins if trusted_logins is not None else {BOT_LOGIN})}
-    login = ((comment.get("user") or {}).get("login") or "").lower()
-    return login in trusted and parse_marker(comment.get("body") or "", fmt) is not None
+    return ((user or {}).get("login") or "").lower() in trusted
+
+
+def is_triage_comment(comment: Dict[str, Any], trusted_logins: Optional[Set[str]], fmt: str) -> bool:
+    return is_trusted(comment.get("user"), trusted_logins) and parse_marker(comment.get("body") or "", fmt) is not None
 
 
 def find_marker(
@@ -670,10 +674,6 @@ class Watch:
     def create_branch(self, branch: str, sha: str) -> None:
         self.require()
         self.gh.create_branch(branch, sha)
-
-    def reset_branch(self, branch: str, sha: str) -> None:
-        self.require()
-        self.gh.reset_branch(branch, sha)
 
     def put_file(self, path: str, branch: str, content: str, message: str, sha: Optional[str],
                  still_wanted: Callable[[], bool] = lambda: True) -> None:
@@ -1223,6 +1223,19 @@ def record_pull(gh: GitHub, branch: str) -> Optional[Dict[str, Any]]:
     return pull
 
 
+def require_own_record(gh: GitHub, base: str, branch: str, path: str, title: str,
+                       trusted_logins: Optional[Set[str]]) -> None:
+    """Raise unless the branch's only change from `base` is the record at `path`, in commits this script made."""
+    compared = gh.compare(base, branch)
+    commits = compared.get("commits") or []
+    own = compared.get("ahead_by") == len(commits) and all(
+        (commit.get("commit") or {}).get("message") == title and is_trusted(commit.get("author"), trusted_logins)
+        for commit in commits)
+    if not own or {changed.get("filename") for changed in compared.get("files") or []} - {path}:
+        raise ValueError(f"the out-of-scope branch `{branch}` has no pull request and holds changes besides this"
+                         " triage's record; triage this issue by hand")
+
+
 def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, Any]) -> Optional[str]:
     """Open, or reuse, the one pull request that lists this issue in its record; returns the comment's link.
 
@@ -1240,6 +1253,9 @@ def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, A
     # finds the first one's pull request instead of opening another.
     branch = f"triage/out-of-scope-{number}"
     proposed = ""
+
+    def listed(found: Optional[Tuple[str, str]]) -> bool:
+        return found is not None and with_request(found[0], number, request) == found[0]
     try:
         base = gh.default_branch()
         pull = record_pull(gh, branch)
@@ -1250,15 +1266,17 @@ def record_out_of_scope(watch: Watch, issue: Dict[str, Any], result: Dict[str, A
             if base_sha is None:
                 raise ValueError(f"the default branch `{base}` could not be read")
             current = gh.file_on_branch(path, base)
-            content = with_request(current[0], number, request) if current else new_record(record, request)
-            if current is None or content != current[0]:
-                branch_sha = gh.branch_sha(branch)
-                if branch_sha is None:
+            if not listed(current):
+                if gh.branch_sha(branch) is None:
                     watch.create_branch(branch, base_sha)
-                elif branch_sha != base_sha:
-                    # No pull request was ever opened from it, so this is a leftover of an interrupted run.
-                    watch.reset_branch(branch, base_sha)
-                watch.put_file(path, branch, content, title, current[1] if current else None)
+                else:
+                    # No pull request was ever opened from it, so an interrupted run left it. It is reused only
+                    # while it holds that run's record alone, so a person's commit on it is never rewritten.
+                    require_own_record(gh, base, branch, path, title, watch.trusted_logins)
+                    current = gh.file_on_branch(path, branch)
+                if not listed(current):
+                    content = with_request(current[0], number, request) if current else new_record(record, request)
+                    watch.put_file(path, branch, content, title, current[1] if current else None)
                 pull = watch.create_pull(title, branch, base, out_of_scope_body(number, path, record))
         else:
             # Reused as it stands: a person may be reviewing or editing it, or has already merged it.

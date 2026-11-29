@@ -143,7 +143,8 @@ That holds whoever removed it, since a local runner posts as the owner's login; 
    An open PR is reused with any edits a person made, and gains this issue's line if it lacks it; a merged one is reused as it is.
    The PR is read again after that commit's issue check, the last read before it, so one a person closed meanwhile gets no commit.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
-   A leftover branch that never got a PR is reset to the default branch first.
+   A branch that never got a PR is an interrupted run's, and is reused, gaining the record only if it lacks it, while its one change from the default branch is this record in commits this script made.
+   Anything else on it fails the triage with `needs-triage` kept, and the branch is never rewritten.
    The PR body holds only the issue number, the path, and the published title, decision, and reason, with closing keywords broken, so merging it closes nothing.
    If this step fails, the issue keeps `needs-triage` with no comment, label, or close, and the error carries gh's message redacted, on one line, with workflow commands broken.
 2. Posts the marker comment: the hidden marker line, then the rendered template, with no footer.

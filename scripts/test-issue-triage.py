@@ -48,6 +48,8 @@ class FakeGitHub:
         self.repo_labels: Optional[set] = None
         # Branch -> {path: content}; a new branch copies the default branch.
         self.branches: Dict[str, Dict[str, str]] = {"main": {}}
+        # Branch -> the commits it has beyond the default branch, oldest first.
+        self.branch_commits: Dict[str, List[Dict[str, Any]]] = {}
         self.pulls: List[Dict[str, Any]] = []
         self.commit_messages: List[str] = []
         self.clock = 0
@@ -161,6 +163,7 @@ class FakeGitHub:
     def create_branch(self, branch: str, sha: str) -> None:
         self.writes.append(f"branch {branch} from {sha}")
         self.branches[branch] = dict(self.branches["main"])
+        self.branch_commits[branch] = []
 
     def file_on_branch(self, path: str, branch: str) -> Optional[tuple]:
         content = self.branches[branch].get(path)
@@ -174,10 +177,20 @@ class FakeGitHub:
             raise subprocess.CalledProcessError(1, ["gh", "api"])
         self.branches[branch][path] = content
         self.commit_messages.append(message)
+        self.branch_commits.setdefault(branch, []).append({"commit": {"message": message},
+                                                           "author": {"login": self.login}})
 
-    def reset_branch(self, branch: str, sha: str) -> None:
-        self.writes.append(f"reset {branch} to {sha}")
-        self.branches[branch] = dict(self.branches["main"])
+    def person_commits(self, branch: str, path: str, content: str, login: str = "maintainer",
+                       message: str = "Add notes") -> None:
+        """Not a write of the code under test, so not recorded in writes."""
+        self.branches[branch][path] = content
+        self.branch_commits[branch].append({"commit": {"message": message}, "author": {"login": login}})
+
+    def compare(self, base: str, head: str) -> Dict[str, Any]:
+        commits = self.branch_commits.get(head, [])
+        files = sorted(path for path, content in self.branches[head].items() if self.branches[base].get(path) != content)
+        return json.loads(json.dumps({"ahead_by": len(commits), "commits": commits,
+                                      "files": [{"filename": path} for path in files]}))
 
     def find_pull(self, branch: str) -> Optional[Dict[str, Any]]:
         found = [p for p in self.pulls if p["head"] == branch]
@@ -201,6 +214,7 @@ class FakeGitHub:
         pull = next(p for p in self.pulls if p["number"] == number)
         pull["merged_files"] = self.pull_files(number)
         self.branches["main"].update(self.branches.pop(pull["head"]))
+        self.branch_commits.pop(pull["head"], None)
         pull.update(state="closed", merged_at="2026-01-01T00:00:00Z")
 
 
@@ -1106,6 +1120,8 @@ NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes 
          "**What we still need from you (@\u200breporter):**\n\n- Which version?\n\n"
          f"**Verified:** {VERIFIED}")
 REJECTED_BUG = f"{EXPLANATION}\n\n**Verified:** {VERIFIED}"
+RECORD_BRANCH_FAILURE = (f"::error::Triage of #1 failed: the out-of-scope branch `{OOS_BRANCH}` has no pull request"
+                         " and holds changes besides this triage's record; triage this issue by hand\n")
 
 
 def marker(state: str, seen: int = 0, category: str = "bug", reopened: int = 0) -> str:
@@ -1373,7 +1389,7 @@ class SkillFormatTests(unittest.TestCase):
         writes_before = len(gh.writes)
         self.assertEqual(run_skill(gh, 1, rejected_enhancement(concept="night-theme", title="Night Theme")), 0)
         self.assertEqual(len(gh.pulls), 1)
-        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put ", "reset "))])
+        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put "))])
         self.assertIn(f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
                       ", proposed in https://github.com/o/r/pull/50.", gh.comments(1)[0]["body"])
         self.assertEqual(gh.issues[1]["state"], "closed")
@@ -1392,7 +1408,7 @@ class SkillFormatTests(unittest.TestCase):
         gh.merge_pull(50)
         writes_before = len(gh.writes)
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
-        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put ", "reset "))])
+        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put "))])
         self.assertIn(f"[`{OOS_PATH}`]", gh.comments(1)[0]["body"])
         self.assertIn("https://github.com/o/r/pull/50", gh.comments(1)[0]["body"])
         self.assertEqual(gh.issues[1]["state"], "closed")
@@ -1412,12 +1428,19 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.comments(1), [])
         self.assertEqual(gh.issues[1]["state"], "open")
 
-    def test_leftover_branch_without_a_pull_request_is_reset_to_the_default_branch(self) -> None:
+    def test_leftover_branch_with_another_concepts_record_is_left_as_it_is(self) -> None:
         gh = skill_issue()
-        gh.branches[OOS_BRANCH] = {".out-of-scope/old-name.md": "# Old\n"}
-        self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
-        self.assertIn(f"reset {OOS_BRANCH} to sha-main", gh.writes)
-        self.assertEqual(gh.pull_files(50), [OOS_PATH])
+        real = gh.create_pull
+        gh.create_pull = fails  # type: ignore[method-assign]
+        self.assertEqual(run_skill(gh, 1, rejected_enhancement(concept="old-name", title="Old")), 1)
+        gh.create_pull = real  # type: ignore[method-assign]
+        branch_before = dict(gh.branches[OOS_BRANCH])
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertEqual(out.getvalue(), RECORD_BRANCH_FAILURE)
+        self.assertEqual((gh.writes[writes_before:], gh.branches[OOS_BRANCH], gh.pulls), ([], branch_before, []))
 
     def test_pull_request_failure_leaves_the_issue_pending(self) -> None:
         for broken in ("create_pull", "put_file", "create_branch"):
@@ -2054,7 +2077,7 @@ class SkillFormatTests(unittest.TestCase):
 
 
 MUTATIONS = ("add_labels", "remove_label", "create_comment", "update_comment", "delete_comment", "close_issue",
-             "create_branch", "reset_branch", "put_file", "create_pull")
+             "create_branch", "put_file", "create_pull")
 APPLYING_WONTFIX = ("<!-- agent-triage format=skill status=applying outcome=wontfix category=bug reopened=0 seen=0"
                     " new=1 -->\n" + REJECTED_BUG)
 APPLYING_AGENT = "<!-- agent-triage format=skill status=applying outcome=ready-for-agent category=bug reopened=0 seen=0 new=1 -->\nx"
@@ -2309,7 +2332,10 @@ class CheckedWriteTests(unittest.TestCase):
 
         def leftover_branch() -> FakeGitHub:
             gh = skill_issue()
-            gh.branches[OOS_BRANCH] = {".out-of-scope/old-name.md": "# Old\n"}
+            real = gh.create_pull
+            gh.create_pull = fails  # type: ignore[method-assign]
+            self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
+            gh.create_pull = real  # type: ignore[method-assign]
             return gh
 
         def pending_gone(body: Optional[str]) -> Callable[[], FakeGitHub]:
@@ -2339,7 +2365,7 @@ class CheckedWriteTests(unittest.TestCase):
             "apply": (lambda: skill_issue(["needs-triage", "enhancement"]), self.applied(skill_result()), "enhancement"),
             "apply with a new record": (skill_issue, self.applied(rejected_enhancement()), "bug"),
             "record pull request update": (reused_pull, self.applied(rejected_enhancement()), "bug"),
-            "record branch reset": (leftover_branch, self.applied(rejected_enhancement()), "bug"),
+            "record branch reuse": (leftover_branch, self.applied(rejected_enhancement()), "bug"),
             "recovery in the gate": (self.interrupted_wontfix, self.gated, "enhancement"),
             "recovery in apply": (self.interrupted_wontfix, self.applied(skill_result("wontfix", "bug", "rejected-bug")),
                                   "enhancement"),
@@ -2559,6 +2585,46 @@ class HumanChangeTests(unittest.TestCase):
         self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "wontfix"], "closed"))
         self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix") + REJECTED_BUG])
 
+    def interrupted_before_the_record_pull_request(self, broken: str = "create_pull") -> FakeGitHub:
+        gh = skill_issue()
+        real = getattr(gh, broken)
+        setattr(gh, broken, fails)
+        self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
+        setattr(gh, broken, real)
+        self.assertEqual(gh.pulls, [])
+        return gh
+
+    def test_a_record_branch_a_person_committed_to_is_never_rewritten(self) -> None:
+        changes = {
+            "another file": lambda gh: gh.person_commits(OOS_BRANCH, "notes.md", "Maintainer notes.\n"),
+            "the record edited": lambda gh: gh.person_commits(OOS_BRANCH, OOS_PATH, "# Dark Mode\n\nReworded.\n"),
+            "the record edited by the runner's login": lambda gh: gh.person_commits(
+                OOS_BRANCH, OOS_PATH, "# Dark Mode\n\nReworded.\n", login=BOT),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                gh = self.interrupted_before_the_record_pull_request()
+                change(gh)
+                branch_before = dict(gh.branches[OOS_BRANCH])
+                writes_before = len(gh.writes)
+                out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
+                self.assertEqual(out, RECORD_BRANCH_FAILURE)
+                self.assertEqual((gh.writes[writes_before:], gh.branches[OOS_BRANCH], gh.pulls), ([], branch_before, []))
+                self.assertEqual((gh.labels_of(1), gh.comments(1), gh.issues[1]["state"]), (["needs-triage"], [], "open"))
+
+    def test_a_record_branch_an_interrupted_run_left_is_reused_without_a_rewrite(self) -> None:
+        for broken in ("create_pull", "put_file"):
+            with self.subTest(interrupted_at=broken):
+                gh = self.interrupted_before_the_record_pull_request(broken)
+                writes_before = len(gh.writes)
+                self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0))
+                rerun = gh.writes[writes_before:]
+                self.assertFalse([w for w in rerun if w.startswith("branch ")], rerun)
+                self.assertEqual(len([w for w in rerun if w.startswith("put ")]), int(broken == "put_file"))
+                self.assertEqual((gh.pull_files(50), gh.branches[OOS_BRANCH][OOS_PATH]), ([OOS_PATH], OOS_CONTENT))
+                self.assertIn("proposed in https://github.com/o/r/pull/50.", gh.comments(1)[0]["body"])
+                self.assertEqual(gh.issues[1]["state"], "closed")
+
     def test_label_events_are_read_from_every_page_of_the_issue_events(self) -> None:
         page = "GET repos/o/r/issues/7/events?per_page=100&page="
         full = [{"event": "labeled"}] * 100
@@ -2597,6 +2663,7 @@ class OutOfScopeApiTests(unittest.TestCase):
             "GET repos/o/r/pulls?head=o%3Atriage%2Fout-of-scope-7&state=all&per_page=1":
                 [{"html_url": "https://github.com/o/r/pull/9"}],
             "GET repos/o/r/pulls/9/files?per_page=100": [{"filename": OOS_PATH}, {"filename": "README.md"}],
+            "GET repos/o/r/compare/trunk...triage/out-of-scope-7": {"ahead_by": 0, "commits": [], "files": []},
         })
         self.assertEqual(api.default_branch(), "trunk")
         self.assertEqual(api.branch_sha("trunk"), "abc")
@@ -2604,13 +2671,13 @@ class OutOfScopeApiTests(unittest.TestCase):
         self.assertEqual(api.file_on_branch(OOS_PATH, branch), ("old\n", "blob1"))
         self.assertEqual(api.find_pull(branch), {"html_url": "https://github.com/o/r/pull/9"})
         self.assertEqual(api.pull_files(9), [OOS_PATH, "README.md"])
-        api.reset_branch(branch, "abc")
+        self.assertEqual(api.compare("trunk", branch), {"ahead_by": 0, "commits": [], "files": []})
         api.create_branch(branch, "abc")
         api.put_file(OOS_PATH, branch, "new\n", "docs(out-of-scope): record dark-mode", "blob1")
         api.create_pull("t", branch, "trunk", "b")
         api.close_issue(7)
         self.assertEqual(api.calls[-5:], [
-            ("PATCH", f"repos/o/r/git/refs/heads/{branch}", {"sha": "abc", "force": True}),
+            ("GET", f"repos/o/r/compare/trunk...{branch}", None),
             ("POST", "repos/o/r/git/refs", {"ref": f"refs/heads/{branch}", "sha": "abc"}),
             ("PUT", f"repos/o/r/contents/{OOS_PATH}",
              {"message": "docs(out-of-scope): record dark-mode", "content": base64.b64encode(b"new\n").decode(),
