@@ -87,6 +87,7 @@ It returns a structured result, and [`scripts/issue-triage.py`](../scripts/issue
   When failure comments are disabled, the comment is written with `status=applying` until the outcome label is confirmed and then promoted to `status=done`; if the label write fails, the script attempts to roll back the comment, and if rollback also fails, the `status=applying` marker lets subsequent retries recognise and clean up or finish the incomplete write rather than treating it as a completed decision.
   Retry by re-running the failed jobs or running the workflow manually with the issue number.
   If a GitHub write itself fails, the run fails; a retry finishes a half-applied label change without overriding a different human decision.
+  The skill format never finishes one: it leaves the issue for a person, as [Interrupted skill runs](#interrupted-skill-runs) describes.
 - **Untrusted input:** issue text is redacted before it reaches the model and is passed as data, with older comments dropped past a size budget; agent text is redacted, stripped of HTML, images, and hidden markers, and has `@` mentions neutralised before posting.
 - **No side effects:** in the default playbook format, triage never closes issues, opens issues or PRs, or edits code.
   The skill format below is the exception.
@@ -102,7 +103,8 @@ Runs are titled with the repository and issue number, never the issue's title.
 
 ### Skill result format
 
-`--format skill` (on `gate`, `context`, `validate`, `schema`, and `apply`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, retry, human-override, label-confirmation, and redaction behaviour above.
+`--format skill` (on `gate`, `context`, `validate`, `schema`, `apply`, and `check`; the default is `playbook`) swaps the result and its effects, and keeps the gate, marker, human-override, label-confirmation, and redaction behaviour above.
+It never finishes a run that stopped partway; see [Interrupted skill runs](#interrupted-skill-runs).
 The model returns plain fields that mirror the skill's templates, and the script renders every comment, record, and PR from them.
 `schema --format skill` prints the result shape, with each field's length and list limits:
 
@@ -133,10 +135,8 @@ The comment is the skill's template with each field after its label or in a list
 `context --expect-out <file>` writes that again from `TRIAGE_EXPECT` with only the newest comment id moved on to what the investigation saw, so a change after the gate is never taken as the baseline; without `TRIAGE_EXPECT` it writes the issue as it reads it.
 `apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting only the writes it made itself.
 When a label does not land, `apply` puts back the labels it changed before it, so a retry that reuses the expectation finds the issue as the investigation saw it.
-Recovery of an interrupted run, in `gate` or `apply`, and the gate's own label changes check the issue as they first read it in the same way.
-A close, a reopen, a changed decision, category, or `needs-triage` label, another triage comment, or an edit to the triage comment that keeps its marker stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
-When an interrupted run's `status=applying` comment records a state label that the issue's label events show landed after that comment was written, and the label is gone now, a person removed it: `gate` and `apply` leave the issue alone.
-That holds whoever removed it, since a local runner posts as the owner's login; only a state label that never landed is applied again.
+The gate's own label changes check the issue as they first read it in the same way.
+A close, a reopen, a changed decision, category, or `needs-triage` label, another triage comment, or an edit to the triage comment that keeps its marker stops the run with no further writes.
 `apply` then does this, in order:
 
 1. For `rejected-enhancement`, records the issue in `.out-of-scope/<concept>.md` through a PR from the branch `triage/out-of-scope-<issue>` to the default branch, and links the file and PR from the comment.
@@ -150,14 +150,21 @@ That holds whoever removed it, since a local runner posts as the owner's login; 
    Anything else on it fails the triage with `needs-triage` kept, and the branch is never rewritten.
    The PR body holds only the issue number, the path, and the published title, decision, and reason, with closing keywords broken, so merging it closes nothing.
    If this step fails, the issue keeps `needs-triage` with no comment, label, or close, and the error carries gh's message redacted, on one line, with workflow commands broken.
-2. Posts the marker comment: the hidden marker line, then the rendered template, with no footer.
-   The marker is tagged `format=skill` and records what this run sets and saw: `category=<role>`, `reopened=<count>`, the issue's reopen count when the run started, and `seen=<id>`, the newest comment id the investigation saw.
+2. Posts the marker comment with `status=applying`: the hidden marker line, then the rendered template, with no footer.
+   The marker is tagged `format=skill` and records `seen=<id>`, the newest comment id the investigation saw.
    An existing triage comment of either format is updated in place.
 3. Adds the category label and removes the other one, then adds and confirms the state label.
 4. Removes `needs-triage`, then, for `wontfix`, closes the issue as not planned.
-   A retry closes any open issue whose skill-format marker records `wontfix` while the issue is as that run left it: `wontfix` its only state label, the recorded category its only category label, and its reopen count the recorded one.
-   So a close that failed is finished however the run stopped, and a person's reopen or label change is left alone.
-   Only the `format=skill` tag lets recovery close an issue; a playbook marker never does.
+5. Promotes the marker to `status=done`, the run's last write.
+
+#### Interrupted skill runs
+
+A run that stopped partway is never finished or resumed, since a person may have acted on the issue after it stopped.
+`gate`, `apply`, and `check` treat an issue as interrupted when its triage comment's marker says `status=applying`, or a `format=skill` marker says `status=done` while the issue contradicts it: `needs-triage` is still set, other than by the gate's return to triage after the reporter replied, or the marker records `wontfix` and the open issue still has the `wontfix` label.
+They then make no write, print `#<issue> was interrupted mid-triage; leaving it for a person`, and exit with status 3; `gate` also writes `run=false`.
+`check` makes that test alone and only reads, so the sweep can list interrupted issues without starting a run for them; it exits 0 with no output for any other issue.
+A run stopped between its close and its last write leaves a closed issue, which no run acts on; once reopened, it reads as interrupted.
+To finish an interrupted issue, a person sets its labels and comment as they want them, or deletes the triage comment and adds `needs-triage` again for a fresh triage.
 
 The skill format reads playbook markers as triage comments too: a playbook-triaged issue whose outcome label a person removed is left alone, and re-triage replaces the playbook comment in place.
 `needs-info` returns to triage once the reporter replies, as the skill says.
@@ -170,6 +177,8 @@ The local workflow reads a repository's `docs/agents/triage-labels.md` table fro
 T3 workflows have no issue-comment trigger, so the `issue-triage-sweep` workflow runs daily at 06:00 server time, and can be started by hand, to pick up reporter replies.
 It searches each repository's open issues by label, paging through up to 1,000 per search: every issue without `ready-for-agent` or `ready-for-human`, and every issue still labelled `needs-triage`.
 It starts one triage run per issue per sweep, keyed to the sweep's run and the issue, so a retried sweep starts no second run and the next sweep retries an issue whose run failed; the gate decides what each one needs.
+It first runs `check` on each issue, lists the interrupted ones in its result as `<repo>#<issue>`, and starts no run for them.
+A repository whose issues cannot be read is listed in the result with the error, and the sweep goes on to the next repository.
 Each `apply` logs one line with the summary collapsed and any workflow command neutralised; the playbook format's line is unchanged.
 
 Duplicate detection compares the 300 most recent issues; older duplicates need a person.
@@ -196,5 +205,5 @@ Browser forms need the repository's own templates, and triage of browser and API
 ## Validation
 
 `python3 scripts/test-issue-triage.py` covers gating, outcomes, retries, interrupted label changes, repeated delivery, human overrides, label overrides, duplicates, malformed results, redaction, and context building offline.
-It covers the skill format the same way, including closes interrupted at every write, a person's change before every write of every path, out-of-scope records and PRs, reporter replies, the publication escaper, and every invalid field.
+It covers the skill format the same way, including a run stopped after every write, with or without a person's change after it, a person's change before every write of every path, out-of-scope records and PRs, reporter replies, the publication escaper, and every invalid field.
 It runs on Python 3.9, the macOS system Python, and later.
