@@ -32,6 +32,24 @@ AGENTS.md carries the short rules; this doc is the detail behind them.
 - Squash before merge, not before: "sausage" commits (fixups, review responses, `fix test`, `address comments`) get squashed once the PR is approved. "Layers" (independent changes building to one goal) stay separate.
 - Squashing auto-fix/formatter commits before the FIRST push is fine and expected (pre-push hygiene). The no-rewrite rule starts when review starts.
 
+## Receiving review
+
+Every review finding, from a person, a bot or autoreview, gets a verdict before any code changes: wrong, out of scope, or in scope.
+A finding is **in scope** only when this PR introduced or changed the behaviour it describes: the cited code is in the diff from the merge-base, or the diff changed what that code does or exposed it on a new path.
+
+- Wrong: leave the code as it is and reply with the evidence that disproves it.
+- Out of scope: leave the code as it is. Reply with the evidence, such as `git show "$(git merge-base origin/main HEAD)":<file>` or `git blame` showing the same behaviour before this branch. When the finding is a real defect, file a GitHub issue and link it in the reply.
+- In scope: fix that finding alone with the smallest change that resolves it. A bug fix starts with the failing test.
+- Reply once per finding. A rebuttal to that reply goes on the hand-off list instead of a second reply. Deliver the hand-off list to Ryan at the round cap or at handback, whichever comes first.
+- Resolve each thread once its reply or fix has posted, whatever the verdict. In third-party repos, leave maintainers' threads for them to resolve. Resolve with the thread's own `PRRT_` ID from GraphQL `pullRequest.reviewThreads`, not a comment ID:
+  `gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' -f id=<thread id>`.
+- When a new finding targets code a fix added beyond what its own finding needed, shrink that fix to the smallest version instead of stacking another fix on top.
+- Three review-fix rounds at most before the PR opens, and three more after. A round is one review pass, local autoreview included, followed by the code changes answering it. Commit the third round's fix; that round's review is its autoreview. After the third pre-PR round, open the PR with any open findings listed in its body. After the third post-PR round, push, stop changing code, and hand the open findings to Ryan.
+- Autoreview reruns over the latest fix delta only and follows the same verdicts.
+- React to every comment that carries a finding, from people and bots alike, once its verdict is settled: thumbs-up when it is correct and in scope, thumbs-down when it is wrong or out of scope. The reaction is the bots' training signal, so it goes on comments answered only by a reply too. A review body holding findings with mixed verdicts gets no reaction; its inline comments carry them. In third-party repos, react to bot comments only.
+  React with the GraphQL `node_id` field (the numeric REST `id` fails) from `gh api repos/OWNER/REPO/pulls/N/comments`, `.../issues/N/comments` or `.../pulls/N/reviews`:
+  `gh api graphql -f query='mutation($id:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$id,content:$c}){reaction{content}}}' -f id=<node_id> -f c=THUMBS_UP` (or `THUMBS_DOWN`).
+
 ## PR body
 
 - Use the repository's PR template; without one, use the global default for the change type ([github-intake.md](github-intake.md)).
@@ -82,6 +100,7 @@ The [quota fallback](agent-operations.md#github-actions-quota-fallback) covers l
 - Don't praise what's fine; report only what needs attention.
 - Output format: one line per finding — `[CRITICAL|PROBLEM|SUGGESTION] file:line — issue`. End with a verdict: approve / request changes / comment.
 - Check whether prior review comments were actually addressed before adding new ones.
+- Report findings that are [in scope](#receiving-review). Put real out-of-scope defects under one closing "Outside this PR" note, for the receiving agent to file as GitHub issues.
 - Review-only means review-only: never push changes while acting as reviewer.
 
 ## Dependency-bump PRs
