@@ -30,7 +30,7 @@ Calls any MCP server configured for Claude, Codex or Cursor from the shell, for 
 
 **Usage**: `mcporter --help`
 
-Preferred relay for Chrome work; see the routing in `AGENTS.MD`.
+Preferred relay for Chrome work; see the routing in `docs/agent-operations.md`.
 
 ---
 

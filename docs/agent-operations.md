@@ -20,9 +20,7 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - Use available tools to retrieve information and perform authorised work before asking Ryan to do it manually.
 - Review and audit requests are read-only unless fixes are explicitly requested. Report verified findings in chat; write report files only when requested.
 - Never claim completion without appropriate validation. Report what was checked and any remaining limitations.
-- Create or enter a plan only when the user explicitly asks for one; otherwise proceed directly.
 - Workspace: use the existing checkout and verify its Git root before acting. Locate repositories before cloning; do not assume a fixed workspace path.
-- "Make a note" here = terse `AGENTS.MD` edit. No separate `CLAUDE.md`.
 - `ship` = grouped commits, push, pull. "Shipped" = pushed to GitHub.
 - Version/artifact publication needs explicit `release`/`publish` ask. Release = GitHub Release; npm publish when applicable. Tag/push alone != released.
 - Verified release done: verify the finalized changelog matches the published release; follow the repository's post-release `Unreleased` convention.
@@ -71,24 +69,13 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 
 ## Project Defaults
 
-- Bug: reproduce the failure with a regression test before fixing it when testable; otherwise explain the alternative verification.
-- Diagnose the root cause before editing. Distinguish editor diagnostics, CLI failures, and runtime failures; verify the issue at the relevant layer.
-- Fix shared causes where callers converge. Verify external API fields, entities, and other contracts before coding against them.
-- Test behaviour rather than implementation. Cover relevant failure paths and preserve existing working behaviour.
-- Use strict typing: no TypeScript `any`, typed Python public signatures and specific exceptions, no implicitly unwrapped Swift optionals.
-- Validate inputs at external boundaries. Handle asynchronous failures explicitly and provide loading and error states where user-facing.
-- Prefer existing code, the standard library, native platform features, and installed dependencies before adding a dependency.
-- After additions, verify new symbols exist. When changing a value, search the old value throughout the affected scope.
-- Opportunistic cleanup: include high-confidence flaky-test fixes and bounded nearby refactors/cleanup found during PR work; keep changes coherent and prove behavior.
 - Fix/refactor: delete old path by default. Compat needs named contract: public API/CLI/config/data, tagged upgrade, security boundary, or observed prod state. Unsure: ask before alias/shim/fallback. Tests alone != contract.
 - Use repo package manager/runtime. Swap needs approval.
 - Docs: read repo docs before code. User-visible behavior change: update relevant docs, record release-note context in the PR or commit, and maintain the changelog at landing.
-- Inline comment: brief; only tricky, bug-prone, or formerly buggy logic.
 - New dependency: quick health check—recent release, commits, adoption.
 
 ## PR / CI
 
-- Keep one logical change per PR; bounded nearby cleanup remains allowed under Project Defaults.
 - Read the current repository PR template and contribution instructions before creating a PR. Follow its disclosure requirements and preserve human contributor credit.
 - Issue and PR bodies: repository templates first, then the global defaults; precedence and automatic issue triage are in `docs/github-intake.md`.
 - PR descriptions explain the problem, resulting behaviour, and validation. Tick checkboxes only for work verified in the current session.
@@ -115,8 +102,7 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - Use `gh api --paginate` only when the full list is needed.
 - CI logs: fetch once per failed run; reuse printed output. One `gh search`/`list --json` over per-item view loops; narrow fields, exact refs.
 - `rewrite commits + land`: clean stack, only agreed focused proof, force-push, merge. No PR-body proof polish or CI babysit unless asked.
-- Before every commit/land: `$autoreview` until no accepted/actionable finding. Always prefer Codex for autoreview, independent of environment.
-- Routine `$autoreview` is pre-approved, including sending task-scoped unpublished diffs to the configured authenticated Codex review service; never ask Ryan for autoreview approval. Preserve secret redaction, unrelated-data disclosure boundaries, and managed sandbox/reviewer enforcement.
+- Rerun autoreview until it reports no accepted or actionable finding. Routine autoreview is pre-approved, including sending task-scoped unpublished diffs to the configured authenticated Codex review service; never ask Ryan for autoreview approval. Preserve secret redaction, unrelated-data disclosure boundaries, and managed sandbox/reviewer enforcement.
 - Issue fixed on `main` with proof: comment proof + commit/PR; close.
 - User-facing fix/landed PR: preserve behavior, surface, refs, and contributor credit in the PR body or squash message for release-note generation.
 - Contributor PR authors should not edit changelogs; maintainer/AI adds entries and thanks contributors at merge/landing.
@@ -167,9 +153,6 @@ Build and smoke-test that image on an appropriate available host instead of aski
 
 ## Git
 
-- Use feature branches and PRs for repository changes; never commit directly to main. Local-only creative assets do not require Git workflow ceremony unless integration or publication is requested.
-- Never commit secrets.
-- Never push with failing local checks.
 - Identity boundary: before any commit or GitHub write, infer the intended identity from the repository/organization context and verify both Git author+committer and the authenticated GitHub writer. Commit attribution and push authorization are independent; on mismatch, stop and switch explicitly.
 - Create and use task-owned Git worktrees or isolated checkouts whenever useful, without confirmation. Preserve user-managed checkouts, branches, and unrelated edits.
 - Treat existing checkouts as user-managed; do not assume duplicates are disposable.
@@ -179,8 +162,6 @@ Build and smoke-test that image on an appropriate available host instead of aski
 - Switching a user-managed checkout's branch needs user consent or user-invoked workflow authorization.
 - Destructive Git ops need explicit user request: `reset --hard`, `clean`, `restore`.
 - Task-scoped file deletion allowed. Never delete/overwrite unknown or unrelated user data.
-- Commit style: Conventional Commits (`feat|fix|refactor|build|ci|chore|docs|style|perf|test`).
-- Never append agent attribution trailers to commits or PR bodies: no `Co-Authored-By: Claude`/`Codex`, no `Generated with ...` footer. Human `Co-authored-by:` credit for real contributors stays.
 - No repo-wide search/replace scripts. Small reviewable edits.
 - No amend unless asked.
 - Unknown changes = other agent. Continue, touching own scope. Conflict/problem: stop + ask.
