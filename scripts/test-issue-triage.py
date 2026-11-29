@@ -2589,13 +2589,29 @@ class InterruptedRunTests(unittest.TestCase):
         cases: Dict[str, Callable[[], FakeGitHub]] = {
             "an edit to an applying comment": lambda: edited(stopped_after_wontfix()),
             "a comment edit after a wontfix removal": lambda: edited(without_wontfix(stopped_after_wontfix())),
-            "needs-triage left after a maintainer removed wontfix": finished(["bug", "needs-triage"]),
             "needs-triage left beside wontfix": finished(["bug", "needs-triage", "wontfix"]),
             "a finished wontfix left open": finished(["bug", "wontfix"]),
         }
         for case, setup in cases.items():
             with self.subTest(case=case):
                 self.stopped(setup())
+
+    def test_a_person_who_swaps_the_state_label_for_needs_triage_gets_a_fresh_triage(self) -> None:
+        # Review 8: done is a run's last write, so needs-triage beside it and no state label is a person's reset.
+        for state, raw in (("ready-for-agent", skill_result()), ("wontfix", skill_result("wontfix", "bug", "rejected-bug"))):
+            with self.subTest(state=state):
+                gh = skill_issue()
+                self.quiet(lambda: self.assertEqual(run_skill(gh, 1, raw), 0))
+                if gh.issues[1]["state"] == "closed":
+                    gh.person_closes_and_reopens(1)
+                gh.issues[1]["labels"] = [{"name": "bug"}, {"name": "needs-triage"}]
+                self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"), (True, "#1 is pending triage"))
+                with mock.patch.object(triage, "GitHub", return_value=gh):
+                    self.assertEqual(self.quiet(lambda: self.assertEqual(
+                        triage.main(["check", *AttemptRecordTests.COMMAND]), 0)), "")
+                self.quiet(lambda: self.assertEqual(run_skill(gh, 1, skill_result("needs-info")), 0))
+                self.assertEqual([c["body"] for c in gh.comments(1)], [marker("needs-info") + NOTES])
+                self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "needs-info"], "open"))
 
     def test_a_rollback_that_fails_leaves_the_issue_for_a_person(self) -> None:
         for broken in ("missing state label", "label write"):

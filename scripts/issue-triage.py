@@ -455,8 +455,9 @@ def require_finished(number: int, issue: Dict[str, Any], comments: List[Dict[str
                      labels: Dict[str, str], trusted_logins: Optional[Set[str]], fmt: str) -> None:
     """Skill format: raise Interrupted when a run stopped before its last write, which promotes its comment to done.
 
-    That is an applying marker, or a done skill marker the issue contradicts: needs-triage still set, other than by
-    the gate's return to triage after the reporter replied, or the closing state's label left on the open issue.
+    That is an applying marker, or a done skill marker the issue contradicts: needs-triage set beside a state label,
+    other than by the gate's return to triage after the reporter replied, or the closing state's label left on the
+    open issue. Done is a run's last write, so needs-triage with no state label is a person's request to triage again.
     """
     if FORMATS[fmt].resumes:
         return
@@ -465,7 +466,8 @@ def require_finished(number: int, issue: Dict[str, Any], comments: List[Dict[str
     if marker is None or status == "failed":
         return
     skill = marker.fmt == "skill"
-    pending_left = labels["pending"] in have and not replied_since_notes(issue, comments, trusted_logins, fmt)
+    pending_left = (labels["pending"] in have and bool(have & outcome_labels(labels))
+                    and not replied_since_notes(issue, comments, trusted_logins, fmt))
     unclosed = marker.outcome in FORMATS[fmt].closing and labels[marker.outcome] in have  # type: ignore[index]
     if status == "applying" or (skill and (pending_left or unclosed)):
         raise Interrupted(f"#{number} was interrupted mid-triage; leaving it for a person")

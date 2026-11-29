@@ -161,11 +161,13 @@ A close, a reopen, a changed decision, category, or `needs-triage` label, anothe
 #### Interrupted skill runs
 
 A run that stopped partway is never finished or resumed, since a person may have acted on the issue after it stopped.
-`gate`, `apply`, and `check` treat an issue as interrupted when its triage comment's marker says `status=applying`, or a `format=skill` marker says `status=done` while the issue contradicts it: `needs-triage` is still set, other than by the gate's return to triage after the reporter replied, or the marker records `wontfix` and the open issue still has the `wontfix` label.
+`gate`, `apply`, and `check` treat an issue as interrupted when its triage comment's marker says `status=applying`, or a `format=skill` marker says `status=done` while the issue contradicts it: `needs-triage` is set beside a state label, other than by the gate's return to triage after the reporter replied, or the marker records `wontfix` and the open issue still has the `wontfix` label.
 They then make no write, print `#<issue> was interrupted mid-triage; leaving it for a person`, and exit with status 3; `gate` also writes `run=false`.
 `check` makes that test alone and only reads, so the sweep can list interrupted issues without starting a run for them; it exits 0 with no output for any other issue.
 A run stopped between its close and its last write leaves a closed issue, which no run acts on; once reopened, it reads as interrupted.
 To finish an interrupted issue, a person sets its labels and comment as they want them, or deletes the triage comment and adds `needs-triage` again for a fresh triage.
+A run promotes its marker to `status=done` as its last write, so `needs-triage` beside a done marker with no state label is a person's request to triage again, not an interruption.
+To re-triage a finished issue, a person removes its state label and adds `needs-triage`, and the next run updates the triage comment in place; deleting the triage comment and adding `needs-triage` also works.
 The hidden `<!-- agent-triage ... -->` line at the top of the triage comment is what marks the issue as interrupted.
 Keep that line when editing the comment: a comment without it, while `needs-triage` is set, is a reset, and the next run triages the issue afresh.
 
