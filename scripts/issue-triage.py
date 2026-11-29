@@ -73,12 +73,13 @@ INVISIBLE_RE = re.compile("[\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\
 # A pull request body closes an issue on merge when a keyword precedes a reference, so the keyword is broken.
 CLOSING_KEYWORD_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
 # Fenced blocks and inline code show their text literally, so a repository file escapes HTML only outside them.
-# Only a fence at column 0 counts, since an indented one may belong to a list item that ends early; inline
-# spans stay on one line and never follow a backslash. Anything ambiguous is escaped, which is always safe.
+# Only a fence at column 0 counts, since an indented one may belong to a list item that ends early. Inline
+# spans stay on one line, never follow a backslash, and hold no "|", where a table splits a cell first.
+# Anything ambiguous is escaped, which is always safe.
 MARKDOWN_CODE_RE = re.compile(
     r"^(`{3,})[^`\n]*\n[\s\S]*?(?:^ {0,3}\1`*[ \t]*$|\Z)"
     r"|^(~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\2~*[ \t]*$|\Z)"
-    r"|(?<![\\`])(`+)[^`\n]+\3(?!`)",
+    r"|(?<![\\`])(`+)[^`\n|]+\3(?!`)",
     re.M,
 )
 MAX_SKILL_COMMENT_CHARS = 12000
@@ -466,6 +467,8 @@ def visible(text: str) -> str:
 
 
 def escape_html_outside_code(text: str) -> str:
+    # Markdown reads a lone CR as a line end too, so code is found on normalised lines.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     parts: List[str] = []
     last = 0
     for code in MARKDOWN_CODE_RE.finditer(text):
