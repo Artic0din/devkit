@@ -143,8 +143,8 @@ A close, a reopen, a changed decision, category, or `needs-triage` label, anothe
    The file is built here, never drafted by the model: a new concept gets a heading, the decision, the reason, and a `## Prior requests` list with this issue; an existing file is read from the default branch and gains one `- #<issue>: <title>` line under its last `## Prior requests` heading, with everything else kept.
    An issue the default branch already lists opens no PR.
    The branch is keyed to the issue, so a later investigation that names the concept differently reuses the same PR.
-   An open PR is reused with any edits a person made, and gains this issue's line if it lacks it; a merged one is reused as it is.
-   The PR is read again after that commit's issue check, the last read before it, so one a person closed meanwhile gets no commit.
+   An open or merged PR is reused as it is, and triage never commits to it.
+   This issue's own run listed the issue before opening the PR, so an open PR whose record no longer lists it was edited by a person: the triage fails, keeps `needs-triage`, and writes nothing.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
    A branch that never got a PR is an interrupted run's, and is reused, gaining the record only if it lacks it, while its one change from the default branch is this record in commits this script made.
    Anything else on it fails the triage with `needs-triage` kept, and the branch is never rewritten.

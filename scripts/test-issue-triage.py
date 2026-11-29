@@ -1366,13 +1366,29 @@ class SkillFormatTests(unittest.TestCase):
                       ", proposed in https://github.com/o/r/pull/50.", gh.comments(1)[0]["body"])
         self.assertEqual(gh.issues[1]["state"], "closed")
 
-    def test_reused_pull_request_keeps_a_persons_edits_and_lists_the_issue(self) -> None:
+    def test_a_person_who_removed_the_issue_from_the_record_pull_request_stops_triage(self) -> None:
+        # Review 7: this issue's run opened the pull request listing #1, so a record without #1 is a person's edit.
         gh = self.first_run_opens_the_pull_request_but_fails()
         edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
         gh.branches[OOS_BRANCH][OOS_PATH] = edited
+        writes_before = len(gh.writes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1)
+        self.assertIn("no longer lists #1; a person edited it", out.getvalue())
+        self.assertEqual(gh.writes[writes_before:], [])
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
+        self.assertEqual(gh.issues[1]["state"], "open")
+        self.assertEqual(gh.comments(1), [])
+
+    def test_reused_pull_request_keeps_a_persons_edits_that_still_list_the_issue(self) -> None:
+        gh = self.first_run_opens_the_pull_request_but_fails()
+        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #1: Dark mode\n- #9: other\n"
+        gh.branches[OOS_BRANCH][OOS_PATH] = edited
+        writes_before = len(gh.writes)
         self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 0)
-        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited + "- #1: Dark mode\n")
-        self.assertEqual(gh.commit_messages[-1], f"docs(out-of-scope): add #1 to {OOS_PATH}")
+        self.assertFalse([w for w in gh.writes[writes_before:] if w.startswith(("pull ", "branch ", "put "))])
+        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
         self.assertEqual(len(gh.pulls), 1)
 
     def test_merged_pull_request_is_reused_without_branch_writes(self) -> None:
@@ -1999,25 +2015,6 @@ class CheckedWriteTests(unittest.TestCase):
         self.assertEqual(gh.writes, [f"branch {OOS_BRANCH} from sha-main"])
         self.assertEqual((gh.pulls, gh.branches[OOS_BRANCH]), ([], {}))
 
-    def test_a_record_pull_request_closed_before_its_update_gets_no_commit(self) -> None:
-        gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
-        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
-        gh.branches[OOS_BRANCH][OOS_PATH] = edited
-        real = gh.file_on_branch
-
-        def read_then_close(path: str, branch: str) -> Optional[tuple]:
-            found = real(path, branch)
-            gh.pulls[0]["state"] = "closed"
-            return found
-
-        gh.file_on_branch = read_then_close  # type: ignore[method-assign]
-        writes_before = len(gh.writes)
-        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
-        self.assertEqual(out, "::error::Triage of #1 failed: the out-of-scope pull request https://github.com/o/r/pull/50"
-                              " was closed without merging, so a person rejected the record; triage this issue by hand\n")
-        self.assertEqual(gh.writes[writes_before:], [])
-        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
-
     def test_a_decision_during_failure_cleanup_stops_it(self) -> None:
         # Only the playbook reaches this cleanup: the skill format stops at the applying marker instead.
         gh = FakeGitHub()
@@ -2170,11 +2167,6 @@ class CheckedWriteTests(unittest.TestCase):
             return str(error)
 
     def test_each_path_stops_at_a_change_before_any_of_its_writes(self) -> None:
-        def reused_pull() -> FakeGitHub:
-            gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
-            gh.branches[OOS_BRANCH][OOS_PATH] = "# Dark Mode\n\n## Prior requests\n\n- #9: other\n"
-            return gh
-
         def leftover_branch() -> FakeGitHub:
             gh = skill_issue()
             real = gh.create_pull
@@ -2201,7 +2193,6 @@ class CheckedWriteTests(unittest.TestCase):
         paths: Dict[str, tuple] = {
             "apply": (lambda: skill_issue(["needs-triage", "enhancement"]), self.applied(skill_result()), "enhancement"),
             "apply with a new record": (skill_issue, self.applied(rejected_enhancement()), "bug"),
-            "record pull request update": (reused_pull, self.applied(rejected_enhancement()), "bug"),
             "record branch reuse": (leftover_branch, self.applied(rejected_enhancement()), "bug"),
             "failure comment": (lambda: skill_issue([]), self.applied("not json", comment_on_failure=True), "bug"),
             "label rollback": (missing_state_label, self.applied(skill_result()), "enhancement"),
@@ -2271,31 +2262,6 @@ class AttemptRecordTests(unittest.TestCase):
                 out = self.quiet(lambda: self.assertEqual(triage.main(["apply", *self.COMMAND]), 0))
         self.assertEqual(out, "#1 had its triage labels changed during this run (none); leaving it alone.\n")
         self.assertEqual(([c["body"] for c in gh.comments(1)], gh.issues[1]["state"]), (["More detail."], "open"))
-
-    def test_a_record_pull_request_closed_after_its_last_read_gets_no_commit(self) -> None:
-        gh = SkillFormatTests.first_run_opens_the_pull_request_but_fails(self)  # type: ignore[arg-type]
-        edited = "# Dark Mode\n\nReworded by a maintainer.\n\n## Prior requests\n\n- #9: other\n"
-        gh.branches[OOS_BRANCH][OOS_PATH] = edited
-        read_pull = [False]
-        real_find, real_issue = gh.find_pull, gh.issue
-
-        def find(branch: str) -> Optional[Dict[str, Any]]:
-            read_pull[0] = True
-            return real_find(branch)
-
-        def issue_then_close(number: int) -> Dict[str, Any]:
-            # The first issue read after a pull request read: the write's own check.
-            if read_pull[0]:
-                gh.pulls[0]["state"] = "closed"
-            return real_issue(number)
-
-        gh.find_pull, gh.issue = find, issue_then_close  # type: ignore[method-assign]
-        writes_before = len(gh.writes)
-        out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, rejected_enhancement()), 1))
-        self.assertEqual(out, "::error::Triage of #1 failed: the out-of-scope pull request https://github.com/o/r/pull/50"
-                              " was closed without merging, so a person rejected the record; triage this issue by hand\n")
-        self.assertEqual(gh.writes[writes_before:], [])
-        self.assertEqual(gh.branches[OOS_BRANCH][OOS_PATH], edited)
 
     def test_validate_prints_the_result_checked_and_redacted_for_apply(self) -> None:
         token = "ghp_" + "a" * 36
