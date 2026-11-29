@@ -117,13 +117,16 @@ The model returns plain fields that mirror the skill's templates, and the script
 | `wontfix` | For `wontfix`: `reason` (`already-implemented`, `rejected-bug` with category `bug`, or `rejected-enhancement` with category `enhancement`), `explanation`, `implemented_in` (`already-implemented` only), and `record` (`rejected-enhancement` only: `concept`, `title`, `decision`, `reason`); otherwise `null` |
 
 `apply` checks the result against that same schema, including unknown fields, plus the per-state rules, and fails with a message that names the field and never echoes its value.
-Every string then goes through one publication escaper that ignores context.
-Backslash escapes and character references are decoded and invisible characters removed, so secrets are redacted in the text as GitHub renders it.
+Every string then goes through one publication escaper that ignores context, so each field renders as plain text.
+Backslash escapes and character references are decoded and invisible characters removed, and that text is redacted; quotes or emphasis around a key, as in `**Password**: x`, still mark it as a credential.
 The skill's AI disclaimer is dropped, whitespace joined to one line, and `!` before `[` removed so no image loads.
-Every `\` and `&` is escaped so the text renders as redacted, every `<` escaped so no HTML or marker survives, and every `@` broken so nobody is pinged.
-A field that starts a line or a list item also has a leading block marker escaped with a backslash, so a heading, list, quote, table row, fence, rule, setext underline, or link definition stays plain text.
-Inside inline code an escaped character then shows as its escape, such as `&lt;`, which is accepted.
-Text that is empty once published is refused, and an interface name may not contain a backtick, written plainly or as a reference, since the script sets names in code spans.
+Every `&` and `<` is written as a character reference, so no HTML or marker survives, and every `@` is broken, so nobody is pinged.
+Every other character GFM or GitHub's math reads inline (`` \ ` * _ ~ [ ] ( ) ! # | > $ ``), and the `:` of `://`, is escaped with a backslash.
+So no emphasis, link, code span, or math can hide part of a field or join a secret's pieces, and the field renders as the text that was redacted.
+URLs show in full but are not links; a bare `www.` URL that contains one of those characters still links and shows its backslash.
+A field that starts a line or a list item also has a leading `-`, `+`, rule, setext underline, or ordered-list delimiter escaped, so it stays a paragraph.
+Interface names sit in code spans, where nothing renders, so they get only the reference, `@`, and `\` escapes, and show those as written, such as `&lt;`, which is accepted.
+Text that is empty once published is refused, and an interface name may not contain a backtick, written plainly or as a reference.
 The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that name the reporter without pinging them, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
 
 `gate --expect-out <file>` writes the issue as the gate left it: its decision, `needs-triage`, and category labels, its triage comment's id and status, its reopen count, and the newest comment id.

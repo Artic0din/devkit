@@ -79,10 +79,12 @@ INVISIBLE_RE = re.compile("[\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\
 REFERENCE_RE = re.compile(r"\\([!-/:-@\[-`{-~])|&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});")
 # A pull request body closes an issue on merge when a keyword precedes a reference, so the keyword is broken.
 CLOSING_KEYWORD_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b")
-# What opens a block at the start of a line: a heading, list item, quote, table row, code or math fence,
-# thematic break, setext underline, or link reference or footnote definition. HTML cannot: "<" is escaped.
-BLOCK_START_RE = re.compile(r"#{1,6}(?:[ \t]|$)|[-+*](?:[ \t]|$)|[>|]|`{3}|~{3}|\$\$|(?:[-*_][ \t]*){3,}$|=+[ \t]*$"
-                            r"|\[[^\]]*\]:")
+# Every character GFM, or GitHub's math, reads inline, besides "\\", "&", and "<", which publish_code escapes, and
+# the ":" of "://", since an autolinked URL would show the escapes after it.
+INLINE_MARKUP_RE = re.compile(r"[`*_~\[\]()!#|>$]|:(?=//)")
+# What still opens a block at the start of a line once INLINE_MARKUP_RE's characters are escaped: a list item,
+# a thematic break, or a setext underline.
+BLOCK_START_RE = re.compile(r"[-+](?:[ \t]|$)|(?:-[ \t]*){3,}$|=+[ \t]*$")
 # An ordered list item; its delimiter is the character escaped.
 ORDERED_ITEM_RE = re.compile(r"(\d{1,9})[.)](?:[ \t]|$)")
 
@@ -196,7 +198,8 @@ REDACTIONS: Sequence[Tuple[str, str]] = (
      r"\1[REDACTED]"),
     (r"(?i)((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED]@"),
     # Leading lookbehinds start a match only at the beginning of a run, keeping long pasted text linear.
-    (r"""(?i)((?<![\w-])["']?[\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\r\n]+)""",
+    # Quotes or Markdown emphasis around the key, as in **Password**: x, still mark an assignment.
+    (r"""(?i)((?<![\w-])["']?[\w-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)["'*_~`]*\s*[:=]\s*)("[^"]*"|'[^']*'|[^\r\n]+)""",
      r"\1[REDACTED]"),
     (r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]"),
     (r"/(?:Users|home)/[^/\s]+", "~"),
@@ -731,13 +734,22 @@ def rendered(text: str) -> str:
 
 
 def publish(text: str) -> str:
-    """Make model text inert in any Markdown position: one paragraph with no HTML, image, ping, or secret.
+    """Make model text plain text: outside code it renders as the text redaction saw, bar a bare www. URL's link.
 
-    Context-free on purpose, so no surrounding construct can switch a rule off: the text is redacted as it
-    renders; every "\\" and "&" is escaped, so it renders as redacted; every "<" is escaped, so no tag,
-    comment, or marker survives; every "@" is broken, so nobody is pinged; no "!" is left before "[", so no
-    image loads; and whitespace collapses to one line, so the text opens no block of its own.
-    Inside inline code an escaped character then shows as its escape, which is the accepted cost.
+    Context-free on purpose, so no surrounding construct can switch a rule off: on top of publish_code, every
+    character GFM reads inline is escaped, so no emphasis, link, code span, or math can hide part of the text or
+    join a secret's pieces into one. A field that starts a line still goes through line_safe.
+    """
+    return INLINE_MARKUP_RE.sub(r"\\\g<0>", publish_code(text))
+
+
+def publish_code(text: str) -> str:
+    """Make model text inert in a code span, where nothing else renders: one line with no HTML, image, or ping.
+
+    The text is redacted as it renders; every "\\" and "&" is escaped, so it renders as redacted outside code;
+    every "<" is escaped, so no tag, comment, or marker survives; every "@" is broken, so nobody is pinged; no "!"
+    is left before "[", so no image loads; and whitespace collapses to one line.
+    Inside the code span an escaped character then shows as its escape, which is the accepted cost.
     """
     # Redacted before lines are joined, so patterns that stop at a line end still do.
     text = " ".join(DISCLAIMER_RE.sub(" ", rendered(text)).split())
@@ -995,7 +1007,7 @@ def check_skill_rules(result: Dict[str, Any]) -> None:
                                  f" when wontfix.reason is {wontfix['reason']}")
     named = (result["brief"] or {}).get("key_interfaces", []) + ((result["wontfix"] or {}).get("implemented_in") or [])
     # The name is set in a code span, which a backtick, written plainly or as a reference, would end early.
-    if any("`" in publish(item["name"]) for item in named):
+    if any("`" in publish_code(item["name"]) for item in named):
         raise ValueError("interface names must not contain a backtick")
     record = (result["wontfix"] or {}).get("record")
     # The slug is published unredacted in the path, title, and commit, so one shaped like a secret is refused.
@@ -1003,18 +1015,21 @@ def check_skill_rules(result: Dict[str, Any]) -> None:
         raise ValueError("wontfix.record.concept would be redacted; name the concept in plain words")
 
 
-def publish_fields(value: Any, path: str, escape: Callable[[str], str] = publish) -> Any:
-    """Every string in the result through the one publication escaper; enums and slugs pass through unchanged."""
+def publish_fields(value: Any, path: str, escape: Callable[[str], str] = publish,
+                   code: Callable[[str], str] = publish_code) -> Any:
+    """Every string in the result through the publication escaper, and interface names, which the comment sets in
+    code spans, through `code`; enums and slugs pass through unchanged."""
     if isinstance(value, str):
         published = escape(value)
         if not published:
             raise ValueError(f"{path} is empty once published")
         return published
     if isinstance(value, list):
-        return [publish_fields(item, f"{path}[{index}]", escape) for index, item in enumerate(value)]
+        return [publish_fields(item, f"{path}[{index}]", escape, code) for index, item in enumerate(value)]
     if isinstance(value, dict):
         prefix = "" if path == "the triage result" else path + "."
-        return {key: publish_fields(item, prefix + key, escape) for key, item in value.items()}
+        return {key: publish_fields(item, prefix + key, code if key == "name" else escape, code)
+                for key, item in value.items()}
     return value
 
 
@@ -1505,7 +1520,7 @@ def stored_result(spec: TriageFormat, raw: str, gh: GitHub, number: int) -> str:
     Checked again in that form, so apply accepts exactly what is kept, and raw model text is never kept.
     """
     spec.validate(raw, gh, number)
-    stored = json.dumps(publish_fields(json.loads(raw), "the triage result", rendered))
+    stored = json.dumps(publish_fields(json.loads(raw), "the triage result", rendered, rendered))
     spec.validate(stored, gh, number)
     return stored
 
