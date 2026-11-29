@@ -16,8 +16,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 OUTCOMES = ("needs-info", "ready-for-agent", "ready-for-human", "duplicate", "wontfix")
 _OUTCOME_PATTERN = "|".join(re.escape(outcome) for outcome in OUTCOMES)
@@ -62,16 +61,15 @@ MAX_SKILL_COMMENT_CHARS = 12000
 MAX_OUT_OF_SCOPE_CHARS = 20000
 
 
-@dataclass(frozen=True)
-class SkillState:
+# NamedTuple, not dataclass: Python 3.9 dataclasses fail in a module loaded outside sys.modules.
+class SkillState(NamedTuple):
     """A state the skill can end in: the wontfix reasons it takes, and whether it closes the issue."""
 
     reasons: Tuple[str, ...]
     closes: bool
 
 
-@dataclass(frozen=True)
-class WontfixReason:
+class WontfixReason(NamedTuple):
     """Why a wontfix closes: the category it rejects (None for either), and whether it is recorded."""
 
     category: Optional[str]
@@ -819,8 +817,7 @@ def apply(
     return 0
 
 
-@dataclass(frozen=True)
-class TriageFormat:
+class TriageFormat(NamedTuple):
     """What differs between result formats; gating, markers, retries, and redaction are shared."""
 
     schema: Dict[str, Any]

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -21,6 +22,7 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location("issue_triage", Path(__file__).with_name("issue-triage.py"))
 assert SPEC and SPEC.loader
 triage = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = triage
 SPEC.loader.exec_module(triage)
 
 LABELS = triage.label_map({})
