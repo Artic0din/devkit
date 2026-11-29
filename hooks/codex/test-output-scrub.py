@@ -395,9 +395,10 @@ def test_escaped_and_spaced_names_and_call_tails() -> None:
         result = json.loads(output)
         assert result["decision"] == "block" and "example-value" not in output, text
         assert "bob" in result["reason"], f"sibling hidden: {text!r}"
-    # A quoted name never swallows an assignment inside it.
-    output = run_hook('{"note password=example-value": 1}')
-    assert json.loads(output)["decision"] == "block" and "example-value" not in output, output
+    # A quoted name never swallows an assignment inside it, and a plain name before == still ends a value.
+    for text in ('{"note password=example-value": 1}', "password:\nprod==api_key: example-value\n"):
+        output = run_hook(text)
+        assert output and json.loads(output)["decision"] == "block" and "example-value" not in output, text
     for source in ('{"user name": "bob", "file path": "/tmp/x"}', "it's the user's choice: fine", "token = getToken()",
                    "token = getToken()  \nuser=bob", "{token: getToken(), user: bob}", "token = getToken()\r\n",
                    '{"\\\\u0074oken": "public"}', '"private key":\n"display name": "Bob"\n'):
