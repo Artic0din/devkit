@@ -80,6 +80,8 @@ const LIMITS = {
   maxGraphqlPages: 20,
   // gh paginates up to this many; the scanner filters seen, pre-enrollment and PR-covered issues afterwards.
   maxReadyIssuesScanned: 1000,
+  // The duplicate-PR guard must see every open PR, or it could start a second implementation.
+  maxOpenPrsScanned: 1000,
 } as const;
 
 interface RepoConfig {
@@ -210,14 +212,20 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
     if (preferredHost !== null && (typeof preferredHost !== "string" || !hosts[preferredHost])) {
       invalidConfig(`${where}.preferredHost`, "must be null or a configured host key");
     }
+    const expectsCiChecks = readBoolean(r, "expectsCiChecks", where);
+    const requiredCiChecks = readStringList(r, "requiredCiChecks", where);
+    // Without named jobs, any successful review-bot check would satisfy CI.
+    if (expectsCiChecks && requiredCiChecks.length === 0) {
+      invalidConfig(`${where}.requiredCiChecks`, "must name at least one job when expectsCiChecks is true");
+    }
     repos[repo] = {
       repo,
       shortName: readString(r, "shortName", where),
       localPath,
       baseBranch: readString(r, "baseBranch", where),
       isFork: readBoolean(r, "isFork", where),
-      expectsCiChecks: readBoolean(r, "expectsCiChecks", where),
-      requiredCiChecks: readStringList(r, "requiredCiChecks", where),
+      expectsCiChecks,
+      requiredCiChecks,
       drainBacklog: readBoolean(r, "drainBacklog", where),
       dailyCap,
       preferredHost,
@@ -292,6 +300,7 @@ const PreflightResultSchema = Schema.Struct({
   ok: Schema.Boolean,
   reason: Schema.String,
   issueStillOpen: Schema.Boolean,
+  readyLabelPresent: Schema.Boolean,
   existingOpenPrUrl: Schema.NullOr(Schema.String),
 });
 
@@ -694,6 +703,12 @@ const KNOWN_BOT_LOGINS = new Set([
   "seer-by-sentry",
 ]);
 
+const READY_LABEL = "ready-for-agent";
+
+export function hasReadyLabel(labels: readonly string[]): boolean {
+  return labels.some((label) => label.toLowerCase() === READY_LABEL);
+}
+
 export function isBotLogin(login: string | null | undefined): boolean {
   if (!login) return false;
   const normalized = login.trim().toLowerCase();
@@ -710,12 +725,14 @@ export function detectHumanIntervention(input: {
     readonly state: string;
     readonly body: string;
     readonly updatedAt?: string | null;
+    readonly editedAt?: string | null;
   }[];
   readonly issueComments: readonly {
     readonly id: string;
     readonly authorLogin: string | null;
     readonly body: string;
     readonly updatedAt?: string | null;
+    readonly editedAt?: string | null;
   }[];
   readonly reviewThreads: readonly {
     readonly id: string;
@@ -726,17 +743,21 @@ export function detectHumanIntervention(input: {
       readonly authorLogin: string | null;
       readonly body?: string;
       readonly updatedAt?: string | null;
+      readonly editedAt?: string | null;
     }[];
   }[];
   readonly workflowCommentIds: readonly string[];
 }): { intervened: boolean; reasons: string[]; activityFingerprint: string } {
   const knownIds = new Set(input.workflowCommentIds);
+  // The workflow never edits what it posts, so an edited workflow comment is the owner speaking.
+  const isUneditedWorkflowComment = (c: { readonly id: string; readonly editedAt?: string | null }) =>
+    knownIds.has(c.id) && !c.editedAt;
   const reasons: string[] = [];
   const humanEventTokens: string[] = [];
 
   for (const rev of input.reviews) {
     if (!rev.authorLogin || isBotLogin(rev.authorLogin)) continue;
-    if (knownIds.has(rev.id)) continue;
+    if (isUneditedWorkflowComment(rev)) continue;
     if (rev.state === "PENDING") continue;
     if (rev.state === "CHANGES_REQUESTED" || rev.state === "COMMENTED" || rev.state === "APPROVED") {
       if (rev.body.trim().length > 0 || rev.state !== "COMMENTED") {
@@ -750,7 +771,7 @@ export function detectHumanIntervention(input: {
 
   for (const comment of input.issueComments) {
     if (!comment.authorLogin || isBotLogin(comment.authorLogin)) continue;
-    if (knownIds.has(comment.id)) continue;
+    if (isUneditedWorkflowComment(comment)) continue;
     reasons.push(`human PR comment by @${comment.authorLogin}`);
     humanEventTokens.push(
       `ic:${comment.id}:${comment.updatedAt ?? ""}:${sha256Short(comment.body)}`
@@ -760,7 +781,7 @@ export function detectHumanIntervention(input: {
   for (const thread of input.reviewThreads) {
     for (const c of thread.comments) {
       if (!c.authorLogin || isBotLogin(c.authorLogin)) continue;
-      if (knownIds.has(c.id)) continue;
+      if (isUneditedWorkflowComment(c)) continue;
       const role = c.id === thread.rootCommentId ? "started thread" : "replied in thread";
       reasons.push(`human ${role} by @${c.authorLogin}`);
       humanEventTokens.push(
@@ -1013,7 +1034,7 @@ function findOpenPrForIssue(repo: string, issueNumber: number): string | null {
     "--state",
     "open",
     "--limit",
-    "50",
+    String(LIMITS.maxOpenPrsScanned),
     "--json",
     "number,url,body,headRefName,closingIssuesReferences",
   ]);
@@ -1153,11 +1174,11 @@ function inspectPullRequest(
           mergeStateStatus
           labels(first: 50) { nodes { name } pageInfo { hasNextPage } }
           reviews(first: 100, after: $reviewsCursor) {
-            nodes { id state body updatedAt author { login } }
+            nodes { id state body updatedAt lastEditedAt author { login } }
             pageInfo { hasNextPage endCursor }
           }
           comments(first: 100, after: $commentsCursor) {
-            nodes { id body updatedAt author { login } }
+            nodes { id body updatedAt lastEditedAt author { login } }
             pageInfo { hasNextPage endCursor }
           }
           reviewThreads(first: 100, after: $threadsCursor) {
@@ -1167,7 +1188,7 @@ function inspectPullRequest(
               path
               line
               comments(first: 100) {
-                nodes { id body url updatedAt author { login } }
+                nodes { id body url updatedAt lastEditedAt author { login } }
                 pageInfo { hasNextPage }
               }
             }
@@ -1183,12 +1204,14 @@ function inspectPullRequest(
     state: string;
     body: string;
     updatedAt: string | null;
+    lastEditedAt: string | null;
     author: { login: string } | null;
   }
   interface GqlCommentNode {
     id: string;
     body: string;
     updatedAt: string | null;
+    lastEditedAt: string | null;
     author: { login: string } | null;
   }
   interface GqlThreadNode {
@@ -1202,6 +1225,7 @@ function inspectPullRequest(
         body: string;
         url: string | null;
         updatedAt: string | null;
+        lastEditedAt: string | null;
         author: { login: string } | null;
       }>;
       pageInfo: { hasNextPage: boolean };
@@ -1540,6 +1564,7 @@ function inspectPullRequest(
         authorLogin: c.author?.login ?? null,
         body: c.body ?? "",
         updatedAt: c.updatedAt ?? null,
+        editedAt: c.lastEditedAt ?? null,
       })),
     };
   });
@@ -1551,12 +1576,14 @@ function inspectPullRequest(
       state: r.state,
       body: r.body ?? "",
       updatedAt: r.updatedAt ?? null,
+      editedAt: r.lastEditedAt ?? null,
     })),
     issueComments: allComments.map((c) => ({
       id: c.id,
       authorLogin: c.author?.login ?? null,
       body: c.body ?? "",
       updatedAt: c.updatedAt ?? null,
+      editedAt: c.lastEditedAt ?? null,
     })),
     reviewThreads: threads,
     workflowCommentIds,
@@ -2056,6 +2083,19 @@ function buildOpenPrBrief(
   ].join("\n");
 }
 
+export type QuotaFallbackVerdict = "covered" | "local_failure" | "blocked";
+
+export function classifyQuotaFallback(
+  fallback:
+    | { readonly outcome: "done"; readonly value: { readonly passed: boolean; readonly headSha: string } }
+    | { readonly outcome: "failed" },
+  headSha: string
+): QuotaFallbackVerdict {
+  // A timeout or a run against another commit says nothing about this head's code.
+  if (fallback.outcome !== "done" || fallback.value.headSha !== headSha) return "blocked";
+  return fallback.value.passed ? "covered" : "local_failure";
+}
+
 function buildQuotaFallbackBrief(
   repo: RepoConfig,
   prUrl: string,
@@ -2070,7 +2110,7 @@ function buildQuotaFallbackBrief(
     `Under standing DevKit GitHub Actions quota-fallback authorization:`,
     `1. Confirm this worktree HEAD matches \`${headSha}\` (do NOT modify code or push).`,
     `2. Inspect the affected workflow files under \`.github/workflows/\` at commit \`${headSha}\` to verify every command required for the blocked check run(s).`,
-    `3. Run the exact equivalent validation commands in a clean environment without exposing host secrets (prefer \`~/Metisary/Enviroment/config/scripts/agent-job run -- ...\` if present; otherwise clean env):`,
+    `3. Run the exact equivalent validation commands in this worktree, the same way the pre-PR local checks ran, without printing secrets or tokens:`,
     ...repo.localChecks.map((cmd) => `   - \`${cmd}\``),
     `4. Only include a check key (\`${quotaChecks.map((c) => c.key).join("`, `")}\`) in \`coveredChecks\` if its equivalent commands actually ran and passed on \`${headSha}\`.`,
     `5. If every blocked check run is covered and passed, post ONE concise plain-English PR comment on \`${repo.repo}#${prNumber}\` via \`gh api repos/${repo.repo}/issues/${prNumber}/comments -X POST\` recording:`,
@@ -2230,7 +2270,7 @@ const readyForAgentWorker = workflow(
     if (issue.state.toUpperCase() !== "OPEN") {
       return yield* skip(`Issue #${issue.number} is ${issue.state}, not OPEN.`);
     }
-    if (!payload.manual && !issue.labels.some((l) => l.toLowerCase() === "ready-for-agent")) {
+    if (!payload.manual && !hasReadyLabel(issue.labels)) {
       return yield* skip(`Issue #${issue.number} no longer carries ready-for-agent.`);
     }
     if (issue.existingOpenPrUrl) {
@@ -2359,6 +2399,7 @@ const readyForAgentWorker = workflow(
                     ok: true,
                     reason: hostCheck.reason,
                     issueStillOpen: freshIssue.state.toUpperCase() === "OPEN",
+                    readyLabelPresent: hasReadyLabel(freshIssue.labels),
                     existingOpenPrUrl: freshIssue.existingOpenPrUrl,
                   };
                 })
@@ -2366,6 +2407,10 @@ const readyForAgentWorker = workflow(
 
               if (!preflight.issueStillOpen) {
                 return yield* skip(`Issue #${issue.number} closed before implementation started.`);
+              }
+              // The run may have waited for a host; the owner can withdraw the opt-in meanwhile.
+              if (!payload.manual && !preflight.readyLabelPresent) {
+                return yield* skip(`Issue #${issue.number} lost the ${READY_LABEL} label before implementation started.`);
               }
               if (preflight.existingOpenPrUrl) {
                 return yield* skip(`Open PR appeared before start: ${preflight.existingOpenPrUrl}`);
@@ -2628,6 +2673,8 @@ const readyForAgentWorker = workflow(
               let maxCycles: number = LIMITS.maxBabysitCycles;
 
               for (let cycle = 1; cycle <= maxCycles; cycle++) {
+                // Local fallback failures from this cycle, handed to the fix agent as its evidence.
+                let quotaFailureFindings = "";
                 yield* sleep(`ci-start-${cycle}`, LIMITS.ciStartWait);
 
                 // Wait for CI checks to settle.
@@ -2855,11 +2902,8 @@ const readyForAgentWorker = workflow(
                       snapshot.checksQuotaBlocked
                     ),
                   });
-                  if (
-                    fallback.outcome === "done" &&
-                    fallback.value.passed &&
-                    fallback.value.headSha === snapshot.headRefOid
-                  ) {
+                  const fallbackVerdict = classifyQuotaFallback(fallback, snapshot.headRefOid);
+                  if (fallbackVerdict === "covered" && fallback.outcome === "done") {
                     if (fallback.value.commentId) {
                       workflowCommentIds.push(fallback.value.commentId);
                     }
@@ -2871,8 +2915,32 @@ const readyForAgentWorker = workflow(
                     ];
                     quotaVerifiedBySha.set(snapshot.headRefOid, mergedKeys);
                     decision = classifyCurrent();
-                  } else {
+                  } else if (fallbackVerdict === "local_failure" && fallback.outcome === "done") {
+                    quotaFailureFindings = `LOCAL QUOTA-FALLBACK VALIDATION FAILED on ${snapshot.headRefOid}:\n${fallback.value.summary}`;
                     decision = "needs_fix";
+                  } else {
+                    const blockedReason =
+                      fallback.outcome === "failed"
+                        ? fallback.reason
+                        : `validated ${fallback.value.headSha}, but the head is ${snapshot.headRefOid}`;
+                    const fallbackAsk = yield* ask(`quota-fallback-blocked-${cycle}`, {
+                      kind: "worker-blocked",
+                      title: `Local quota validation could not finish on ${repoConfig.shortName} PR #${pr.prNumber}`,
+                      choices: ["retry", "leave-for-human"],
+                      timeout: LIMITS.askTimeout,
+                      data: { prUrl: pr.prUrl, headSha: snapshot.headRefOid, reason: blockedReason },
+                    });
+                    if (
+                      Option.isSome(fallbackAsk) &&
+                      fallbackAsk.value.choice === "retry" &&
+                      maxCycles < LIMITS.maxBabysitCycles + 2
+                    ) {
+                      maxCycles++;
+                      continue;
+                    }
+                    return yield* stop(
+                      `Local quota validation could not finish on PR #${pr.prNumber}: ${blockedReason}`
+                    );
                   }
                 }
 
@@ -2995,7 +3063,14 @@ const readyForAgentWorker = workflow(
                       thread: implThread,
                       timeout: LIMITS.babysitFixTimeout,
                       returns: BabysitFixResultSchema,
-                      brief: buildBabysitFixBrief(repoConfig, pr.prNumber, pr.prUrl, snapshot, cycle),
+                      brief: buildBabysitFixBrief(
+                        repoConfig,
+                        pr.prNumber,
+                        pr.prUrl,
+                        snapshot,
+                        cycle,
+                        quotaFailureFindings
+                      ),
                     });
                     if (fix.outcome === "done") {
                       workflowCommentIds.push(...fix.value.postedCommentIds);
@@ -3046,7 +3121,14 @@ const readyForAgentWorker = workflow(
                       thread: implThread,
                       timeout: LIMITS.babysitFixTimeout,
                       returns: BabysitFixResultSchema,
-                      brief: buildBabysitFixBrief(repoConfig, pr.prNumber, pr.prUrl, snapshot, cycle),
+                      brief: buildBabysitFixBrief(
+                        repoConfig,
+                        pr.prNumber,
+                        pr.prUrl,
+                        snapshot,
+                        cycle,
+                        quotaFailureFindings
+                      ),
                     });
                     if (retryFix.outcome === "done") {
                       workflowCommentIds.push(...retryFix.value.postedCommentIds);

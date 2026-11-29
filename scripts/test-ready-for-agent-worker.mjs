@@ -246,6 +246,34 @@ test("detectHumanIntervention catches edited human comments and unrecorded repli
   });
   assert.equal(humanReplyV2.intervened, true);
   assert.notEqual(humanReplyV1.activityFingerprint, humanReplyV2.activityFingerprint);
+
+  // The workflow never edits its own comments, so an edited one means the owner changed it.
+  for (const where of ["issueComment", "threadReply"]) {
+    const editedAt = "2026-11-29T09:00:00Z";
+    const edited = mod.detectHumanIntervention({
+      reviews: [],
+      issueComments:
+        where === "issueComment"
+          ? [{ id: "c-wf", authorLogin: "Example-Owner", body: "Do not merge", editedAt }]
+          : [],
+      reviewThreads:
+        where === "threadReply"
+          ? [
+              {
+                id: "t-bot",
+                rootAuthorLogin: "sourcery-ai",
+                rootCommentId: "rc-1",
+                comments: [
+                  { id: "rc-1", authorLogin: "sourcery-ai", body: "nit" },
+                  { id: "rc-wf-reply", authorLogin: "Example-Owner", body: "Do not merge", editedAt },
+                ],
+              },
+            ]
+          : [],
+      workflowCommentIds: ["c-wf", "rc-wf-reply"],
+    });
+    assert.equal(edited.intervened, true, where);
+  }
 });
 
 test("classifyPrAction enforces per-suite check keys, UNSTABLE+quota coverage, UNKNOWN/BLOCKED handling, and expected CI", () => {
@@ -440,6 +468,11 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
   bad((c) => (c.repos[0].dailyCap = 0), /repos\[0\]\.dailyCap must be a positive integer/);
   bad((c) => (c.repos[0].requiredCiChecks = "test"), /repos\[0\]\.requiredCiChecks must be an array/);
   bad((c) => (c.repos[0].isFork = "no"), /repos\[0\]\.isFork must be true or false/);
+  // Without named jobs, any successful review-bot check would satisfy CI.
+  bad((c) => (c.repos[0].requiredCiChecks = []), /repos\[0\]\.requiredCiChecks must name at least one job when expectsCiChecks is true/);
+  assert.doesNotThrow(() =>
+    mod.parseWorkerConfig({ ...raw, repos: [{ ...raw.repos[0], expectsCiChecks: false, requiredCiChecks: [] }] })
+  );
   bad(
     (c) => c.hosts.push({ key: "c", label: "C", environmentId: "ENV-A", sshAlias: "c" }),
     /hosts\[2\]\.environmentId duplicates another host's environment "ENV-A"/
@@ -455,6 +488,23 @@ test("parseWorkerConfig builds hosts in order, expands ~ paths, and joins guidan
   assert.doesNotThrow(() =>
     mod.parseWorkerConfig({ ...raw, repos: [{ ...raw.repos[0], localPath: "~/My Projects/example" }] })
   );
+});
+
+test("classifyQuotaFallback separates covered runs, real local failures and validation blockers", () => {
+  const head = "abc123";
+  const done = (value) => ({ outcome: "done", value: { headSha: head, coveredChecks: [], summary: "", ...value } });
+  assert.equal(mod.classifyQuotaFallback(done({ passed: true }), head), "covered");
+  assert.equal(mod.classifyQuotaFallback(done({ passed: false, summary: "pytest: 2 failed" }), head), "local_failure");
+  // An agent timeout or a validation of another commit proves nothing about the code.
+  assert.equal(mod.classifyQuotaFallback({ outcome: "failed", reason: "timed out" }, head), "blocked");
+  assert.equal(mod.classifyQuotaFallback(done({ passed: true, headSha: "old999" }), head), "blocked");
+  assert.equal(mod.classifyQuotaFallback(done({ passed: false, headSha: "old999" }), head), "blocked");
+});
+
+test("hasReadyLabel matches the opt-in label case-insensitively", () => {
+  assert.equal(mod.hasReadyLabel(["bug", "Ready-For-Agent"]), true);
+  assert.equal(mod.hasReadyLabel(["bug"]), false);
+  assert.equal(mod.hasReadyLabel([]), false);
 });
 
 if (failures > 0) {
