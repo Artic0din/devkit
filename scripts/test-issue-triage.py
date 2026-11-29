@@ -1051,7 +1051,7 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.labels_of(1), sorted(["bug", state]))
                 comments = gh.comments(1)
                 self.assertEqual(len(comments), 1)
-                self.assertEqual(comments[0]["body"], f"<!-- agent-triage status=done outcome={state} -->\n{BRIEF}")
+                self.assertEqual(comments[0]["body"], f"<!-- agent-triage format=skill status=done outcome={state} -->\n{BRIEF}")
                 self.assertEqual(gh.issues[1]["state"], "open")
                 self.assertEqual(gh.pulls, [])
 
@@ -1066,16 +1066,16 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
                 self.assertEqual(gh.pulls, [])
                 self.assertEqual(list(gh.branches), ["main"])
-                self.assertEqual(gh.comments(1)[0]["body"], f"<!-- agent-triage status=done outcome=wontfix -->\n{BRIEF}")
+                self.assertEqual(gh.comments(1)[0]["body"], f"<!-- agent-triage format=skill status=done outcome=wontfix -->\n{BRIEF}")
 
     def test_wontfix_closes_only_after_the_label_is_confirmed_and_the_marker_is_done(self) -> None:
         gh = FakeGitHub()
         gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
-        close = gh.writes.index("close 1")
-        self.assertEqual(gh.writes[close + 1:], ["remove 1 needs-triage"])
-        self.assertLess(gh.writes.index("add 1 ['wontfix']"), close)
-        self.assertLess(max(i for i, w in enumerate(gh.writes) if w.startswith("update ")), close)
+        # Pending goes before the close, so a closed issue is never left labelled needs-triage.
+        self.assertEqual(gh.writes[-2:], ["remove 1 needs-triage", "close 1"])
+        self.assertLess(gh.writes.index("add 1 ['wontfix']"), gh.writes.index("close 1"))
+        self.assertLess(max(i for i, w in enumerate(gh.writes) if w.startswith("update ")), gh.writes.index("close 1"))
 
     def test_unconfirmed_wontfix_label_never_closes(self) -> None:
         gh = FakeGitHub()
@@ -1120,7 +1120,7 @@ class SkillFormatTests(unittest.TestCase):
         for attribution in ("Claude", "Co-Authored-By", "Generated with", "AI"):
             self.assertNotIn(attribution, pull["body"])
         body = gh.comments(1)[0]["body"]
-        self.assertEqual(body, "<!-- agent-triage status=done outcome=wontfix -->\nWe will not add dark mode.\n\n"
+        self.assertEqual(body, "<!-- agent-triage format=skill status=done outcome=wontfix -->\nWe will not add dark mode.\n\n"
                                f"Recorded as out of scope in [`{OOS_PATH}`](https://github.com/o/r/blob/main/{OOS_PATH})"
                                ", proposed in https://github.com/o/r/pull/50.")
         self.assertEqual(gh.labels_of(1), ["enhancement", "wontfix"])
@@ -1236,7 +1236,7 @@ class SkillFormatTests(unittest.TestCase):
         gh = FakeGitHub()
         gh.add_issue(1, ["needs-triage"])
         self.assertEqual(run_skill(gh, 1, skill_result(comment="x" * 20000)), 0)
-        marker = "<!-- agent-triage status=done outcome=ready-for-agent -->\n"
+        marker = "<!-- agent-triage format=skill status=done outcome=ready-for-agent -->\n"
         self.assertEqual(len(gh.comments(1)[0]["body"]), len(marker) + triage.MAX_SKILL_COMMENT_CHARS)
 
     def test_label_overrides_cover_categories(self) -> None:
@@ -1276,8 +1276,8 @@ class SkillFormatTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))
                 gh.close_issue = real_close  # type: ignore[method-assign]
-                self.assertEqual(gh.labels_of(1), ["bug", "needs-triage", "wontfix"])
-                self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage status=done outcome=wontfix -->"))
+                self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
+                self.assertTrue(gh.comments(1)[0]["body"].startswith("<!-- agent-triage format=skill status=done outcome=wontfix -->"))
                 if retry == "reopened":
                     gh.issues[1]["state_reason"] = "reopened"
                     self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
@@ -1291,6 +1291,72 @@ class SkillFormatTests(unittest.TestCase):
                 self.assertEqual(gh.writes.count("close 1"), 1)
                 self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
                 self.assertEqual(len(gh.comments(1)), 1)
+
+    def test_playbook_marker_never_closes_in_skill_format(self) -> None:
+        # Both formats once shared one marker: a playbook wontfix still pending must not be closed.
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage", "wontfix"])
+        gh.add_comment(1, "<!-- agent-triage status=done outcome=wontfix -->\nNot planned.", BOT)
+        self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug")), 0)
+        self.assertEqual(gh.issues[1]["state"], "open")
+        self.assertNotIn("close 1", gh.writes)
+
+    def test_a_close_that_keeps_failing_is_retried_until_it_lands(self) -> None:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        real_close = gh.close_issue
+
+        def fail_close(number: int) -> None:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+        gh.close_issue = fail_close  # type: ignore[method-assign]
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_skill(gh, 1, skill_result("wontfix", "bug", "rejected-bug"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            triage.gate(gh, 1, SKILL_LABELS, fmt="skill")
+        gh.close_issue = real_close  # type: ignore[method-assign]
+        self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(gh.issues[1]["state"], "closed")
+        self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
+
+    def test_wontfix_converges_after_an_interruption_at_any_write(self) -> None:
+        writes = ("create_comment", "update_comment", "delete_comment", "add_labels", "remove_label", "close_issue")
+        raw = skill_result("wontfix", "bug", "rejected-bug")
+        for landed in (False, True):
+            for at in range(12):
+                with self.subTest(at=at, landed=landed):
+                    gh = FakeGitHub()
+                    gh.add_issue(1, ["needs-triage"])
+                    count = [0]
+                    real = {name: getattr(gh, name) for name in writes}
+
+                    def interrupting(name: str) -> Any:
+                        def call(*args: Any) -> Any:
+                            count[0] += 1
+                            if count[0] - 1 != at:
+                                return real[name](*args)
+                            if landed:
+                                real[name](*args)
+                            raise subprocess.CalledProcessError(1, ["gh", "api"])
+                        return call
+
+                    for name in writes:
+                        setattr(gh, name, interrupting(name))
+                    try:
+                        run_skill(gh, 1, raw)
+                    except subprocess.CalledProcessError:
+                        pass
+                    for name in writes:
+                        setattr(gh, name, real[name])
+                    for _ in range(3):
+                        if triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0]:
+                            run_skill(gh, 1, raw)
+                    self.assertEqual(gh.issues[1]["state"], "closed")
+                    self.assertEqual(gh.issues[1]["state_reason"], "not_planned")
+                    self.assertEqual(gh.labels_of(1), ["bug", "wontfix"])
+                    self.assertEqual([c["body"] for c in gh.comments(1)],
+                                     [f"<!-- agent-triage format=skill status=done outcome=wontfix -->\n{BRIEF}"])
 
     def test_finished_wontfix_left_open_is_never_closed_on_retry(self) -> None:
         # Covers older playbook triage, which never closed, and a person who reopened a closed issue.

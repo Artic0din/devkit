@@ -24,6 +24,14 @@ MARKER_RE = re.compile(
     rf"^<!-- agent-triage status=(?:(done) outcome=({_OUTCOME_PATTERN})"
     rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?|(failed)) -->(?:\r?\n|$)"
 )
+# The skill format tags its markers, so recovery never acts on a playbook decision such as an unclosed wontfix.
+# A failed marker carries no tag: it records no decision, and either format replaces it in place.
+SKILL_MARKER_TAG = "format=skill"
+SKILL_MARKER_RE = re.compile(
+    rf"^<!-- agent-triage (?:{SKILL_MARKER_TAG} status=(?:(done) outcome=({_OUTCOME_PATTERN})"
+    rf"|(applying) outcome=({_OUTCOME_PATTERN})( new=1)?)|status=(failed)) -->(?:\r?\n|$)"
+)
+MARKER_RES = {"playbook": MARKER_RE, "skill": SKILL_MARKER_RE}
 # Comments made with the workflow's GITHUB_TOKEN; a user-written marker is ignored.
 BOT_LOGIN = "github-actions[bot]"
 TYPES = ("bug", "feature", "maintenance", "other")
@@ -281,8 +289,8 @@ def label_names(issue: Dict[str, Any]) -> Set[str]:
     return {label["name"] for label in issue.get("labels", [])}
 
 
-def parse_marker(body: str) -> Tuple[Optional[str], Optional[str], bool]:
-    match = MARKER_RE.match(body)
+def parse_marker(body: str, fmt: str = "playbook") -> Tuple[Optional[str], Optional[str], bool]:
+    match = MARKER_RES[fmt].match(body)
     if not match:
         return None, None, False
     if match.group(1):
@@ -295,15 +303,30 @@ def parse_marker(body: str) -> Tuple[Optional[str], Optional[str], bool]:
 def find_marker(
     comments: List[Dict[str, Any]],
     trusted_logins: Optional[Set[str]] = None,
+    fmt: str = "playbook",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     raw_trusted = trusted_logins if trusted_logins is not None else {BOT_LOGIN}
     trusted = {login.lower() for login in raw_trusted}
     for comment in comments:
-        status, _, _ = parse_marker(comment.get("body") or "")
+        status, _, _ = parse_marker(comment.get("body") or "", fmt)
         login = ((comment.get("user") or {}).get("login") or "").lower()
         if status and login in trusted:
             return comment, status
     return None, None
+
+
+def close_blocker(gh: GitHub, number: int, labels: Dict[str, str], outcome: str, recovering: bool) -> Optional[str]:
+    """Why the issue must stay open, read fresh: closed already, reopened by a person, or another state set."""
+    issue = gh.issue(number)
+    if issue.get("state") != "open":
+        return "it is already closed"
+    # A run that is finishing an earlier close cannot tell its own unfinished close from a person's reopen.
+    if recovering and issue.get("state_reason") == "reopened":
+        return "a person reopened it"
+    decided = label_names(issue) & outcome_labels(labels)
+    if decided != {labels[outcome]}:
+        return f"its state labels are {', '.join(sorted(decided)) or 'gone'}, not only `{labels[outcome]}`"
+    return None
 
 
 def finish_interrupted(
@@ -313,31 +336,31 @@ def finish_interrupted(
     have: Set[str],
     comments: List[Dict[str, Any]],
     trusted_logins: Optional[Set[str]] = None,
-    closing: FrozenSet[str] = frozenset(),
+    fmt: str = "playbook",
 ) -> bool:
     """Finish an interrupted applying-comment promotion, pending-label removal, or close."""
-    comment, status = find_marker(comments, trusted_logins)
+    comment, status = find_marker(comments, trusted_logins, fmt)
     if status not in ("done", "applying"):
         return False
     body = comment["body"]  # type: ignore[index]
-    _, outcome, _ = parse_marker(body)
+    _, outcome, _ = parse_marker(body, fmt)
     if outcome not in OUTCOMES or outcome not in labels or have & outcome_labels(labels) != {labels[outcome]}:
         return False
     needs_promotion = status == "applying"
     needs_pending_removal = labels["pending"] in have
-    # The close comes before pending removal, so a finished run (or an older one that never closed) is left
-    # open; only open issues reach here, and one a person reopened keeps their decision.
-    needs_close = (outcome in closing and (needs_promotion or needs_pending_removal)
-                   and gh.issue(number).get("state_reason") != "reopened")
-    if not needs_promotion and not needs_pending_removal and not needs_close:
+    # The issue state itself shows an unfinished close, so it is retried until it lands, whatever ran before.
+    closes = outcome in FORMATS[fmt].closing
+    if not needs_promotion and not needs_pending_removal and not (
+            closes and close_blocker(gh, number, labels, outcome, recovering=True) is None):
         return False
     if needs_promotion:
         header_end = body.index(" -->") + len(" -->")
-        finalised = f"<!-- agent-triage status=done outcome={outcome} -->" + body[header_end:]
+        finalised = marker_line(outcome, "done", False, fmt) + body[header_end:]
         gh.update_comment(comment["id"], finalised)  # type: ignore[index]
     if needs_pending_removal:
         gh.remove_label(number, labels["pending"])
-    if needs_close:
+    # Read again just before closing: a person may have reopened it or set another state meanwhile.
+    if closes and close_blocker(gh, number, labels, outcome, recovering=True) is None:
         gh.close_issue(number)
     return True
 
@@ -393,10 +416,10 @@ def gate(
     have = label_names(gh.issue(number))
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, FORMATS[fmt].closing):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
             return False, f"#{number} finished an interrupted label change"
         return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-    _, status = find_marker(comments, trusted_logins)
+    _, status = find_marker(comments, trusted_logins, fmt)
     if status == "done" and labels["pending"] not in have:
         return False, f"#{number} was triaged and its outcome label was removed by a person"
     if labels["pending"] not in have:
@@ -404,7 +427,7 @@ def gate(
         if labels["pending"] not in label_names(gh.issue(number)):
             reason = f"the `{labels['pending']}` label was not applied; create it in the repository (adoption step 4)"
             if comment_on_failure:
-                record_failure(gh, number, labels, reason, run_url, trusted_logins)
+                record_failure(gh, number, labels, reason, run_url, trusted_logins, fmt)
             raise LabelNotApplied(reason)
     return True, f"#{number} is pending triage"
 
@@ -586,9 +609,10 @@ def is_issue(gh: GitHub, number: int) -> bool:
         return False
 
 
-def marker_line(outcome: str, status: str, is_new: bool) -> str:
+def marker_line(outcome: str, status: str, is_new: bool, fmt: str = "playbook") -> str:
     suffix = " new=1" if status == "applying" and is_new else ""
-    return f"<!-- agent-triage status={status} outcome={outcome}{suffix} -->"
+    tag = f"{SKILL_MARKER_TAG} " if fmt == "skill" else ""
+    return f"<!-- agent-triage {tag}status={status} outcome={outcome}{suffix} -->"
 
 
 def render_done(
@@ -624,7 +648,7 @@ def render_skill(
     is_new: bool = False,
 ) -> str:
     """The skill's own comment under the marker; no footer, since the comment is the whole message."""
-    return marker_line(result["outcome"], status, is_new) + "\n" + result["comment"]
+    return marker_line(result["outcome"], status, is_new, "skill") + "\n" + result["comment"]
 
 
 def render_failed(reason: str, number: int, pending: str, run_url: str) -> str:
@@ -657,8 +681,9 @@ def record_failure(
     reason: str,
     run_url: str,
     trusted_logins: Optional[Set[str]] = None,
+    fmt: str = "playbook",
 ) -> None:
-    marker, _ = find_marker(gh.comments(number), trusted_logins)
+    marker, _ = find_marker(gh.comments(number), trusted_logins, fmt)
     upsert_marker(gh, number, marker, render_failed(reason, number, labels["pending"], run_url))
 
 
@@ -754,13 +779,13 @@ def apply(
     comments = gh.comments(number)
     decided = have & outcome_labels(labels)
     if decided:
-        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, spec.closing):
+        if finish_interrupted(gh, number, labels, have, comments, trusted_logins, fmt):
             print(f"#{number} finished an interrupted label change.")
         else:
             print(f"#{number} gained a triage decision during this run ({', '.join(sorted(decided))}); leaving it alone.")
         return 0
-    existing, existing_status = find_marker(comments, trusted_logins)
-    existing_is_new = parse_marker(existing.get("body") or "")[2] if existing else False
+    existing, existing_status = find_marker(comments, trusted_logins, fmt)
+    existing_is_new = parse_marker(existing.get("body") or "", fmt)[2] if existing else False
     try:
         if triage_job != "success":
             raise ValueError(f"the triage step ended with result `{triage_job or 'unknown'}`")
@@ -791,7 +816,7 @@ def apply(
         missing = set_labels(gh, number, add, remove)
         if missing is not None:
             reason = f"the `{missing}` label could not be applied; check that it exists"
-            record_failure(gh, number, labels, reason, run_url, trusted_logins)
+            record_failure(gh, number, labels, reason, run_url, trusted_logins, fmt)
             print(f"::error::Triage of #{number} failed: {reason}")
             return 1
     else:
@@ -815,11 +840,15 @@ def apply(
             return 1
         if target_comment_id is not None:
             gh.update_comment(target_comment_id, done_body)
-    # Before pending removal, so the pending label shows finish_interrupted that a failed close is unfinished.
-    if result["outcome"] in spec.closing:
-        gh.close_issue(number)
+    # Pending goes before the close: a closed issue is never revisited, and an open one shows the close it lacks.
     if labels["pending"] in have:
         gh.remove_label(number, labels["pending"])
+    if result["outcome"] in spec.closing:
+        blocker = close_blocker(gh, number, labels, result["outcome"], recovering=False)
+        if blocker:
+            print(f"::error::Triage of #{number} did not close it: {blocker}. A maintainer decides its state.")
+            return 1
+        gh.close_issue(number)
     print(spec.success_line(number, result))
     return 0
 
