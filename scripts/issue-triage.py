@@ -209,7 +209,7 @@ class LabelNotApplied(RuntimeError):
 
 
 class TooManyComments(RuntimeError):
-    """The comment history is too long to read, so marker absence cannot be established."""
+    """The comment or event history is too long to read, so what it holds cannot be established."""
 
 
 class GitHub:
@@ -247,6 +247,16 @@ class GitHub:
         for page in range(1, max(1, -(-total // 100)) + 1):
             found += self._api("GET", f"repos/{self.repo}/issues/{number}/comments?per_page=100&page={page}")
         return found
+
+    def events(self, number: int) -> List[Dict[str, Any]]:
+        """The issue's events, oldest first; past the cap, a person triages."""
+        found: List[Dict[str, Any]] = []
+        for page in range(1, MAX_COMMENT_PAGES + 1):
+            batch = self._api("GET", f"repos/{self.repo}/issues/{number}/events?per_page=100&page={page}")
+            found += batch
+            if len(batch) < 100:
+                return found
+        raise TooManyComments(f"#{number} has more events than automated triage reads; triage it by hand")
 
     def reopen_count(self, number: int) -> int:
         """How often the issue was reopened: a close and reopen during a run leaves no other trace."""
@@ -454,15 +464,30 @@ def finish_interrupted(watch: Watch, have: Set[str], comments: List[Dict[str, An
 
 
 def outcome_removed(
+    gh: GitHub,
+    number: int,
     comments: List[Dict[str, Any]],
     have: Set[str],
     labels: Dict[str, str],
     trusted_logins: Optional[Set[str]],
     fmt: str,
 ) -> bool:
-    """A finished triage with neither its outcome label nor the pending label: a person removed the decision."""
-    _, status = find_marker(comments, trusted_logins, fmt)
-    return status == "done" and labels["pending"] not in have
+    """A person removed the decision: a finished triage with neither its outcome label nor the pending label, or an
+    interrupted skill run whose outcome label landed after its marker was written and is gone now.
+
+    Whoever removed it counts as a person: no run removes the outcome an applying marker records, and a local
+    runner posts as the owner's login, so the remover's login cannot tell the two apart.
+    """
+    comment, status = find_marker(comments, trusted_logins, fmt)
+    if status == "done":
+        return labels["pending"] not in have
+    marker = parse_marker(comment["body"], fmt) if status == "applying" else None  # type: ignore[index]
+    if not marker or marker.fmt != "skill" or marker.outcome not in labels or labels[marker.outcome] in have:
+        return False
+    written = comment.get("updated_at") or ""  # type: ignore[union-attr]
+    # GitHub times are UTC in one format, so they order as strings; one in the same second counts as after.
+    return any(event.get("event") == "labeled" and (event.get("label") or {}).get("name") == labels[marker.outcome]
+               and (event.get("created_at") or "") >= written for event in gh.events(number))
 
 
 def reporter_replied(
@@ -776,7 +801,7 @@ def gate(
             if finish_interrupted(watch, have, comments):
                 return False, f"#{number} finished an interrupted label change"
             return False, f"#{number} already has a triage decision: {', '.join(sorted(decided))}"
-        if not decided and outcome_removed(comments, have, labels, trusted_logins, fmt):
+        if not decided and outcome_removed(gh, number, comments, have, labels, trusted_logins, fmt):
             return False, f"#{number} was triaged and its outcome label was removed by a person"
         if labels["pending"] not in have and not watch.add_label(labels["pending"]):
             reason = f"the `{labels['pending']}` label was not applied; create it in the repository (adoption step 4)"
@@ -1317,7 +1342,7 @@ def apply(
                       " leaving it alone.")
             return 0
         # The gate's rule, again here: a retried or repeated apply must not undo a person's decision either.
-        if outcome_removed(comments, have, labels, trusted_logins, fmt):
+        if outcome_removed(gh, number, comments, have, labels, trusted_logins, fmt):
             print(f"#{number} was triaged and its outcome label was removed by a person; leaving it alone.")
             return 0
         # Without one from context, the expectation is the issue as apply first finds it.

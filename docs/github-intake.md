@@ -132,6 +132,8 @@ The comment is the skill's template with each field after its label or in a list
 When a label does not land, `apply` puts back the labels it changed before it, so a retry that reuses the expectation finds the issue as the investigation saw it.
 Recovery of an interrupted run, in `gate` or `apply`, and the gate's own label changes check the issue as they first read it in the same way.
 A close, a reopen, a changed decision, category, or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
+When an interrupted run's `status=applying` comment records a state label that the issue's label events show landed after that comment was written, and the label is gone now, a person removed it: `gate` and `apply` leave the issue alone.
+That holds whoever removed it, since a local runner posts as the owner's login; only a state label that never landed is applied again.
 `apply` then does this, in order:
 
 1. For `rejected-enhancement`, records the issue in `.out-of-scope/<concept>.md` through a PR from the branch `triage/out-of-scope-<issue>` to the default branch, and links the file and PR from the comment.

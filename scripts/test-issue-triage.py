@@ -53,6 +53,8 @@ class FakeGitHub:
         self.clock = 0
         # The login this run's comments are posted as.
         self.login = BOT
+        # Issue number -> its label events, oldest first, as GitHub's issue events list them.
+        self.label_events: Dict[int, List[Dict[str, Any]]] = {}
 
     def now(self) -> str:
         """A later GitHub-style UTC timestamp on every call."""
@@ -97,9 +99,24 @@ class FakeGitHub:
                 continue
             if name not in self.labels_of(number):
                 self.issues[number]["labels"].append({"name": name})
+                self.label_event(number, "labeled", name, self.login)
 
     def remove_label(self, number: int, label: str) -> None:
         self.writes.append(f"remove {number} {label}")
+        if label in self.labels_of(number):
+            self.label_event(number, "unlabeled", label, self.login)
+        self.issues[number]["labels"] = [x for x in self.issues[number]["labels"] if x["name"] != label]
+
+    def label_event(self, number: int, event: str, label: str, login: str) -> None:
+        self.label_events.setdefault(number, []).append(
+            {"event": event, "label": {"name": label}, "actor": {"login": login}, "created_at": self.now()})
+
+    def events(self, number: int) -> List[Dict[str, Any]]:
+        return json.loads(json.dumps(self.label_events.get(number, [])))
+
+    def person_removes_label(self, number: int, label: str, login: str = "maintainer") -> None:
+        """Not a write of the code under test, so not recorded in writes."""
+        self.label_event(number, "unlabeled", label, login)
         self.issues[number]["labels"] = [x for x in self.issues[number]["labels"] if x["name"] != label]
 
     def create_comment(self, number: int, body: str) -> Dict[str, Any]:
@@ -2497,6 +2514,60 @@ class AttemptRecordTests(unittest.TestCase):
                 brief = {**BRIEF_FIELDS, "key_interfaces": [{"name": name, "detail": "d"}]}
                 out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, skill_result(brief=brief)), 1))
                 self.assertEqual(out, "::error::Triage of #1 failed: interface names must not contain a backtick\n")
+
+
+class HumanChangeTests(unittest.TestCase):
+    """Review 5: a person's change taken for the run's own, and a person's work the run rewrote or overwrote."""
+
+    quiet = CheckedWriteTests.quiet
+
+    def test_an_outcome_a_person_removed_after_an_interrupted_apply_is_left_alone(self) -> None:
+        # Locally the automation and the owner share a login, so a removal by the run's own login counts too.
+        raw = skill_result("wontfix", "bug", "rejected-bug")
+        for remover in ("maintainer", BOT):
+            with self.subTest(remover=remover):
+                gh = skill_issue()
+                real = gh.update_comment
+                # The promotion to done, the write right after wontfix lands.
+                gh.update_comment = fails  # type: ignore[method-assign]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run_skill(gh, 1, raw)
+                gh.update_comment = real  # type: ignore[method-assign]
+                applying = gh.comments(1)[0]["body"]
+                self.assertTrue(applying.startswith(APPLYING_WONTFIX.split("\n")[0]), applying)
+                self.assertEqual(gh.labels_of(1), ["bug", "needs-triage", "wontfix"])
+                gh.person_removes_label(1, "wontfix", remover)
+                writes_before = len(gh.writes)
+                self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"),
+                                 (False, "#1 was triaged and its outcome label was removed by a person"))
+                out = self.quiet(lambda: self.assertEqual(run_skill(gh, 1, raw), 0))
+                self.assertEqual(out, "#1 was triaged and its outcome label was removed by a person; leaving it alone.\n")
+                self.assertEqual(gh.writes[writes_before:], [])
+                self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "needs-triage"], "open"))
+                self.assertEqual([c["body"] for c in gh.comments(1)], [applying])
+
+    def test_an_interrupted_outcome_that_never_landed_is_retried(self) -> None:
+        raw = skill_result("wontfix", "bug", "rejected-bug")
+        gh = skill_issue()
+        gh.repo_labels = {"needs-triage", "bug"}
+        gh.delete_comment = fails  # type: ignore[method-assign]
+        self.quiet(lambda: self.assertEqual(run_skill(gh, 1, raw), 1))
+        self.assertIn("status=applying outcome=wontfix", gh.comments(1)[0]["body"])
+        gh.repo_labels = None
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.quiet(lambda: self.assertEqual(run_skill(gh, 1, raw), 0))
+        self.assertEqual((gh.labels_of(1), gh.issues[1]["state"]), (["bug", "wontfix"], "closed"))
+        self.assertEqual([c["body"] for c in gh.comments(1)], [marker("wontfix") + REJECTED_BUG])
+
+    def test_label_events_are_read_from_every_page_of_the_issue_events(self) -> None:
+        page = "GET repos/o/r/issues/7/events?per_page=100&page="
+        full = [{"event": "labeled"}] * 100
+        api = RecordingApi({page + "1": full, page + "2": [{"event": "unlabeled"}]})
+        self.assertEqual(len(api.events(7)), 101)
+        self.assertEqual([path for _, path, _ in api.calls], [page[4:] + "1", page[4:] + "2"])
+        endless = RecordingApi({page + str(n): full for n in range(1, triage.MAX_COMMENT_PAGES + 1)})
+        with self.assertRaises(triage.TooManyComments):
+            endless.events(7)
 
 
 class RecordingApi(triage.GitHub):
