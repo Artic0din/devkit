@@ -388,6 +388,7 @@ def test_escaped_and_spaced_names_and_call_tails() -> None:
         "'api key': example-value\nuser: bob\n",
         "password=getToken() example-value\nuser=bob\n",
         "token: getToken()\texample-value\nuser: bob\n",
+        'password:\n"example-value one" == "bob"\n',
     ):
         output = run_hook(text)
         assert output, f"secret passed through: {text!r}"

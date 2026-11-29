@@ -35,7 +35,7 @@ VALUE_PATTERN = re.compile(
 FLOW_CLOSERS = {"[": "]", "{": "}"}
 CLOSED_QUOTED_SCALAR = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""", re.DOTALL)
 FLOW_COLLECTION_TAIL = re.compile(r"[ \t]*(?:[,}\]#\r\n]|\Z)")
-SIBLING_FIELD = re.compile(rf"""(?:-[ \t]+)?(?:{QUOTED_NAME}|["']?[A-Za-z0-9_-]+["']?)[ \t]*(?:=|:(?:[ \t\r\n]|\Z))""")
+SIBLING_FIELD = re.compile(rf"""(?:-[ \t]+)?(?:{QUOTED_NAME}|["']?[A-Za-z0-9_-]+["']?)[ \t]*(?:=(?!=)|:(?:[ \t\r\n]|\Z))""")
 SEQUENCE_ITEM = re.compile(r"-(?=[ \t\r\n]|\Z)")
 # A complete call is code, not a value, only when a delimiter or the line end follows it.
 CALL_VALUE_EXEMPTION = re.compile(r"[A-Za-z_][\w.]*\((?:[A-Za-z_][\w.]*)?\)(?=[ \t]*(?:[;,)\]}\r\n]|\Z))")
