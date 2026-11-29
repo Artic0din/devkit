@@ -97,6 +97,8 @@ For owned repositories, local T3 Code workflows (`~/.t3/workflows/issue-triage.t
 Each local run isolates the read-only investigator inside a clean `git archive` snapshot of the default branch (omitting `.git/` and ignored local secret files), passes `TRIAGE_MARKER_LOGINS` to include the maintainer login alongside `github-actions[bot]`, and sets `TRIAGE_COMMENT_ON_FAILURE=0` so failures pause inside T3 Workflows without posting failure comments to GitHub.
 Do not enable both the GitHub Actions workflow and the local T3 workflow for the same repository.
 The local workflow follows the `/triage` skill (`SKILL.md`, `AGENT-BRIEF.md`, `OUT-OF-SCOPE.md`) instead of the playbook, and passes `--format skill` to every command.
+T3 keeps each step's result, so the investigator's result is kept only as `validate --format skill` prints it: checked as `apply` checks it, with every string redacted as it renders, or refused with the same fixed message.
+Runs are titled with the repository and issue number, never the issue's title.
 
 ### Skill result format
 
@@ -115,15 +117,19 @@ The model returns plain fields that mirror the skill's templates, and the script
 | `wontfix` | For `wontfix`: `reason` (`already-implemented`, `rejected-bug` with category `bug`, or `rejected-enhancement` with category `enhancement`), `explanation`, `implemented_in` (`already-implemented` only), and `record` (`rejected-enhancement` only: `concept`, `title`, `decision`, `reason`); otherwise `null` |
 
 `apply` checks the result against that same schema, including unknown fields, plus the per-state rules, and fails with a message that names the field and never echoes its value.
-Every string then goes through one publication escaper that ignores context: invisible characters are removed, secrets redacted, the skill's AI disclaimer dropped, whitespace joined to one line, `!` before `[` removed so no image loads, every `<` escaped so no HTML or marker survives, and every `@` broken so nobody is pinged.
+Every string then goes through one publication escaper that ignores context.
+Backslash escapes and character references are decoded and invisible characters removed, so secrets are redacted in the text as GitHub renders it.
+The skill's AI disclaimer is dropped, whitespace joined to one line, and `!` before `[` removed so no image loads.
+Every `\` and `&` is escaped so the text renders as redacted, every `<` escaped so no HTML or marker survives, and every `@` broken so nobody is pinged.
 A field that starts a line or a list item also has a leading block marker escaped with a backslash, so a heading, list, quote, table row, fence, rule, setext underline, or link definition stays plain text.
-Inside inline code a `<` then shows as `&lt;`, which is accepted.
-Text that is empty once published is refused, and an interface name may not contain a backtick, since the script sets names in code spans.
+Inside inline code an escaped character then shows as its escape, such as `&lt;`, which is accepted.
+Text that is empty once published is refused, and an interface name may not contain a backtick, written plainly or as a reference, since the script sets names in code spans.
 The comment is the skill's template with each field after its label or in a list item: an Agent Brief, an Agent Brief with why it needs a human, Triage Notes that name the reporter without pinging them, or the closing explanation with where an already-implemented feature lives; every comment ends with what was verified.
 
-`context --expect-out <file>` also writes the issue as the investigation saw it: its decision, `needs-triage`, and category labels, its triage comment's id and status, its reopen count, and the newest comment id.
-`apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting its own writes.
-A retry reuses that expectation, so a category label already as the result sets it counts as the run's own write.
+`gate --expect-out <file>` writes the issue as the gate left it: its decision, `needs-triage`, and category labels, its triage comment's id and status, its reopen count, and the newest comment id.
+`context --expect-out <file>` writes that again from `TRIAGE_EXPECT` with only the newest comment id moved on to what the investigation saw, so a change after the gate is never taken as the baseline; without `TRIAGE_EXPECT` it writes the issue as it reads it.
+`apply` takes that from `TRIAGE_EXPECT`, or reads its own when it starts, and checks it before every write: each branch, file, and PR write, the comment, each label, the close, and a failure's cleanup, counting only the writes it made itself.
+When a label does not land, `apply` puts back the labels it changed before it, so a retry that reuses the expectation finds the issue as the investigation saw it.
 Recovery of an interrupted run, in `gate` or `apply`, and the gate's own label changes check the issue as they first read it in the same way.
 A close, a reopen, a changed decision, category, or `needs-triage` label, or another triage comment stops the run with no further writes; an interrupted `status=applying` comment of its own does not.
 `apply` then does this, in order:
@@ -133,16 +139,18 @@ A close, a reopen, a changed decision, category, or `needs-triage` label, or ano
    An issue the default branch already lists opens no PR.
    The branch is keyed to the issue, so a later investigation that names the concept differently reuses the same PR.
    An open PR is reused with any edits a person made, and gains this issue's line if it lacks it; a merged one is reused as it is.
-   The PR is read again just before that commit, so one a person closed meanwhile gets no commit.
+   The PR is read again after that commit's issue check, the last read before it, so one a person closed meanwhile gets no commit.
    A PR closed without merging means a person rejected the record: the triage fails, keeps `needs-triage`, and never writes to the branch.
    A leftover branch that never got a PR is reset to the default branch first.
    The PR body holds only the issue number, the path, and the published title, decision, and reason, with closing keywords broken, so merging it closes nothing.
    If this step fails, the issue keeps `needs-triage` with no comment, label, or close, and the error carries gh's message redacted, on one line, with workflow commands broken.
-2. Posts the marker comment: the hidden marker line, tagged `format=skill` and recording `seen=<id>`, the newest comment id the investigation saw, then the rendered template, with no footer.
+2. Posts the marker comment: the hidden marker line, then the rendered template, with no footer.
+   The marker is tagged `format=skill` and records what this run sets and saw: `category=<role>`, `reopened=<count>`, the issue's reopen count when the run started, and `seen=<id>`, the newest comment id the investigation saw.
    An existing triage comment of either format is updated in place.
 3. Adds the category label and removes the other one, then adds and confirms the state label.
 4. Removes `needs-triage`, then, for `wontfix`, closes the issue as not planned.
-   A retry closes any open issue whose skill-format marker records `wontfix` and whose only state label is `wontfix`, unless a person reopened it, so a close that failed is finished however the run stopped.
+   A retry closes any open issue whose skill-format marker records `wontfix` while the issue is as that run left it: `wontfix` its only state label, the recorded category its only category label, and its reopen count the recorded one.
+   So a close that failed is finished however the run stopped, and a person's reopen or label change is left alone.
    Only the `format=skill` tag lets recovery close an issue; a playbook marker never does.
 
 The skill format reads playbook markers as triage comments too: a playbook-triaged issue whose outcome label a person removed is left alone, and re-triage replaces the playbook comment in place.
