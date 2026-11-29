@@ -99,6 +99,7 @@ Each local run isolates the read-only investigator inside a clean `git archive` 
 Do not enable both the GitHub Actions workflow and the local T3 workflow for the same repository.
 The local workflow follows the `/triage` skill (`SKILL.md`, `AGENT-BRIEF.md`, `OUT-OF-SCOPE.md`) instead of the playbook, and passes `--format skill` to every command.
 T3 keeps each step's result, so the investigator's result is kept only as `validate --format skill` prints it: checked as `apply` checks it, with every string redacted as it renders, or refused with the same fixed message.
+Each kept string has every `\` and `&` that rendering would decode escaped once, so `apply` publishes from it exactly what it publishes from the raw result; a string that grows past its length limit that way is refused, as one written too long is.
 Runs are titled with the repository and issue number, never the issue's title.
 
 ### Skill result format

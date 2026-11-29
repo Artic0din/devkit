@@ -2325,6 +2325,42 @@ class AttemptRecordTests(unittest.TestCase):
         self.assertEqual(bodies[0], bodies[1])
         self.assertIn("**Summary:** Fix the crash. \\[REDACTED\\_GITHUB\\_TOKEN\\]\n", bodies[0])
 
+    def kept(self, raw: str, code: int = 0) -> str:
+        """What validate prints for `raw`, having checked that it exits with `code`."""
+        with mock.patch.object(triage, "GitHub", return_value=skill_issue()), \
+                mock.patch.dict(os.environ, {"TRIAGE_RESULT": raw}, clear=False):
+            return self.quiet(lambda: self.assertEqual(triage.main(["validate", *self.COMMAND]), code))
+
+    def test_applying_what_validate_kept_publishes_what_the_raw_result_would(self) -> None:
+        # Review 8: validate kept decoded text and apply decoded it again, so "&amp;lt;" showed as "<" once kept,
+        # and an escaped backslash lost its escape.
+        rest = "a" * 36
+        corpus = ("a &amp;lt; b", "&lt;b&gt; &amp; &#38;", "&amp;amp;lt;", "&notit; &#0; &#x110000;", "x \\\\. y",
+                  "\\\\\\\\.", r"^\d+\.\d+$ and [a-z]\\w*", "C:\\\\Users\\\\me", "trailing \\", "\\&lt; and \\&amp;",
+                  "&\u200blt;", f"ghp&#95;{rest}", f"ghp\\_{rest}", f"ghp&amp;#95;{rest}", f"ghp\\\\_{rest}",
+                  "me&#64;example.com", "password&#58; hunter2")
+
+        def published(raw: str) -> str:
+            gh = skill_issue()
+            self.quiet(lambda: self.assertEqual(run_skill(gh, 1, raw), 0))
+            return "\n".join([c["body"] for c in gh.comments(1)] + [p["body"] for p in gh.pulls]
+                             + sorted(gh.branches.get(OOS_BRANCH, {}).values()))
+
+        for text in corpus:
+            brief = {**BRIEF_FIELDS, "current_behavior": text, "key_interfaces": [{"name": text, "detail": text}],
+                     "acceptance_criteria": [text]}
+            for raw in (skill_result(summary=text, verified=text, brief=brief),
+                        rejected_enhancement(title=text, decision=text, reason=text)):
+                with self.subTest(text=text, state=json.loads(raw)["state"]):
+                    direct = published(raw)
+                    self.assertEqual(published(self.kept(raw)), direct)
+                    shown = gfm_text(direct)
+                    for secret in ("ghp_" + rest, "hunter2", "me@example.com"):
+                        self.assertNotIn(secret, shown)
+        # Kept in a form that renders the same once more, a field can outgrow its limit, which validate refuses.
+        self.assertEqual(self.kept(skill_result(summary="&\u200blt;" * 60), 1),
+                         "::error::Triage of #1 failed: summary is longer than 300 characters\n")
+
     def test_escaped_and_encoded_secrets_cannot_render(self) -> None:
         rest = "a" * 36
         redacted = r"\[REDACTED\_GITHUB\_TOKEN\]"
