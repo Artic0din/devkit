@@ -497,8 +497,13 @@ class Expectation(NamedTuple):
     seen: int
 
 
+def category_labels(labels: Dict[str, str]) -> Set[str]:
+    return {labels[category] for category in SKILL_CATEGORIES if category in labels}
+
+
 def watched_labels(labels: Dict[str, str], fmt: str) -> Set[str]:
-    return outcome_labels(labels) | ({labels["pending"]} if FORMATS[fmt].watch_all else set())
+    # The skill format watches every label it writes, the category labels included.
+    return outcome_labels(labels) | ({labels["pending"]} | category_labels(labels) if FORMATS[fmt].watch_all else set())
 
 
 def snapshot(
@@ -581,12 +586,25 @@ class Watch:
                  fmt: str, expected: Expectation) -> None:
         self.gh, self.number, self.labels, self.trusted_logins, self.fmt = gh, number, labels, trusted_logins, fmt
         self.expected = expected
+        # Category label -> whether this run's result leaves it set; see will_set.
+        self.settles: Dict[str, bool] = {}
+
+    def will_set(self, add: Sequence[str], remove: Sequence[str]) -> None:
+        """Count a category label that is already as this result sets it as this run's own write.
+
+        A retried apply reuses the investigation's expectation, so an earlier attempt's category writes
+        would otherwise look like a person's.
+        """
+        categories = category_labels(self.labels)
+        self.settles = {label: label in add for label in (*add, *remove) if label in categories}
 
     def require(self) -> None:
         """Raise IssueChanged unless the issue, read fresh, is as expected."""
         comments = self.gh.comments(self.number) if FORMATS[self.fmt].watch_all else []
         issue = self.gh.issue(self.number)
         current = snapshot(self.gh, self.number, self.labels, self.trusted_logins, self.fmt, issue, comments)
+        settled = {label for label, kept in self.settles.items() if (label in current.labels) == kept}
+        self.expected = self.expected._replace(labels=(self.expected.labels - settled) | (current.labels & settled))
         changed = drift(self.number, self.expected, issue, current, outcome_labels(self.labels))
         if changed:
             raise IssueChanged(changed)
@@ -1290,6 +1308,7 @@ def write_result(
         result = spec.validate(raw_result, gh, number)
         # The outcome label goes last: it is the decision the gate respects, so labels before it are retried.
         add, remove = spec.label_changes(result, labels)
+        watch.will_set(add, remove)
         if spec.prepare is not None:
             result = spec.prepare(watch, issue, result)
     except ValueError as error:
