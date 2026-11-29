@@ -48,6 +48,12 @@ class FakeGitHub:
         self.branches: Dict[str, Dict[str, str]] = {"main": {}}
         self.pulls: List[Dict[str, Any]] = []
         self.commit_messages: List[str] = []
+        self.clock = 0
+
+    def now(self) -> str:
+        """A later GitHub-style UTC timestamp on every call."""
+        self.clock += 1
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self.clock))
 
     def add_issue(self, number: int, labels: List[str], title: str = "t", body: str = "b",
                   pull_request: bool = False, state: str = "open") -> None:
@@ -63,7 +69,9 @@ class FakeGitHub:
         return sorted(label["name"] for label in self.issues[number]["labels"])
 
     def add_comment(self, number: int, body: str, login: str) -> None:
-        self.comment_store[number].append({"id": self.next_comment_id, "body": body, "user": {"login": login}})
+        stamp = self.now()
+        self.comment_store[number].append({"id": self.next_comment_id, "body": body, "user": {"login": login},
+                                           "created_at": stamp, "updated_at": stamp})
         self.next_comment_id += 1
 
     def issue(self, number: int) -> Dict[str, Any]:
@@ -92,7 +100,9 @@ class FakeGitHub:
 
     def create_comment(self, number: int, body: str) -> Dict[str, Any]:
         self.writes.append(f"comment {number}")
-        comment = {"id": self.next_comment_id, "body": body, "user": {"login": BOT}}
+        stamp = self.now()
+        comment = {"id": self.next_comment_id, "body": body, "user": {"login": BOT},
+                   "created_at": stamp, "updated_at": stamp}
         self.comment_store[number].append(comment)
         self.next_comment_id += 1
         return json.loads(json.dumps(comment))
@@ -102,7 +112,7 @@ class FakeGitHub:
         for comments in self.comment_store.values():
             for comment in comments:
                 if comment["id"] == comment_id:
-                    comment["body"] = body
+                    comment.update(body=body, updated_at=self.now())
 
     def delete_comment(self, comment_id: int) -> None:
         self.writes.append(f"delete {comment_id}")
@@ -1011,6 +1021,8 @@ class LocalRunnerTests(unittest.TestCase):
 
 SKILL_LABELS = triage.label_map({}, "skill")
 BRIEF = "## Agent Brief\n\n**Category:** bug\n**Summary:** Fix the crash."
+NOTES = ("## Triage Notes\n\n**What we've established so far:**\n\n- It crashes.\n\n"
+         "**What we still need from you (@reporter):**\n\n- Which version?")
 OOS_PATH = ".out-of-scope/dark-mode.md"
 OOS_BRANCH = "triage/out-of-scope-1"
 OOS_CONTENT = "# Dark Mode\n\nThis project does not support theming.\n\n## Prior requests\n\n- #1: \"Dark mode\"\n"
@@ -1552,6 +1564,78 @@ class SkillFormatTests(unittest.TestCase):
         self.assertEqual(gh.comments(1), [])
         self.assertEqual(gh.labels_of(1), ["needs-triage", "ready-for-human"])
         self.assertEqual(gh.issues[1]["state"], "open")
+
+    def awaiting_reply(self) -> FakeGitHub:
+        gh = FakeGitHub()
+        gh.add_issue(1, ["needs-triage"])
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", comment=NOTES)), 0)
+        self.assertEqual(gh.labels_of(1), ["bug", "needs-info"])
+        return gh
+
+    def test_reporter_reply_returns_needs_info_to_triage_and_updates_the_one_comment(self) -> None:
+        gh = self.awaiting_reply()
+        gh.add_comment(1, "It crashes on launch, version 2.1.", "reporter")
+        self.assertEqual(triage.gate(gh, 1, SKILL_LABELS, fmt="skill"),
+                         (True, "#1 was waiting on its reporter, who replied; triaging it again"))
+        self.assertEqual(gh.labels_of(1), ["bug", "needs-triage"])
+        context = triage.build_context(gh, 1, fmt="skill")
+        self.assertEqual(context["issue"]["prior_triage_note"], NOTES.replace("@reporter", "@\u200breporter"))
+        self.assertEqual([c["body"] for c in context["issue"]["comments"]], ["It crashes on launch, version 2.1."])
+        self.assertEqual(run_skill(gh, 1, skill_result("ready-for-agent")), 0)
+        self.assertEqual(gh.labels_of(1), ["bug", "ready-for-agent"])
+        self.assertEqual([c["body"] for c in gh.comments(1)],
+                         [f"<!-- agent-triage format=skill status=done outcome=ready-for-agent -->\n{BRIEF}",
+                          "It crashes on launch, version 2.1."])
+
+    def test_retriaged_needs_info_waits_for_a_newer_reply(self) -> None:
+        gh = self.awaiting_reply()
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(run_skill(gh, 1, skill_result("needs-info", comment=NOTES + "\n- which OS?")), 0)
+        self.assertFalse(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        gh.add_comment(1, "macOS 27.", "reporter")
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+
+    def test_needs_info_stays_without_a_reporter_reply(self) -> None:
+        for case in ("no reply", "someone else", "playbook format", "playbook marker", "other state too"):
+            with self.subTest(case=case):
+                gh = self.awaiting_reply()
+                labels, fmt = (LABELS, "playbook") if case == "playbook format" else (SKILL_LABELS, "skill")
+                if case == "someone else":
+                    gh.add_comment(1, "Me too.", "bystander")
+                elif case != "no reply":
+                    gh.add_comment(1, "Version 2.1.", "reporter")
+                if case == "playbook marker":
+                    body = gh.comment_store[1][0]["body"]
+                    gh.comment_store[1][0]["body"] = body.replace("format=skill ", "")
+                if case == "other state too":
+                    gh.issues[1]["labels"].append({"name": "ready-for-human"})
+                writes_before = len(gh.writes)
+                self.assertFalse(triage.gate(gh, 1, labels, fmt=fmt)[0])
+                self.assertEqual(gh.writes[writes_before:], [])
+
+    def test_interrupted_return_to_triage_finishes_on_retry(self) -> None:
+        gh = self.awaiting_reply()
+        gh.add_comment(1, "Version 2.1.", "reporter")
+        real_remove = gh.remove_label
+
+        def fail_remove(number: int, label: str) -> None:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+        gh.remove_label = fail_remove  # type: ignore[method-assign]
+        with self.assertRaises(subprocess.CalledProcessError):
+            triage.gate(gh, 1, SKILL_LABELS, fmt="skill")
+        gh.remove_label = real_remove  # type: ignore[method-assign]
+        self.assertEqual(gh.labels_of(1), ["bug", "needs-info", "needs-triage"])
+        self.assertTrue(triage.gate(gh, 1, SKILL_LABELS, fmt="skill")[0])
+        self.assertEqual(gh.labels_of(1), ["bug", "needs-triage"])
+
+    def test_playbook_context_has_no_prior_note(self) -> None:
+        gh = self.awaiting_reply()
+        self.assertNotIn("prior_triage_note", triage.build_context(gh, 1)["issue"])
+        fresh = FakeGitHub()
+        fresh.add_issue(1, ["needs-triage"])
+        self.assertIsNone(triage.build_context(fresh, 1, fmt="skill")["issue"]["prior_triage_note"])
 
     def test_finished_wontfix_left_open_is_never_closed_on_retry(self) -> None:
         # Covers older playbook triage, which never closed, and a person who reopened a closed issue.
