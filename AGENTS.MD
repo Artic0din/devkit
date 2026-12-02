@@ -93,7 +93,8 @@ Full standard: [engineering-constitution.md](/Users/ryanfoyle/Metisary/Enviromen
 
 - Conventional commits, messages AND PR titles: `{type}({scope}): {description}`. Types: feat, fix, test, refactor, perf, docs, style, chore, ci, build, revert. No others.
 - Commit bodies: wrap 72, explain what + why. Never `fixes #N` or @mentions in commit messages — `Fixes #N` goes in the PR body.
-- One logical change per PR. Two independent concerns = two PRs.
+- Keep PRs small and focused on one logical change. Large diffs reduce review quality. Split independent changes into separate PRs.
+- For task-backed PRs, reference the task in the PR title, branch name, or description so Kody can check the PR against its requirements. See [Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation) and [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning).
 - Prefactoring separate from feature (own commit minimum, own PR preferred). Drive-by fixes → separate PR or issue, never the feature diff.
 - Never run whole-repo formatters on files you didn't change.
 - PR bodies in plain English: what was broken, what this fixes, test plan. Reference the linked issue. Never create draft PRs. User-visible change → one past-tense, user-facing release-note line. Breaking change → what breaks, how to migrate, why.
