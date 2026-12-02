@@ -93,7 +93,8 @@ Full standard: [engineering-constitution.md](/Users/ryanfoyle/Metisary/Enviromen
 
 - Conventional commits, messages AND PR titles: `{type}({scope}): {description}`. Types: feat, fix, test, refactor, perf, docs, style, chore, ci, build, revert. No others.
 - Commit bodies: wrap 72, explain what + why. Never `fixes #N` or @mentions in commit messages — `Fixes #N` goes in the PR body.
-- One logical change per PR. Two independent concerns = two PRs.
+- Keep PRs small and focused on one logical change. Large diffs reduce review quality. Split independent changes into separate PRs.
+- For task-backed PRs, reference the task in the PR title, branch name, or description so Kody can check the PR against its requirements. See [Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation) and [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning).
 - Prefactoring separate from feature (own commit minimum, own PR preferred). Drive-by fixes → separate PR or issue, never the feature diff.
 - Never run whole-repo formatters on files you didn't change.
 - PR bodies in plain English: what was broken, what this fixes, test plan. Reference the linked issue. Never create draft PRs. User-visible change → one past-tense, user-facing release-note line. Breaking change → what breaks, how to migrate, why.
@@ -105,6 +106,10 @@ Full standard: [engineering-constitution.md](/Users/ryanfoyle/Metisary/Enviromen
 - Review findings: change code only for findings in scope — behaviour this PR introduced, changed or exposed — with the smallest fix. Out of scope: reply with the evidence, file an issue when it is a real defect (vulnerabilities go through private reporting), and leave the code as it is. Reply on every review thread individually, then resolve it, whether in or out of scope; in third-party repos, leave maintainers' threads to them. React thumbs-up or thumbs-down on every review comment that carries a finding; in third-party repos, bot comments only. Three review-fix rounds at most before the PR opens and three after, then hand the open findings to Ryan. Watch for review on fix. Never push fixes silently. Rules: [pr-standards.md#receiving-review](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#receiving-review).
 - Reviewing as agent: verify each finding against code before reporting; `[CRITICAL|PROBLEM|SUGGESTION] file:line` + verdict; review-only never pushes.
 - Autoreview is required before every commit and landing; no single provider is required (Claude stands in when Codex is unavailable). Verify findings before accepting them; record rejections. If no provider is reachable, commit with the gap stated and review before landing.
+- Where Kodus is configured, use `kodus review --prompt-only` for autoreview.
+  Scope the review to the task’s changes. Verify each finding, fix accepted in-scope findings, and rerun within the existing review-round limit.
+  For task-backed changes, use `kodus pr business-validation` with the task ID or URL to check the diff against the acceptance criteria.
+  See the [Kodus AI Agents guide](https://docs.kodus.io/en/how_to_use/cli/ai_agents).
 - When GitHub Actions cannot start jobs because of billing or quota, run equivalent local checks automatically under the [quota fallback](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#github-actions-quota-fallback) and continue authorized work.
   Never ask Ryan to fix billing or approve the fallback.
 - Full playbook: [pr-standards.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md) — pipeline order, dep-bump protocol, squash rules, release notes.
