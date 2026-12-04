@@ -75,17 +75,20 @@ Spread children across all three by load, so Max keeps headroom for the parent a
 
 - Use the T3 tool for each job:
   - fleet capacity: `t3_environment_links`, then `t3_environment_read` per host;
-  - children on a linked host: `delegate_task`, after one `orchestrator_capabilities` call per thread; the harness's own rules pick the subagent tool for children on Max;
+  - subagents: `delegate_task` as the Routing bullet above describes, adding `target.environmentId` for a linked host, after one `orchestrator_capabilities` call per thread;
   - a host's projects: `t3_project_list` with its `environmentId`;
   - PR waits and recurring sweeps: the `watch_pull_request` rule under PR / CI and the `schedule_task` rule above.
-- Before starting two or more children, or any heavy build, test or install, read capacity for Max and each reachable host and compare `machine.pressure`, `cpuUsedPercent`, `memoryAvailableGb` and `diskFreeGb`.
+- Before dispatching children or starting a heavy build, test or install, read capacity for Max and each reachable host and compare `machine.pressure`, `cpuUsedPercent`, `memoryAvailableGb` and `diskFreeGb`.
 - Send each child to the least-loaded host that has the repository as a T3 project: pass that host's `environmentId` and `projectId` in `target`.
   One capacity read serves a whole fan-out, so count the children already assigned to each host and spread the rest instead of sending them all to the same host.
-  Keep work that needs Max's local state on Max: uncommitted or unpushed changes, simulators, signed-in browsers.
+  Keep work on uncommitted or unpushed changes in the parent thread, since no child sees them; keep work that needs simulators or signed-in browsers on Max.
 - Omit `isolation` for a linked-host child; the host rejects `"worktree"`.
   With the current host settings (`defaultThreadEnvMode` `worktree`, `newWorktreesStartFromOrigin` `true`), the child starts in a fresh worktree on a new branch from `origin`'s default branch, so it cannot see unpushed commits.
-  Send it work that starts from pushed state: reviews of a pushed branch or PR, research, tests at a pushed SHA, independent issues from `main`.
-  Name the pushed branch, PR or SHA in `task`, and have the child report the `git rev-parse HEAD` it reviewed or tested; a writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root.
+  Send linked hosts the work that loads a machine: tests and builds at a pushed SHA, and implementation of independent issues.
+  Keep code-only reviews on Max's scratch route above, since a linked-host child always gets a persistent worktree.
+- Name the pushed branch, PR or SHA in `task`.
+  The child checks it out in its own worktree and confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of falling back to the default branch.
+  A writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root, then pushes its branch and reports the branch and head SHA, since the parent cannot reach the linked host's worktree.
 - Send installs and builds to a host whose `disk` pressure reads `none`; Rex and Ace have small disks.
 - Name the host in each child's title and in the reply, so the fleet split stays visible.
 
