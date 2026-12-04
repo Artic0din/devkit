@@ -43,8 +43,9 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - Claude Code parallel/background work (Codex workers, monitors, long jobs): each = own harness-tracked task (`run_in_background: true`), labeled for target, one sidebar chip each. Never `&`-detach durable work — hides it, only agent sees. Quick foreground cmds inline. Other harnesses: ignore.
 - In T3 Code, dispatch independent reviews and parallel slices from the parent thread through `delegate_task` (`mode` `"async"`) without nested child subagents.
   Isolate every parallel child from active edits and staged changes.
-  Keep parallel `delegate_task` writers on the same host with `isolation` `"worktree"`, and use `t3_thread_launch` with a worktree `workspaceStrategy` on a linked host only when the user asks for a new thread.
-  Keep read-only reviewers on `isolation` `"shared"` in a task-owned folder under `~/Metisary/Enviroment/scratch/<tool>/` against a committed ref or an unchanged checkout with nothing installed.
+  Give parallel `delegate_task` writers on Max `isolation` `"worktree"`; linked-host children get their own worktree from that host (see [T3 Code fleet](#t3-code-fleet)).
+  Use `t3_thread_launch` only when the user asks for a new thread; give it a worktree `workspaceStrategy` when that thread edits.
+  Keep read-only reviewers on Max on `isolation` `"shared"` in a task-owned folder under `~/Metisary/Enviroment/scratch/<tool>/` against a committed ref or an unchanged checkout with nothing installed.
   When fanning out three or more parallel `delegate_task` (`mode` `"async"`) reviewers or arena runners whose synthesis waits on the full roster, record early arrivals without synthesizing and end intermediate wakeup turns immediately while sibling tasks remain active, synthesizing once after the final roster member settles.
   After dispatching `delegate_task` (`mode` `"async"`), end the turn and wait for T3 Code's reactive completion wakeup; never poll running work with `task_status`, `t3_thread_wait`, `t3_background_wait`, or shell `sleep` loops.
 - In T3 Code, reuse context from prior investigations or sibling pull requests by passing a thread reference (`Cmd+Shift+C` / `thread.copyReference`) and reading targeted slices with `t3_thread_read` (`view` `"activity"`) instead of pasting transcripts or re-scanning the repository cold.
@@ -66,6 +67,27 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - macOS app profile/test: sign local bundle with matching Developer ID before launch. Never unsigned/ad-hoc against saved Keychain items.
 - New API key: store immediately in the macOS Keychain via `$keychain`. Temp file/env copies only current task.
 - User-owned Gmail service login: pre-approved; use saved creds, no ask. Account creation, keys, permissions, other persistent access = separate actions.
+
+### T3 Code fleet
+
+Max runs T3 Code and every parent thread; Rex and Ace are linked hosts that idle unless work is sent to them.
+Spread children across all three by load, so Max keeps headroom for the parent and interactive work.
+
+- Use the T3 tool for each job:
+  - fleet capacity: `t3_environment_links`, then `t3_environment_read` per host;
+  - children on a linked host: `delegate_task`, after one `orchestrator_capabilities` call per thread; the harness's own rules pick the subagent tool for children on Max;
+  - a host's projects: `t3_project_list` with its `environmentId`;
+  - PR waits and recurring sweeps: the `watch_pull_request` rule under PR / CI and the `schedule_task` rule above.
+- Before starting two or more children, or any heavy build, test or install, read capacity for Max and each reachable host and compare `machine.pressure`, `cpuUsedPercent`, `memoryAvailableGb` and `diskFreeGb`.
+- Send each child to the least-loaded host that has the repository as a T3 project: pass that host's `environmentId` and `projectId` in `target`.
+  One capacity read serves a whole fan-out, so count the children already assigned to each host and spread the rest instead of sending them all to the same host.
+  Keep work that needs Max's local state on Max: uncommitted or unpushed changes, simulators, signed-in browsers.
+- Omit `isolation` for a linked-host child; the host rejects `"worktree"`.
+  With the current host settings (`defaultThreadEnvMode` `worktree`, `newWorktreesStartFromOrigin` `true`), the child starts in a fresh worktree on a new branch from `origin`'s default branch, so it cannot see unpushed commits.
+  Send it work that starts from pushed state: reviews of a pushed branch or PR, research, tests at a pushed SHA, independent issues from `main`.
+  Name the pushed branch, PR or SHA in `task`, and have the child report the `git rev-parse HEAD` it reviewed or tested; a writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root.
+- Send installs and builds to a host whose `disk` pressure reads `none`; Rex and Ace have small disks.
+- Name the host in each child's title and in the reply, so the fleet split stays visible.
 
 ## Project Defaults
 
