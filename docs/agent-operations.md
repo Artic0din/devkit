@@ -87,7 +87,7 @@ Spread children across all three by load, so Max keeps headroom for the parent a
   Send linked hosts the work that loads a machine: tests and builds at a pushed SHA, and implementation of independent issues.
   Keep code-only reviews on Max's scratch route above, since a linked-host child always gets a persistent worktree.
 - For a linked-host child, name the pushed branch, PR or SHA in `task`.
-  The child checks it out in its own worktree and confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of falling back to the default branch.
+  The child moves its fresh branch to that commit (`git reset --hard <sha>` in its new worktree, so `HEAD` stays on a branch it owns), confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of falling back to the default branch.
   Send a linked-host writer only when pushing is already authorized under the Git push rule; otherwise keep the writer on Max.
   The writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root, then pushes its branch and reports the branch and head SHA, since the parent cannot reach the linked host's worktree.
 - Send installs and builds to a host whose `disk` pressure reads `none`; Rex and Ace have small disks.
