@@ -92,6 +92,7 @@ jobs:
           FORBIDDEN: ${{ inputs.forbidden-paths }}
           COMMITS_FILE: ${{ runner.temp }}/commits.jsonl
           TOTAL_COMMITS: ${{ github.event.pull_request.commits }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           python3 -I - <<'PY'
           import json
@@ -109,6 +110,12 @@ jobs:
               r"|Generated with \[|^Created with |^Made with \[|responding on behalf of",
               re.IGNORECASE | re.MULTILINE,
           )
+          # GitHub closes issues from commit messages; the closing reference belongs in the PR body.
+          closing = re.compile(
+              r"\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\s+(([\w.-]+/[\w.-]+)?#\d+|https://github\.com/[\w.-]+/[\w.-]+/issues/\d+)",
+              re.IGNORECASE,
+          )
+          eli5 = re.compile(r"(?m)^ {0,3}#+\s*ELI5\b", re.IGNORECASE)
           disclosure = re.compile(
               r"\b(AI|LLM|agent|model|Copilot|machine[- ]generated)\b[^\n]{0,80}\b(disclos|assist|generat|attribut|co-author)"
               r"|\bdisclos\w*[^\n]{0,80}\b(AI|LLM|agent|model|tool)",
@@ -174,7 +181,16 @@ jobs:
                   headline = commit["message"].splitlines()[0] if commit["message"] else ""
                   if not conventional.match(headline) and not headline.startswith('Revert "'):
                       errors.append(f"Commit {commit['sha'][:8]} is not a conventional commit: {headline!r}")
-              required_by = [path for path, text in templates().items() if requires_disclosure(text)]
+                  match = closing.search(prose(commit["message"]))
+                  if match:
+                      errors.append(f"Commit {commit['sha'][:8]} closes an issue from its message: {match.group(0)!r}; "
+                                    "reword that commit and put the closing reference in the pull request body")
+              if env.get("DRAFT") == "true":
+                  errors.append("Pull request is a draft; mark it ready for review, then push or edit the PR to rerun this check")
+              template_texts = templates()
+              if any(eli5.search(text) for text in template_texts.values()) and not eli5.search(env.get("BODY") or ""):
+                  errors.append("Pull request body has no ELI5 section, which the pull request template asks for")
+              required_by = [path for path, text in template_texts.items() if requires_disclosure(text)]
               if required_by:
                   print(f"Agent attribution allowed: AI disclosure is required by {', '.join(required_by)}")
               else:
