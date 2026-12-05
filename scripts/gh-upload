@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -74,9 +75,14 @@ def check_files(paths: list[Path]) -> list[tuple[Path, str, bytes]]:
             allowed = ", ".join(sorted(CONTENT_TYPES))
             raise UploadError(f"{path}: unsupported type; use one of {allowed}")
         try:
-            checked.append((path, content_type, path.read_bytes()))
+            # O_NOFOLLOW: a media-named symlink in a checkout must not upload its target.
+            with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as file:
+                data = file.read()
         except OSError as error:
             raise UploadError(f"{path}: cannot read file: {error.strerror}") from error
+        if not data:
+            raise UploadError(f"{path}: file is empty")
+        checked.append((path, content_type, data))
     return checked
 
 

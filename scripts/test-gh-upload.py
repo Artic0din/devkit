@@ -193,6 +193,24 @@ class GhUploadTest(unittest.TestCase):
         self.assertIn("missing.png: cannot read file", err)
         self.assertEqual(Handler.requests, [])
 
+    def test_symlink_is_refused(self) -> None:
+        secret = self.write("secret.txt", b"private")
+        link = self.dir / "demo.png"
+        link.symlink_to(secret)
+        code, out, err = self.run_main("-R", "owner/repo", str(link))
+        self.assertEqual(code, 1)
+        self.assertIn("demo.png: cannot read file", err)
+        self.assertNotIn("private", out + err)
+        self.assertEqual(Handler.requests, [])
+
+    def test_empty_file_uploads_nothing(self) -> None:
+        code, _, err = self.run_main(
+            "-R", "owner/repo", self.write("ok.png"), self.write("empty.mp4", b"")
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("empty.mp4: file is empty", err)
+        self.assertEqual(Handler.requests, [])
+
 
 if __name__ == "__main__":
     unittest.main()
