@@ -10,7 +10,7 @@ mkdir -p "$HOME/.cursor/worktrees/repo/a" "$HOME/.codex" "$HOME/.t3/scratch/job"
 echo x > "$HOME/.cursor/worktrees/repo/a/file"
 echo x > "$HOME/.t3/scratch/job/out"
 touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py"
-echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "pre-mine"}]}, {"matcher": "old", "hooks": [{"type": "command", "command": "python3 /old/t3-fleet-host.py"}]}]}}' > "$HOME/.claude/settings.json"
+echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "pre-mine"}]}, {"matcher": "old", "hooks": [{"type": "command", "command": "python3 /old/t3-fleet-host.py"}, {"type": "command", "command": "audit-mine"}]}]}}' > "$HOME/.claude/settings.json"
 
 ! "$here/agent-locations" status >/dev/null || fail "status passed before install"
 "$here/agent-locations" install >/dev/null
@@ -29,8 +29,9 @@ starts = d["hooks"]["SessionStart"]
 assert starts[0]["hooks"][0]["command"] == "mine", d
 assert len(starts) == 2 and starts[1]["hooks"][0]["command"].endswith("claude-session-env.sh"), d
 pre = d["hooks"]["PreToolUse"]
-assert len(pre) == 2 and pre[0]["hooks"][0]["command"] == "pre-mine", d  # user's kept, stale copy replaced
-fleet = pre[1]
+assert len(pre) == 3 and pre[0]["hooks"][0]["command"] == "pre-mine", d  # user's kept, stale copy replaced
+assert pre[1] == {"matcher": "old", "hooks": [{"type": "command", "command": "audit-mine"}]}, d  # group-mate survives
+fleet = pre[2]
 assert fleet["hooks"][0]["command"].endswith("Enviroment/config/hooks/t3-fleet-host.py"), d
 assert re.search(fleet["matcher"], "mcp__t3-code__delegate_task") and re.search(fleet["matcher"], "mcp__t3-code__t3_thread_launch"), d
 assert not re.search(fleet["matcher"], "mcp__t3-code__create_threads") and not re.search(fleet["matcher"], "mcp__t3-code__t3_thread_read"), d

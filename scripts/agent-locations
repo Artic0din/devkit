@@ -63,7 +63,11 @@ if "claude-session-env.sh" not in json.dumps(starts):
 fleet = {"matcher": "^mcp__t3-code__(delegate_task|t3_thread_launch)$",
          # A missing script must not block: `python3 missing.py` exits 2, which Claude reads as "block".
          "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(fleet_hook)} ] || python3 {shlex.quote(fleet_hook)}"}]}
-pre = [e for e in hooks.get("PreToolUse", []) if "t3-fleet-host.py" not in json.dumps(e)]
+pre = []
+for group in hooks.get("PreToolUse", []):
+    kept = [h for h in group.get("hooks", []) if "t3-fleet-host.py" not in str(h.get("command", ""))]
+    if kept or not group.get("hooks"):
+        pre.append({**group, "hooks": kept})
 hooks["PreToolUse"] = pre + [fleet]
 tmp_path = path + ".tmp"
 with open(tmp_path, "w") as f:
