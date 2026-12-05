@@ -405,6 +405,17 @@ def test_escaped_and_spaced_names_and_call_tails() -> None:
         assert run_hook(source) == "", source
 
 
+def test_quoted_names_normalise_every_whitespace_run() -> None:
+    # Whitespace runs, escaped whitespace and padding inside a quoted name all read as one `_`.
+    for text in ('{"api  key": "example-value", "user": "bob"}', '{"api\\u0009key": "example-value", "user": "bob"}',
+                 '{" api key ": "example-value", "user": "bob"}', 'password:\n"api key": example-value\nuser: bob\n'):
+        output = run_hook(text)
+        assert output, f"secret passed through: {text!r}"
+        result = json.loads(output)
+        assert result["decision"] == "block" and "example-value" not in output, text
+        assert "bob" in result["reason"], f"sibling hidden: {text!r}"
+
+
 if __name__ == "__main__":
     test_published_filter_contract()
     test_inline_yaml()
@@ -425,6 +436,7 @@ if __name__ == "__main__":
     test_empty_key_owns_same_indent_sequence()
     test_list_item_keys_keep_siblings()
     test_escaped_and_spaced_names_and_call_tails()
+    test_quoted_names_normalise_every_whitespace_run()
     test_combined_string_response()
     for response in ({}, {"stdout": ""}, {"stderr": ""}):
         result = subprocess.run(
