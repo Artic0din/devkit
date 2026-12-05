@@ -13,6 +13,7 @@ which GitHub renders as a player when it sits on its own line between blank line
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import subprocess
@@ -31,6 +32,7 @@ CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
     ".gif": "image/gif",
     ".webp": "image/webp",
+    ".svg": "image/svg+xml",
     ".mp4": "video/mp4",
     ".mov": "video/quicktime",
     ".webm": "video/webm",
@@ -118,7 +120,7 @@ def upload(path: Path, content_type: str, data: bytes, repo_id: str, token: str)
         raise UploadError(f"{path}: HTTP {error.code} ({hint})") from None
     except urllib.error.URLError as error:
         raise UploadError(f"{path}: cannot reach GitHub: {error.reason}") from None
-    except (TimeoutError, OSError):
+    except (TimeoutError, OSError, http.client.HTTPException):
         raise UploadError(f"{path}: the upload timed out or the connection dropped") from None
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise UploadError(f"{path}: GitHub's response was not JSON") from None
@@ -133,6 +135,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("-R", "--repo", required=True, help="OWNER/REPO to upload under")
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args(argv)
+    if len(args.repo.split("/")) != 2 or "" in args.repo.split("/"):
+        parser.error("-R/--repo must be OWNER/REPO")
     try:
         checked = check_files(args.files)
         repo_id = gh("api", "--hostname", HOST, f"repos/{args.repo}", "--jq", ".id")

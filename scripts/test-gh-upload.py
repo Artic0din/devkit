@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -192,6 +193,18 @@ class GhUploadTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("missing.png: cannot read file", err)
         self.assertEqual(Handler.requests, [])
+
+    def test_repository_must_be_owner_and_name(self) -> None:
+        code, _, err = self.run_main("-R", "owner/repo/pulls/1", self.write("shot.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("OWNER/REPO", err)
+        self.assertEqual(Handler.requests, [])
+
+    def test_truncated_response_fails_cleanly(self) -> None:
+        with patch.object(gh_upload.json, "load", side_effect=http.client.IncompleteRead(b"")):
+            code, _, err = self.run_main("-R", "owner/repo", self.write("shot.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("connection dropped", err)
 
     def test_symlink_is_refused(self) -> None:
         secret = self.write("secret.txt", b"private")
