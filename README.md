@@ -73,7 +73,6 @@ For headless agent browsing on Apple Silicon Macs, see [Obscura](tools.md#obscur
 | `config/` | Per-tool settings and hooks to merge into place, plus the generated Cursor rule. |
 | `agents/` | Subagent definitions per tool format. |
 | `hooks/` | Hook scripts; the tool configs under `config/` currently reference `~/.claude/hooks/`. |
-| `.github/instructions/` | GitHub Copilot custom instructions, scoped by `applyTo`. |
 | `docs/` | Engineering standards referenced from `AGENTS.MD`. |
 | `templates/github/` | Default issue forms, PR templates, triage playbook and triage workflow caller; see [GitHub intake](docs/github-intake.md). |
 | `workflows/t3/` | Config-driven T3 Code durable workflows linked into `~/.t3/workflows/`; see [T3 Code workflows](docs/t3-workflows.md). |
