@@ -74,7 +74,7 @@ Max, Rex and Ace each run T3 Code and link to the other two with full access.
 T3's client load balancing (`loadBalancingEnabled`, per-host `loadBalancingWeights`) places only the threads Ryan starts from the composer, so any Mac can be the home host: the Mac running the parent thread.
 An agent's `delegate_task` or `t3_thread_launch` call without an `environmentId` runs on the home host, whatever its load, and `create_threads` always runs there.
 Spread every thread you start across the fleet by load, so the home host keeps headroom for the parent and interactive work.
-`hooks/t3-fleet-host.py`, installed by `scripts/agent-locations install`, blocks Claude Code's `delegate_task` and `t3_thread_launch` calls until they name a host.
+`/Users/ryanfoyle/Metisary/Enviroment/config/hooks/t3-fleet-host.py`, installed by `/Users/ryanfoyle/Metisary/Enviroment/config/scripts/agent-locations install`, blocks Claude Code's `delegate_task` and `t3_thread_launch` calls until they name a host.
 
 - Use the T3 tool for each job:
   - fleet capacity: `t3_environment_links`, then `t3_environment_read` per host;
