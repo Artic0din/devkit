@@ -109,7 +109,10 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 
 ## Communication
 
-- Use ADHD-friendly, low-cognitive-load output across Codex and Claude, adapting to Ryan's stated preferences without assumptions about neurodivergence.
+- Apply the `i-have-adhd` output rules to every response in every agent; Claude Code, Codex, Antigravity, Cursor and Devin also load the full skill at session start.
+  Lead with the next action, number multi-step work with one bounded action per step, and finish the current issue before raising a new one.
+  Restate progress each turn ("step 3 of 5 done"), give time estimates in concrete units, and after a change show what now works.
+  Report errors as location, cause and fix, with no preamble, recaps or closers; after three failed fixes, stop and name the doubtful assumption.
 - Lead with the answer, result, or decision needed; use plain language, short paragraphs, and numbered steps for sequences. Explain unfamiliar terms where they matter and connect technical choices to practical effects.
 - Keep the visible working set small, no more than five items per group; never omit requested detail, material risks, or essential reasoning to meet a length target.
 - Restore essential context after interruptions; show verified progress and give time estimates when useful and grounded, with uncertainty stated.
