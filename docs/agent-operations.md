@@ -82,12 +82,14 @@ Spread children across all three by load, so Max keeps headroom for the parent a
 - Send each child to the least-loaded host that has the repository as a T3 project: pass that host's `environmentId` and `projectId` in `target`.
   One capacity read serves a whole fan-out, so count the children already assigned to each host and spread the rest instead of sending them all to the same host.
   Keep work on uncommitted or unpushed changes in the parent thread, since no child sees them; keep work that needs simulators or signed-in browsers on Max.
-- Omit `isolation` for a linked-host child; the host rejects `"worktree"`.
-  With the current host settings (`defaultThreadEnvMode` `worktree`, `newWorktreesStartFromOrigin` `true`), the child starts in a fresh worktree on a new branch from `origin`'s default branch, so it cannot see unpushed commits.
+- Omit `isolation` for a linked-host child; `delegate_task` rejects `"worktree"` there.
+  T3 launches the child on that host with no workspace strategy, so the host's project settings decide where it runs.
+  With `defaultThreadEnvMode` `worktree` (the fleet default) it gets a fresh worktree on a new generated branch, based on `origin/<branch>` of whatever branch the host's project checkout is on when `newWorktreesStartFromOrigin` is on; it cannot see unpushed commits.
+  With `defaultThreadEnvMode` `local`, or a host checkout on a detached `HEAD`, it runs in the host's project checkout itself.
   Send linked hosts the work that loads a machine: tests and builds at a pushed SHA, and implementation of independent issues.
-  Keep code-only reviews on Max's scratch route above, since a linked-host child always gets a persistent worktree.
+  Keep code-only reviews on Max's scratch route above, since a linked-host child gets a T3 worktree, not a scratch folder.
 - For a linked-host child, name the pushed branch, PR or SHA in `task`.
-  The child moves its fresh branch to that commit (`git reset --hard <sha>` in its new worktree, so `HEAD` stays on a branch it owns), confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of falling back to the default branch.
+  The child creates a task branch at that commit (`git switch -c <task-branch> <sha>`; T3 follows a thread worktree's branch change), confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of working on the base it was given.
   Send a linked-host writer only when pushing is already authorized under the Git push rule; otherwise keep the writer on Max.
   The writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root, then pushes its branch and reports the branch and head SHA, since the parent cannot reach the linked host's worktree.
 - Send installs and builds to a host whose `disk` pressure reads `none`; Rex and Ace have small disks.
