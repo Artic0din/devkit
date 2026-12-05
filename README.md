@@ -86,6 +86,7 @@ For headless agent browsing on Apple Silicon Macs, see [Obscura](tools.md#obscur
 - `scripts/agent-job` runs one agent job in its own scratch folder, and optionally its own Colima profile, then cleans up.
 - `scripts/t3-settings-sync` keeps T3 Code settings the same across fleet Macs.
 - `scripts/t3-workflows` links DevKit's config-driven T3 Code durable workflows (`workflows/t3/*.ts`) into `~/.t3/workflows/` while keeping private host configs local (see [T3 Code workflows](docs/t3-workflows.md)).
+- `scripts/gh-upload -R OWNER/REPO FILE...` uploads PR and issue images or videos with the `gh` token and prints one embeddable line per file.
 - `scripts/provider-cleanup-check` and `scripts/fleet-verify` check a provider cleanup and the fleet's effective setup.
 - `scripts/release-version.py` and `scripts/generate-changelog.py` plan SemVer tags, enforce PR `## Release Notes`, and write automated releases and `CHANGELOG.md` (see [Releasing](docs/RELEASING.md)).
 
