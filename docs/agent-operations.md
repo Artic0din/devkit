@@ -88,11 +88,12 @@ Spread children across the fleet by load, so the home host keeps headroom for th
   With `defaultThreadEnvMode` `worktree` (the fleet default) it gets a fresh worktree on a new generated branch, based on `origin/<branch>` of whatever branch the host's project checkout is on when `newWorktreesStartFromOrigin` is on; it cannot see unpushed commits.
   With `defaultThreadEnvMode` `local`, or a host checkout on a detached `HEAD`, it runs in the host's project checkout itself.
   Send linked hosts the work that loads a machine: tests and builds at a pushed SHA, and implementation of independent issues.
-  Keep code-only reviews on the home host's scratch route above, since a linked-host child gets a T3 worktree, not a scratch folder.
+  Keep code-only reviews on the home host's scratch route above, since a linked-host child gets a T3 worktree or the host's project checkout, never a scratch folder.
 - For a linked-host child, name the pushed branch, PR or SHA in `task`.
-  The child creates a task branch at that commit (`git switch -c <task-branch> <sha>`; T3 follows a thread worktree's branch change), confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of working on the base it was given.
+  The child first confirms `git rev-parse --show-toplevel` is its own T3 worktree, not the host's project checkout, and reports a blocker without switching branches or running anything if it is not.
+  It then creates a task branch at that commit (`git switch -c <task-branch> <sha>`; T3 follows a thread worktree's branch change), confirms `git rev-parse HEAD` matches before working, and reports a blocker instead of working on the base it was given.
   Send a linked-host writer only when pushing is already authorized under the Git push rule; otherwise keep the writer on the home host.
-  The writer first confirms `git rev-parse --show-toplevel` is its own worktree, not the project root, then pushes its branch and reports the branch and head SHA, since the parent cannot reach the linked host's worktree.
+  The writer pushes its branch and reports the branch and head SHA, since the parent cannot reach the linked host's worktree.
 - Send installs and builds to a host whose `disk` pressure reads `none`; Rex and Ace have small disks.
 - Run `gh` on the host where the thread runs: each Mac's T3 can read its own keychain token, while `ssh <host> gh` cannot unlock that keychain and reports the token as invalid.
 - Name the host in each child's title and in the reply, so the fleet split stays visible.
