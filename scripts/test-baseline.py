@@ -299,6 +299,39 @@ class PullRequestHygieneTests(unittest.TestCase):
         result = self.run_step(AUTHOR="dependabot[bot]", TITLE="Bump x from 1 to 2", BODY="Generated with [tool](x)")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_rejects_draft_pull_requests(self) -> None:
+        result = self.run_step(DRAFT="true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Pull request is a draft", result.stderr)
+        self.assertEqual(self.run_step(DRAFT="false").returncode, 0)
+        self.assertEqual(self.run_step(DRAFT="true", AUTHOR="dependabot[bot]", TITLE="Bump x").returncode, 0)
+
+    def test_rejects_closing_keywords_in_own_commits(self) -> None:
+        for message in ("fix(x): y\n\nFixes #12", "fix(x): y\n\ncloses o/r#3 too", "fix(x): y\n\nResolves https://github.com/o/r/issues/9"):
+            with self.subTest(message=message):
+                result = self.run_step(commits=[{"sha": "a" * 40, "login": "author", "message": message}])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Commit aaaaaaaa", result.stderr)
+        for message in ("fix(x): y\n\nAdd @radix-ui/themes and run on @MainActor.", "fix(x): y\n\nRefs #12; hotfix #12; a fix of #12",
+                        "fix(x): y\n\nQuote `Fixes #12` in docs."):
+            with self.subTest(message=message):
+                result = self.run_step(commits=[{"sha": "b" * 40, "login": "author", "message": message}])
+                self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_step(commits=[{"sha": "c" * 40, "login": "upstream", "message": "Fixes #1"}])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_requires_eli5_when_the_template_has_one(self) -> None:
+        self.assertEqual(self.run_step(BODY="No summary").returncode, 0, "no template, no requirement")
+        self.change(".github/pull_request_template.md")
+        (self.root / ".github/pull_request_template.md").write_text("## What changed\n\n## ELI5\n")
+        self.git("commit", "-q", "-am", "docs: template with ELI5")
+        self.base = self.git("rev-parse", "HEAD")
+        result = self.run_step(head=self.base, BODY="## What changed\nA thing.")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Pull request body has no ELI5 section", result.stderr)
+        self.assertEqual(self.run_step(head=self.base, BODY="## What changed\nA thing.\n\n  ## ELI5\nIt works.").returncode, 0)
+        self.assertEqual(self.run_step(head=self.base, BODY="", AUTHOR="renovate[bot]", TITLE="Update x").returncode, 0)
+
     def test_rejects_forbidden_paths_added_or_modified_at_any_depth(self) -> None:
         result = self.run_step(head=self.change("web/node_modules/pkg/index.js"))
         self.assertNotEqual(result.returncode, 0)
