@@ -85,8 +85,11 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - PR: prefer fix/rewrite PR then merge, not close + duplicate direct commit.
 - PR quality: assume generated code may come from weaker AI. Review/improve before land; full rewrite okay when cleaner.
 - UI change PR: include before/after pictures. Sanitize first; no secrets, personal/private data, internal-only identifiers, or other sensitive content. Unsafe capture: state blocker; never upload.
-- PR/issue image upload: never computer use/browser. `curl -s "https://uploads.github.com/user-attachments/assets?name=<file>&content_type=<mime>&repository_id=$(gh api repos/<owner>/<repo> --jq .id)" -X POST -H "Authorization: Bearer $(gh auth token)" -H "Accept: application/json" --data-binary @<file>` → response `.url`: images embed as `![alt](url)`, video as a bare URL line so GitHub renders a player. Same CDN as drag-drop, inherits repo visibility, uploads are permanent. Images/video only (422 = bad type, 404 = bad repo id/no push); other artifacts or endpoint failure: prerelease asset or repo-approved artifact store.
-- `gh --attach` (repeatable, on `gh issue|pr create|edit|comment`) supersedes that curl once shipped: unmerged as of gh 2.98.0 (`cli/cli#14186`), so feature-detect, never assume. `gh attach` is an unrelated extension (`enthus-appdev/gh-attach`): pushes repo blobs to `refs/uploads/`, 400s at ~60KB+. Never use it for proof media.
+- PR/issue images and video: upload with the `gh` token, never a browser, computer use or a session cookie; uploads are permanent and inherit the repository's visibility.
+  With `gh` 2.99.0 or later and push access to the repository, pass `--attach <file>` to `gh pr create|edit|comment` or `gh issue create|edit|comment`.
+  For any other body, such as a T3 `pull_request_*` call, a review or a release, run `/Users/ryanfoyle/Metisary/Enviroment/config/scripts/gh-upload -R <owner>/<repo> <file>...` with the target repository and paste the lines it prints: images as Markdown, and each video URL on its own line with a blank line before and after, so GitHub renders a player.
+  Other file types, or an upload that still fails: a prerelease asset or the repository's approved artifact store.
+  Never install or use the cookie-based `gh attach` extension (`sudosubin/gh-attach`).
 - Explicit land of own draft PR: ignore draft; mark ready if needed; continue.
 - `fix ci` = consent to pull, commit, push; use `gh run list/view`; fix/rerun until green with backoff polling.
 - T3 `pull_request_merge`: pass `headSha` from a `pull_request_read` made after the last push as `expectedHeadSha`, in full; a SHA that doesn't match the current head is rejected.

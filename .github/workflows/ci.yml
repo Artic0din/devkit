@@ -41,6 +41,9 @@ jobs:
       - name: Test agent jobs, xcodebuild shim and session hook (offline, synthetic)
         run: python3 scripts/test-agent-job.py
 
+      - name: Test gh-upload (offline, synthetic)
+        run: python3 scripts/test-gh-upload.py
+
       - name: Test agent sweep schedule (offline, synthetic)
         run: scripts/test-agent-sweep-schedule
 

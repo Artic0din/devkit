@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Upload images or videos to GitHub's user-attachments CDN with the gh CLI's token, and
+print one embeddable line per file for a PR, issue or comment body.
+
+  gh-upload -R OWNER/REPO FILE...
+
+No browser session or cookie is needed: the github.com token from `gh auth token` is
+enough when its account can push to the repository. Uploads are permanent and inherit the
+repository's visibility. Images print as Markdown images; videos print as a bare URL,
+which GitHub renders as a player when it sits on its own line between blank lines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOST = "github.com"
+# The endpoint is undocumented; it is what the web UI's drag-and-drop uploads to.
+UPLOAD_URL = "https://uploads.github.com/user-attachments/assets"
+CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+}
+STATUS_HINTS = {
+    401: "the gh token was rejected; run `gh auth status` on this Mac",
+    404: "unknown repository, or this account cannot push to it",
+    422: "GitHub refused the file type or size",
+}
+
+
+class UploadError(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib keeps the Authorization header across redirects, so never follow one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def gh(*args: str) -> str:
+    try:
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    except FileNotFoundError as error:
+        raise UploadError("gh is not installed or not on PATH") from error
+    if result.returncode != 0:
+        raise UploadError(f"gh {' '.join(args[:2])} failed: {result.stderr.strip()[:200]}")
+    return result.stdout.strip()
+
+
+def check_files(paths: list[Path]) -> list[tuple[Path, str, bytes]]:
+    """Validate and read every file before any upload, since uploads cannot be undone."""
+    checked = []
+    for path in paths:
+        content_type = CONTENT_TYPES.get(path.suffix.lower())
+        if content_type is None:
+            allowed = ", ".join(sorted(CONTENT_TYPES))
+            raise UploadError(f"{path}: unsupported type; use one of {allowed}")
+        try:
+            checked.append((path, content_type, path.read_bytes()))
+        except OSError as error:
+            raise UploadError(f"{path}: cannot read file: {error.strerror}") from error
+    return checked
+
+
+def embed(path: Path, content_type: str, url: str) -> str:
+    if content_type.startswith("video/"):
+        return url
+    alt = " ".join(path.stem.split())
+    for character in "\\[]":
+        alt = alt.replace(character, f"\\{character}")
+    return f"![{alt}]({url})"
+
+
+def upload(path: Path, content_type: str, data: bytes, repo_id: str, token: str) -> str:
+    query = urllib.parse.urlencode(
+        {"name": path.name, "content_type": content_type, "repository_id": repo_id}
+    )
+    request = urllib.request.Request(
+        f"{UPLOAD_URL}?{query}",
+        data=data,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": content_type,
+        },
+    )
+    # Diagnostics stay fixed text: a response body could echo the request's credentials.
+    try:
+        with OPENER.open(request, timeout=120) as response:
+            body = json.load(response)
+    except urllib.error.HTTPError as error:
+        hint = STATUS_HINTS.get(error.code, "unexpected response")
+        raise UploadError(f"{path}: HTTP {error.code} ({hint})") from None
+    except urllib.error.URLError as error:
+        raise UploadError(f"{path}: cannot reach GitHub: {error.reason}") from None
+    except (TimeoutError, OSError):
+        raise UploadError(f"{path}: the upload timed out or the connection dropped") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise UploadError(f"{path}: GitHub's response was not JSON") from None
+    url = body.get("url") if isinstance(body, dict) else None
+    if not isinstance(url, str) or not url.startswith(f"https://{HOST}/"):
+        raise UploadError(f"{path}: GitHub's response had no attachment URL")
+    return embed(path, content_type, url)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("-R", "--repo", required=True, help="OWNER/REPO to upload under")
+    parser.add_argument("files", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        checked = check_files(args.files)
+        repo_id = gh("api", "--hostname", HOST, f"repos/{args.repo}", "--jq", ".id")
+        token = gh("auth", "token", "--hostname", HOST)
+        for path, content_type, data in checked:
+            print(upload(path, content_type, data, repo_id, token))
+    except UploadError as error:
+        print(f"gh-upload: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
