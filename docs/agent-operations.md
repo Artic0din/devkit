@@ -72,9 +72,9 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 
 Max, Rex and Ace each run T3 Code and link to the other two with full access.
 T3's client load balancing (`loadBalancingEnabled`, per-host `loadBalancingWeights`) places only the threads Ryan starts from the composer, so any Mac can be the home host: the Mac running the parent thread.
-An agent's `delegate_task`, `t3_thread_launch` or `create_threads` call without an `environmentId` runs on the home host, whatever its load.
+An agent's `delegate_task` or `t3_thread_launch` call without an `environmentId` runs on the home host, whatever its load, and `create_threads` always runs there.
 Spread every thread you start across the fleet by load, so the home host keeps headroom for the parent and interactive work.
-`hooks/t3-fleet-host.py`, installed by `scripts/agent-locations install`, blocks those calls in Claude Code and Codex until they name a host.
+`hooks/t3-fleet-host.py`, installed by `scripts/agent-locations install`, blocks Claude Code's `delegate_task` and `t3_thread_launch` calls until they name a host.
 
 - Use the T3 tool for each job:
   - fleet capacity: `t3_environment_links`, then `t3_environment_read` per host;
@@ -82,7 +82,8 @@ Spread every thread you start across the fleet by load, so the home host keeps h
   - a host's projects: `t3_project_list` with its `environmentId`;
   - PR waits and recurring sweeps: the `watch_pull_request` rule under PR / CI and the `schedule_task` rule above.
 - Before dispatching children or starting a heavy build, test or install, read capacity for the home host and each reachable linked host and compare `machine.pressure`, `cpuUsedPercent`, `memoryAvailableGb` and `diskFreeGb`.
-- Send each child or new thread to the least-loaded host that has the repository as a T3 project: pass that host's `environmentId` and `projectId` in `target` for `delegate_task` and each `create_threads` entry, or as `environmentId` and `projectId` for `t3_thread_launch`.
+- Send each child or new thread to the least-loaded host that has the repository as a T3 project: pass that host's `environmentId` and `projectId` in `target` for `delegate_task`, or as `environmentId` and `projectId` for `t3_thread_launch`.
+  For top-level threads on another host, call `t3_thread_launch` once per thread; `create_threads` ignores `target.environmentId`.
   Pass the home host's own `environmentId` when it is least loaded or the work needs its local state; it keeps `isolation` `"worktree"`.
   One capacity read serves a whole fan-out, so count the children already assigned to each host and spread the rest instead of sending them all to the same host.
   Keep work on uncommitted or unpushed changes in the parent thread, since no child sees them; keep work that needs simulators or signed-in browsers on the host that has them.

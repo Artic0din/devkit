@@ -17,8 +17,8 @@ def run(event: object) -> subprocess.CompletedProcess:
     return subprocess.run(["python3", str(HOOK)], input=text, capture_output=True, text=True)
 
 
-def call(tool: str, tool_input: dict, server: str = "t3-code") -> dict:
-    return {"hook_event_name": "PreToolUse", "tool_name": f"mcp__{server}__{tool}", "tool_input": tool_input}
+def call(tool: str, tool_input: dict) -> dict:
+    return {"hook_event_name": "PreToolUse", "tool_name": f"mcp__t3-code__{tool}", "tool_input": tool_input}
 
 
 class T3FleetHostHookTest(unittest.TestCase):
@@ -41,16 +41,9 @@ class T3FleetHostHookTest(unittest.TestCase):
         self.assert_blocked(run(call("t3_thread_launch", {"title": "x"})))
         self.assert_allowed(run(call("t3_thread_launch", {"title": "x", "environmentId": HOST})))
 
-    def test_create_threads_needs_every_thread_placed(self) -> None:
-        placed = {"target": {"environmentId": HOST}}
-        self.assert_allowed(run(call("create_threads", {"threads": [placed, placed]})))
-        self.assert_blocked(run(call("create_threads", {"threads": [placed, {"prompt": "x"}]})))
-        self.assert_blocked(run(call("create_threads", {"threads": []})))
-
-    def test_codex_server_spelling_is_covered(self) -> None:
-        self.assert_blocked(run(call("t3_thread_launch", {"title": "x"}, server="t3_code")))
-
     def test_other_tools_and_bad_input_pass(self) -> None:
+        # create_threads always runs on the caller's Mac, so naming a host would change nothing.
+        self.assert_allowed(run(call("create_threads", {"threads": [{"prompt": "x"}]})))
         self.assert_allowed(run(call("t3_thread_read", {"threadId": "x"})))
         self.assert_allowed(run({"tool_name": "Bash", "tool_input": {"command": "ls"}}))
         self.assert_allowed(run("not json"))

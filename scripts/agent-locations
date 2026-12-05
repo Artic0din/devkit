@@ -2,8 +2,8 @@
 # agent-locations: keep every agent's worktrees and temp files in one place on this Mac.
 #
 #   agent-locations install   create the folders, point Claude Code at them, put the
-#                             agent tool shims on its PATH, make Claude Code and Codex
-#                             name a fleet host for new T3 threads, and link the folders
+#                             agent tool shims on its PATH, make it name a fleet host
+#                             for new T3 threads, and link the folders
 #                             Cursor, Codex and T3 can't be told to move
 #   agent-locations status    show what is in place
 #
@@ -16,7 +16,6 @@ settings="$HOME/.claude/settings.json"
 hook="$CANONICAL_CONFIG_ROOT/hooks/claude-worktree.py"
 session_hook="$CANONICAL_CONFIG_ROOT/hooks/claude-session-env.sh"
 fleet_hook="$CANONICAL_CONFIG_ROOT/hooks/t3-fleet-host.py"
-codex_hooks="$HOME/.codex/hooks.json"
 # Folders these apps hardcode (no setting exists), each replaced by a link into the shared root.
 # shortcut: a symlink can break if an app update recreates its folder; status reports that.
 links=("$HOME/.cursor/worktrees=$wt/cursor" "$HOME/.codex/worktrees=$wt/codex" "$HOME/.t3/scratch=$scratch/t3")
@@ -44,25 +43,9 @@ case "${1:-}" in
     mkdir -p "$wt"/{claude,codex,cursor,t3} "$scratch"/{claude,codex,cursor,t3}
     for pair in "${links[@]}"; do link_into "${pair%%=*}" "${pair#*=}"; done
     mkdir -p "$(dirname "$settings")"
-    python3 -I - "$settings" "$hook" "$wt" "$scratch/claude" "$session_hook" "$fleet_hook" "$codex_hooks" <<'PY'
+    python3 -I - "$settings" "$hook" "$wt" "$scratch/claude" "$session_hook" "$fleet_hook" <<'PY'
 import json, os, shlex, sys
-path, hook, wt, tmp, session_hook, fleet_hook, codex_hooks = sys.argv[1:]
-
-def save(file, data):
-    tmp_path = file + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, file)
-
-def add_fleet_hook(data):
-    # PreToolUse keeps the user's other entries; ours is added once.
-    pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    if "t3-fleet-host.py" not in json.dumps(pre):
-        pre.append({"matcher": "^mcp__t3[-_]code__(delegate_task|t3_thread_launch|create_threads)$",
-                    # A missing script must not block: `python3 missing.py` exits 2, which hosts read as "block".
-                    "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(fleet_hook)} ] || python3 {shlex.quote(fleet_hook)}"}]})
-
+path, hook, wt, tmp, session_hook, fleet_hook = sys.argv[1:]
 data = json.load(open(path)) if os.path.exists(path) else {}
 data.setdefault("env", {})["CLAUDE_CODE_TMPDIR"] = tmp
 cmd = f"AGENT_WORKTREES_ROOT={shlex.quote(wt)} python3 {shlex.quote(hook)}"
@@ -76,12 +59,17 @@ for event, verb in (("WorktreeCreate", "create"), ("WorktreeRemove", "remove")):
 starts = hooks.setdefault("SessionStart", [])
 if "claude-session-env.sh" not in json.dumps(starts):
     starts.append({"hooks": [{"type": "command", "command": f"bash {shlex.quote(session_hook)}"}]})
-add_fleet_hook(data)
-save(path, data)
-if os.path.isdir(os.path.dirname(codex_hooks)):  # Codex installed
-    codex = json.load(open(codex_hooks)) if os.path.exists(codex_hooks) else {}
-    add_fleet_hook(codex)
-    save(codex_hooks, codex)
+# PreToolUse keeps the user's other entries; ours replaces any older copy of itself.
+fleet = {"matcher": "^mcp__t3-code__(delegate_task|t3_thread_launch)$",
+         # A missing script must not block: `python3 missing.py` exits 2, which Claude reads as "block".
+         "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(fleet_hook)} ] || python3 {shlex.quote(fleet_hook)}"}]}
+pre = [e for e in hooks.get("PreToolUse", []) if "t3-fleet-host.py" not in json.dumps(e)]
+hooks["PreToolUse"] = pre + [fleet]
+tmp_path = path + ".tmp"
+with open(tmp_path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp_path, path)
 PY
     echo "installed: worktrees in $wt/<tool>, scratch in $scratch/<tool>"
     ;;
@@ -92,9 +80,9 @@ PY
       [[ -d "$(dirname "$src")" ]] || { echo "n/a   $src (app not installed)"; continue; }
       if [[ -L "$src" && "$(readlink "$src")" == "$dst" ]]; then echo "ok    $src -> $dst"; else echo "DRIFT $src is not a link to $dst"; ok=1; fi
     done
-    python3 -I - "$settings" "$scratch/claude" "$codex_hooks" <<'PY' || ok=1
-import json, os, sys
-path, tmp, codex_hooks = sys.argv[1:]
+    python3 -I - "$settings" "$scratch/claude" "$fleet_hook" <<'PY' || ok=1
+import json, shlex, sys
+path, tmp, fleet_hook = sys.argv[1:]
 try:
     data = json.load(open(path))
 except (OSError, ValueError):
@@ -102,16 +90,12 @@ except (OSError, ValueError):
 good = data.get("env", {}).get("CLAUDE_CODE_TMPDIR") == tmp
 hooks = all("claude-worktree.py" in json.dumps(data.get("hooks", {}).get(e, [])) for e in ("WorktreeCreate", "WorktreeRemove"))
 hooks = hooks and "claude-session-env.sh" in json.dumps(data.get("hooks", {}).get("SessionStart", []))
-fleet = "t3-fleet-host.py" in json.dumps(data.get("hooks", {}).get("PreToolUse", []))
-if os.path.isdir(os.path.dirname(codex_hooks)):
-    try:
-        codex = json.load(open(codex_hooks))
-    except (OSError, ValueError):
-        codex = {}
-    fleet = fleet and "t3-fleet-host.py" in json.dumps(codex.get("hooks", {}).get("PreToolUse", []))
+fleet = {"matcher": "^mcp__t3-code__(delegate_task|t3_thread_launch)$",
+         "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(fleet_hook)} ] || python3 {shlex.quote(fleet_hook)}"}]}
+fleet = fleet in data.get("hooks", {}).get("PreToolUse", [])
 print(("ok   " if good else "DRIFT") + f" Claude Code CLAUDE_CODE_TMPDIR={tmp}")
 print(("ok   " if hooks else "DRIFT") + " Claude Code worktree and session hooks")
-print(("ok   " if fleet else "DRIFT") + " Claude Code and Codex T3 fleet host hook")
+print(("ok   " if fleet else "DRIFT") + " Claude Code T3 fleet host hook")
 sys.exit(0 if good and hooks and fleet else 1)
 PY
     exit $ok
