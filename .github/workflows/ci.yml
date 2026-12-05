@@ -27,7 +27,7 @@ jobs:
           scripts/cursor-rule --check
 
       - name: Keep AGENTS.MD under 200 lines
-        run: test "$(wc -l < AGENTS.MD)" -lt 200 || { echo "AGENTS.MD has $(wc -l < AGENTS.MD) lines; keep it under 200" >&2; exit 1; }
+        run: test "$(grep -c "" AGENTS.MD)" -lt 200 || { echo "AGENTS.MD has $(grep -c "" AGENTS.MD) lines; keep it under 200" >&2; exit 1; }
 
       - name: Test published PR head checks
         run: python3 scripts/test-pr-head-check.py
