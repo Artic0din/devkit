@@ -6,6 +6,20 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.23.0] - 2026-12-05
+
+### Features
+
+- **Scripts**: Upload PR and issue media with the gh token ([#143](https://github.com/Artic0din/devkit/pull/143), [`401d75ff`](https://github.com/Artic0din/devkit/commit/401d75ff))
+
+### Documentation
+
+- **Agents**: Scope review-fix rules and require resolving every thread ([`943d5310`](https://github.com/Artic0din/devkit/commit/943d5310))
+- **Review**: Limit review fixes to PR scope and rate every finding ([#139](https://github.com/Artic0din/devkit/pull/139), [`e4ee70a4`](https://github.com/Artic0din/devkit/commit/e4ee70a4))
+- **Agents**: Keep PRs small and reference their tasks ([#140](https://github.com/Artic0din/devkit/pull/140), [`60cd2b61`](https://github.com/Artic0din/devkit/commit/60cd2b61))
+- **Agents**: Spread T3 Code subagents across the fleet ([#141](https://github.com/Artic0din/devkit/pull/141), [`803fa8d2`](https://github.com/Artic0din/devkit/commit/803fa8d2))
+- **Agents**: Correct T3 Code rules against T3 source ([#142](https://github.com/Artic0din/devkit/pull/142), [`b04c6fc5`](https://github.com/Artic0din/devkit/commit/b04c6fc5))
+
 ## [0.22.0] - 2026-11-29
 
 ### Features
