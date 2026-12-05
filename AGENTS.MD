@@ -52,49 +52,22 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 
 ## Engineering standards
 
-Full standard: [engineering-constitution.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/engineering-constitution.md) — binding, wins all conflicts unless repository specific rules overwrite. Essence:
-
-- MVP by default for every project: build the smallest complete solution that meets agreed requirements and current operating needs.
-- Defer speculative features, scale, and extensibility; preserve explicit production requirements, security, privacy, data integrity, accessibility basics, and validation.
-- YAGNI: build for demonstrated needs. KISS: prefer the simplest understandable design and existing/native tools. DRY: share business rules and knowledge, not merely similar-looking code.
-- Root cause first. Diagnose before changing code; hypothesize 3–4 causes, confirm with evidence, then fix. Triage error source first: IDE/editor panel (language-server false positives, may lag the version) vs CLI/terminal (tooling) vs runtime logs (app error). Don't fix a phantom that doesn't reproduce in the CLI.
 - "Why isn't this working?" about anything: diagnose it live yourself (reproduce it, read the logs, query the running service and its config) before answering. Never wait for Ryan to ask for each check.
 - Questions about Ryan's own apps, servers or setup: check the live instance first (running service, config, logs, Dockhand), then the project's source repository, then official docs. Never present a third-party listing or generic install guide as Ryan's setup; label anything not checked on his system as unverified.
 - Before validating a moved or renamed repository, verify the Git root, local tool-environment and generated paths, and the exact current and remote SHAs.
 - Suspiciously perfect = investigate. A 200 returning empty or zeroed data is not a success with data; when output looks clean, confirm it's working, not silently failing gracefully.
-- No workarounds presented as final solutions. If unavoidable: label temporary, state risk, state correct fix.
-- Fix a shared root cause where affected callers converge; similar-looking code alone does not justify a shared abstraction.
-- Correctness > speed. Maintainability > convenience.
-- Make the best decision that will elevate all three in this order: the user experience (UX), developer experience (DX), and agent experience (AX) always, without breaking anything.
-- Done = agreed scope works end-to-end + relevant failure/loading/empty states + appropriate tests/checks + affected docs updated + no new lint/type/build errors; disclose material limitations and when to revisit them.
 
 ## Code
 
-- Strict typing: no `any` (TS), typed public signatures + specific exceptions (Python), no implicit unwraps (Swift).
-- Defensive checks at external boundaries only (network, user input, parsed files, env). Don't null-check what the type system proves.
-- Descriptive names; named constants for meaningful fixed values, configuration for values that vary; no hardcoded secrets or commented-out code.
-- Files >300 lines or functions >50 lines → evaluate splitting.
-- Every async operation has loading and error states. No unhandled promises, no silent failures.
-- No new dependencies if the feature is <50 lines to build. Each dependency is a maintenance and security cost.
 - Dates: never UTC-derived local dates. JS: local component extraction. Python: `datetime.now(tz=ZoneInfo("Australia/Melbourne"))`. Swift: `Calendar.current`.
-- Verify external contracts before coding: query API endpoints for real field names; verify entity/symbol names exist.
-- After an additive diff, grep for each new symbol — green build doesn't prove additions landed.
-- When updating a value (count, version, date, name), grep the OLD value across the whole scope, not just the changed line — a fact in 2+ places updated in 1 is a silent inconsistency.
-- Copy error messages and hashes from output, never retype or paraphrase.
 - The shell is zsh: pass multi-word arguments as arrays or run them with `bash -c`; never name a variable `status`.
 
 ## Tests
 
-- Required in the same PR for: new public API, new endpoint/route, new DB operation, significant behaviour change, bug fix.
-- Bug-fix TDD: failing test that reproduces the bug, verify it fails for the expected reason, then fix.
 - Critical logic (money, energy, control commands, scheduling): tests FIRST, exact numeric assertions.
-- Test behaviour, not implementation. Real fakes over mocks for contracts under test.
 
 ## Git + PRs
 
-- Conventional commits, messages AND PR titles: `{type}({scope}): {description}`. Types: feat, fix, test, refactor, perf, docs, style, chore, ci, build, revert. No others.
-- Commit bodies: wrap 72, explain what + why. Never `fixes #N` or @mentions in commit messages — `Fixes #N` goes in the PR body.
-- Keep PRs small and focused on one logical change. Large diffs reduce review quality. Split independent changes into separate PRs.
 - For task-backed PRs, reference the task in the PR title, branch name, or description so Kody can check the PR against its requirements. See [Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation) and [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning).
 - Prefactoring separate from feature (own commit minimum, own PR preferred). Drive-by fixes → separate PR or issue, never the feature diff.
 - Never run whole-repo formatters on files you didn't change.
@@ -147,13 +120,6 @@ Full standard: [engineering-constitution.md](/Users/ryanfoyle/Metisary/Enviromen
 - No emojis in UI.
 - Must meet or exceed the Apple Human Interface Guidelines.
 - Cut taglines, helper text and secondary labels. If a screen needs them to make sense, fix the layout.
-
-## Docs
-
-- Markdown: semantic line breaks (one sentence per line). Mermaid for diagrams. Link, don't duplicate.
-- CHANGELOG.md: Keep a Changelog format; every PR with a user-visible change adds under `[Unreleased]`, unless the repository generates `CHANGELOG.md` automatically.
-- Code comments for non-obvious WHY (constraints, invariants). Never WHAT, never task references.
-- Update docs, readme or wiki in the same change that invalidates them — stale docs mislead.
 
 ## Documentation & Research
 
