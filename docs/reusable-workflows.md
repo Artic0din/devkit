@@ -31,12 +31,15 @@ On pull requests, the `pr-hygiene` job fails when:
 - the title is not a Conventional Commit;
 - a commit authored by the pull request's author has a non-conventional headline (merge commits and `Revert "…"` are skipped, and synced upstream commits by other authors are not checked; past GitHub's 250-commit listing limit, commits are matched by the author's email from the listed ones, with a warning when none of those is the author's);
 - the body, or one of those commits, carries agent attribution: an agent `Co-Authored-By` trailer, a `Generated with [`, `Created with` or `Made with [` footer, or a "responding on behalf of" note (human co-author trailers pass, and text inside code spans, code blocks or quotation marks is ignored, so a PR can describe the patterns);
+- one of those commits closes an issue from its message (`Fixes #12`, `closes owner/repo#3`, or a full issue URL), since the closing reference belongs in the body;
+- the pull request is a draft;
+- the base branch's pull request template has an ELI5 heading and the body has none;
 - the diff adds or changes a path listed in `forbidden-paths`.
 
 Bot authors skip every check except forbidden paths.
 Attribution is allowed when a line of the base branch's pull request template (`pull_request_template.md` at the root, in `.github/` or `docs/`, or a `PULL_REQUEST_TEMPLATE/` folder) asks for AI disclosure without banning it; the job prints which template allowed it.
 The match is wording-based, per clause: a clause such as "Disclose AI assistance" allows attribution, and one such as "Do not include AI attribution" does not.
-Callers add `types: [opened, edited, synchronize, reopened]` to `pull_request` so a title or body edit re-runs the check, and grant `pull-requests: read` so the job can list the pull request's commits.
+Callers add `types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]` to `pull_request` so a title, body or draft change re-runs the check, and grant `pull-requests: read` so the job can list the pull request's commits.
 Grant it in the same caller change that bumps the pin: a called workflow cannot exceed its caller's permissions, so without it the whole baseline workflow fails to start, `Repository baseline` included.
 
 This checks path presence, not file contents, agent behavior, builds, or platform-specific requirements.
@@ -51,7 +54,7 @@ Paths remain case-sensitive on Linux.
 
 1. Wait for the DevKit path-confinement fix to merge and record its reviewed full commit SHA.
    Replace only the existing baseline job's `uses` value with `Artic0din/devkit/.github/workflows/baseline.yml@` followed by that SHA.
-   Keep the job ID and `required-files` unchanged; add `types: [opened, edited, synchronize, reopened]` to `pull_request` and grant `pull-requests: read` in the same change.
+   Keep the job ID and `required-files` unchanged; add `types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]` to `pull_request` and grant `pull-requests: read` in the same change.
 2. Confirm the caller can access DevKit through its GitHub Actions policy, including private-repository callers.
    No token or inherited secrets are needed for this public workflow; allow the workflow and its checkout action if policies restrict allowed actions.
 3. Run the caller's real pull-request checks and compare its required-check names before merging the caller update.
