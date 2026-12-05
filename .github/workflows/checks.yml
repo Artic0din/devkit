@@ -12,3 +12,5 @@ jobs:
     uses: ./.github/workflows/baseline.yml
     with:
       required-files: README.md, .gitignore, AGENTS.MD
+      # The release workflow writes CHANGELOG.md on main; pull requests never edit it by hand.
+      forbidden-paths: node_modules, CHANGELOG.md
