@@ -216,17 +216,25 @@ class AgentSweepTest(unittest.TestCase):
         spm = self.worktree("spm")
         (spm / ".deriveddata/x/SourcePackages/checkouts/dep/.git").mkdir(parents=True)
         (spm / "iosApp/.spm-packages/checkouts/dep/.git").mkdir(parents=True)
+        # Untracked work is discarded once idle; only an ignored secret inside it keeps the worktree.
         untracked_secret = self.worktree("untracked-secret")
         (untracked_secret / "notes").mkdir()
         (untracked_secret / "notes/todo.md").write_text("x")
+        (untracked_secret / "notes/.gitignore").write_text(".env.local\n")
         (untracked_secret / "notes/.env.local").write_text("TOKEN=x")
+        untracked_code = self.worktree("untracked-code")
+        for f in ("src/keyboard.browser.test.ts", "tests/test_import_track_keys.py",
+                  ".validation/venv313/lib/packaging/_tokenizer.py"):
+            (untracked_code / f).parent.mkdir(parents=True, exist_ok=True)
+            (untracked_code / f).write_text("x")
         (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
         self.commit("ignore-everything")
         sh(self.repo, "git", "push", "-q", "origin", "main")
         output = self.worktree("output")
         for f in ("build.log", "tsconfig.tsbuildinfo", ".t3/setup-done", "notes/decisions.tsv",
                   ".env.example", "config/kodus.env.sample", ".deriveddata/x/checkouts/dep/.git/HEAD",
-                  "app/.venv314/lib/packaging/_tokenizer.py"):
+                  "app/.venv314/lib/packaging/_tokenizer.py", "venv313/lib/packaging/_tokenizer.py",
+                  "src/keyboard.css", "monkey.png"):
             (output / f).parent.mkdir(parents=True, exist_ok=True)
             (output / f).write_text("x")
         secrets = {}
@@ -249,6 +257,8 @@ class AgentSweepTest(unittest.TestCase):
         self.assertFalse(spm.exists())
         self.assertIn("could be secrets", self.line(report, f"{untracked_secret}\t"))
         self.assertTrue((untracked_secret / "notes/.env.local").exists())
+        self.assertIn("\tremove\t", self.line(report, f"{untracked_code}\t"))
+        self.assertFalse(untracked_code.exists())
         for f, wt in secrets.items():
             self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
             self.assertTrue(wt.exists(), f)
