@@ -8,10 +8,12 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -24,6 +26,47 @@ _loader.exec_module(sync)
 
 T0 = time.time() - 10_000
 
+# Code spliced into the host script of one fake Mac, just before it runs read_host or write_host.
+CLOCK_10S_AHEAD = """
+import time as _time
+_real_time = _time.time
+_time.time = lambda: _real_time() + 10
+"""
+SLOW_SETTINGS_WRITE = """
+_real_write = write_atomic
+def write_atomic(path, text):
+    if path.name == "settings.json":
+        __import__("time").sleep(0.5)
+    _real_write(path, text)
+"""
+PAUSE_AFTER_FIRST_WRITE = """
+_real_write = write_atomic
+_done = []
+def write_atomic(path, text):
+    _real_write(path, text)
+    _done.append(path)
+    if len(_done) == 1:
+        (HOME / "mid-write").touch()
+        __import__("time").sleep(1)
+"""
+CRASH_ON_SECOND_WRITE = """
+_real_write = write_atomic
+_done = []
+def write_atomic(path, text):
+    _done.append(path)
+    if len(_done) == 2:
+        raise SystemExit("simulated crash")
+    _real_write(path, text)
+"""
+T3_EDITS_CLIENT_SETTINGS_MID_WRITE = """
+_real_write = write_atomic
+def write_atomic(path, text):
+    _real_write(path, text)
+    if path.name == "settings.json":
+        client = path.with_name("client-settings.json")
+        client.write_text(json.dumps(dict(json.loads(client.read_text()), voiceMicrophone="ace-mic")))
+"""
+
 
 class Fleet:
     """Three Macs as temp HOME folders. The fake ssh layer runs the real host script in each."""
@@ -31,7 +74,9 @@ class Fleet:
     def __init__(self, tmp: Path):
         self.tmp = tmp
         self.down: set[str] = set()
-        self.before_write = {}  # host -> callable run just before that host's write call
+        self.before_write = {}  # host -> callable run once, just before that host's next write call
+        self.gates = {}  # host -> callable run before every write call to that host
+        self.inject = {}  # (host, "read" | "write") -> code spliced into the host script
         self.write_calls: list[str] = []
 
     def home(self, host: str) -> Path:
@@ -66,10 +111,15 @@ class Fleet:
     def run_on(self, host: str, src: str, local: bool):
         if host in self.down:
             return subprocess.CompletedProcess([host], 255, "", f"ssh: connect to host {host}: Operation timed out")
-        if "print(json.dumps(write_host(" in src:
+        kind = "write" if "print(json.dumps(write_host(" in src else "read"
+        if kind == "write":
             self.write_calls.append(host)
             if host in self.before_write:
                 self.before_write.pop(host)()
+            if host in self.gates:
+                self.gates[host]()
+        if (host, kind) in self.inject:
+            src = src.replace("\nprint(json.dumps(", f"\n{self.inject[host, kind]}\nprint(json.dumps(", 1)
         home = self.home(host)
         home.mkdir(parents=True, exist_ok=True)
         env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": os.environ.get("PATH", "")}
@@ -174,21 +224,82 @@ class ConvergenceTest(FleetTestCase):
         for host in sync.FLEET:
             self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "fallbackModelSelection": None})
 
-    def test_first_run_without_state_takes_the_newest_file_per_differing_key(self):
+    def test_first_run_without_state_takes_max_values_for_every_differing_key(self):
         self.fleet.put("max", "settings.json", {"chatWidth": 900, "theme": "dark", "maxOnly": 1}, T0 + 10)
-        self.fleet.put("rex", "settings.json", {"chatWidth": 1000, "theme": "dark"}, T0 + 30)
+        self.fleet.put("rex", "settings.json", {"chatWidth": 1000, "theme": "dark", "rexOnly": 2}, T0 + 30)
         self.fleet.put("ace", "settings.json", {"chatWidth": 1100, "theme": "light"}, T0 + 20)
         rc, out = self.fleet.sync(local="ace")
         self.assertEqual(rc, 0)
         self.assertEqual(changes(out), [
-            "ace\tsettings.json\tchatWidth\tfrom rex",
+            "ace\tsettings.json\tchatWidth\tfrom max",
             "ace\tsettings.json\tmaxOnly\tfrom max",
-            "ace\tsettings.json\ttheme\tfrom rex",
-            "max\tsettings.json\tchatWidth\tfrom rex",
+            "ace\tsettings.json\trexOnly\tfrom rex",
+            "ace\tsettings.json\ttheme\tfrom max",
+            "max\tsettings.json\trexOnly\tfrom rex",
+            "rex\tsettings.json\tchatWidth\tfrom max",
             "rex\tsettings.json\tmaxOnly\tfrom max",
         ])
         for host in sync.FLEET:
-            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1000, "theme": "dark", "maxOnly": 1})
+            self.assertEqual(self.fleet.get(host, "settings.json"),
+                             {"chatWidth": 900, "theme": "dark", "maxOnly": 1, "rexOnly": 2})
+
+    def test_a_reset_mac_takes_the_fleet_values_and_cannot_overwrite_or_delete_them(self):
+        self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
+        shutil.rmtree(self.fleet.home("max") / ".t3")
+        self.fleet.put("max", "settings.json", {"chatWidth": 700}, time.time())
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "theme": "dark"})
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 13})
+
+    def test_deleting_models_md_on_one_mac_removes_it_everywhere(self):
+        for host in sync.FLEET:
+            self.fleet.put(host, "models.md", "# defaults: 3\n", T0)
+        self.seed_in_sync()
+        self.fleet.path("rex", "models.md").unlink()
+        rc, out = self.fleet.sync()
+        self.assertEqual(changes(out), [
+            "ace\tmodels.md\t(whole file)\tfrom rex",
+            "max\tmodels.md\t(whole file)\tfrom rex",
+        ])
+        for host in sync.FLEET:
+            self.assertIsNone(self.fleet.get(host, "models.md"))
+
+    def test_a_mac_whose_clock_runs_10s_ahead_does_not_beat_a_later_edit(self):
+        self.seed_in_sync()
+        now = time.time()
+        self.fleet.inject["ace", "read"] = CLOCK_10S_AHEAD
+        self.fleet.edit("ace", "settings.json", now - 20 + 10, chatWidth=1100)  # real time now-20, on ace's clock
+        self.fleet.edit("max", "settings.json", now - 15, chatWidth=1000)
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1000})
+
+    def test_a_stale_desktop_rewrite_of_an_old_value_is_reverted_not_spread(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.sync()
+        self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)  # T3 on rex saves its old in-memory copy
+        rc, out = self.fleet.sync()
+        self.assertEqual(changes(out), ["rex\tclient-settings.json\tfontSizeCode\tfrom max"])
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 14})
+
+    def test_after_a_fresh_desktop_save_the_old_value_is_a_real_edit_again(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.sync()
+        self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 14}, time.time() + 1)  # T3 restarted and saved a fresh copy
+        self.fleet.sync()
+        self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 2)
+        rc, out = self.fleet.sync()
+        self.assertEqual(changes(out), [
+            "ace\tclient-settings.json\tfontSizeCode\tfrom rex",
+            "max\tclient-settings.json\tfontSizeCode\tfrom rex",
+        ])
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 13})
 
     def test_a_tie_is_broken_by_fleet_order_whichever_mac_runs(self):
         for local in sync.FLEET:
@@ -266,6 +377,76 @@ class FailureTest(FleetTestCase):
             self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "theme": "light"})
 
 
+    def test_a_settings_file_edited_while_another_is_written_is_not_overwritten(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.inject["ace", "write"] = T3_EDITS_CLIENT_SETTINGS_MID_WRITE
+        rc, out = self.fleet.sync()
+        self.assertIn("ace\tclient-settings.json\tskipped: changed during sync, next run retries", out)
+        self.assertEqual(self.fleet.get("ace", "client-settings.json"), {"fontSizeCode": 13, "voiceMicrophone": "ace-mic"})
+        del self.fleet.inject["ace", "write"]
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 14, "voiceMicrophone": "ace-mic"})
+
+    def test_a_crash_between_the_settings_write_and_the_state_write_keeps_the_winning_value(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.edit("rex", "settings.json", T0 + 200, theme="light")
+        self.fleet.inject["rex", "write"] = CRASH_ON_SECOND_WRITE
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 1)
+        self.assertIn("rex\twrite failed: simulated crash", out)
+        del self.fleet.inject["rex", "write"]
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "theme": "light"})
+        self.assertEqual(changes(self.fleet.sync()[1]), [])
+
+
+class ConcurrencyTest(FleetTestCase):
+    def test_two_orchestrators_writing_one_mac_at_once_land_one_write(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.inject["rex", "write"] = SLOW_SETTINGS_WRITE
+        self.fleet.gates["rex"] = threading.Barrier(2, timeout=30).wait
+        buf = io.StringIO()
+        with patch.object(sync, "run_on", side_effect=self.fleet.run_on), patch("sys.stdout", buf):
+            threads = [threading.Thread(target=sync.sync_locked, args=(local, [h for h in sync.FLEET if h != local], True))
+                       for local in ("max", "ace")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        out = buf.getvalue()
+        self.assertEqual(out.count("rex\tsettings.json\tchatWidth\tfrom max"), 1, out)
+        self.assertEqual(out.count("rex\tsettings.json\tskipped: changed during sync, next run retries"), 1, out)
+        del self.fleet.inject["rex", "write"], self.fleet.gates["rex"]
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
+        self.assertEqual(changes(self.fleet.sync()[1]), [])
+
+    def test_a_read_during_a_write_sees_the_file_and_state_together(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.inject["rex", "write"] = PAUSE_AFTER_FIRST_WRITE
+        marker = self.fleet.home("rex") / "mid-write"
+        with patch.object(sync, "run_on", side_effect=self.fleet.run_on), patch("sys.stdout", io.StringIO()):
+            writer = threading.Thread(target=sync.sync_locked, args=("max", ["rex"], True))
+            writer.start()
+            deadline = time.time() + 30
+            while not marker.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            raw = sync.call("rex", False, "read_host()")
+            writer.join()
+        self.assertTrue(marker.exists())
+        on_disk = json.loads(raw["files"]["settings.json"]["text"])["chatWidth"]
+        self.assertEqual(raw["state"]["settings.json"]["chatWidth"]["hash"], sync.digest(on_disk))
+
+
 class ProjectOverrideTest(FleetTestCase):
     def add_project(self, host: str, pid: str, remote):
         repo = self.fleet.home(host) / "Projects" / pid
@@ -317,7 +498,58 @@ class ProjectOverrideTest(FleetTestCase):
         self.assertEqual(self.fleet.get("ace", "settings.json")["projectScriptOverrides"], {"a-local": [{"id": "mine"}]})
 
 
+    def molt_fleet(self):
+        molt = "https://github.com/Artic0din/Molt.git"
+        for host in sync.FLEET:
+            self.add_project(host, f"{host[0]}-molt", molt)
+            self.fleet.put(host, "settings.json", {
+                "chatWidth": 900,
+                "projectSettingsOverrides": {f"{host[0]}-molt": {"defaultAutoPull": False}},
+            }, T0)
+        self.assertEqual(self.fleet.sync()[0], 0)
+
+    def test_a_failed_project_probe_does_not_let_a_stale_override_win_later(self):
+        self.molt_fleet()
+        self.fleet.edit("max", "settings.json", T0 + 200, projectSettingsOverrides={"m-molt": {"defaultAutoPull": True}})
+        self.fleet.edit("ace", "settings.json", T0 + 300, chatWidth=1000)
+        self.fleet.inject["ace", "read"] = "project_rows = lambda: []"
+        self.fleet.sync()
+        del self.fleet.inject["ace", "read"]
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {
+                "chatWidth": 1000,
+                "projectSettingsOverrides": {f"{host[0]}-molt": {"defaultAutoPull": True}},
+            })
+
+    def test_one_project_whose_git_times_out_does_not_hide_the_others(self):
+        self.molt_fleet()
+        self.add_project("ace", "a-bad", "https://github.com/Artic0din/bad.git")
+        self.fleet.inject["ace", "read"] = '''
+_real_git = git
+def git(root, *args):
+    if root.endswith("a-bad"):
+        raise subprocess.TimeoutExpired("git", 5)
+    return _real_git(root, *args)
+'''
+        self.fleet.edit("max", "settings.json", T0 + 200, projectSettingsOverrides={"m-molt": {"defaultAutoPull": True}})
+        rc, out = self.fleet.sync(apply=False)
+        self.assertIn("ace\tsettings.json\tprojectSettingsOverrides/github.com/artic0din/molt\tfrom max", out)
+
+
 class HelpersTest(unittest.TestCase):
+    def test_a_bonjour_suffix_is_stripped_from_the_local_host_name(self):
+        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Rex-2\n", "")):
+            self.assertEqual(sync.local_host(), "rex")
+
+    def test_a_mac_outside_the_fleet_without_host_args_exits_with_an_error(self):
+        err = io.StringIO()
+        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "MacBook-Pro\n", "")), \
+             patch.object(sync, "sync") as run_sync, patch("sys.stderr", err):
+            self.assertEqual(sync.main([]), 2)
+        run_sync.assert_not_called()
+        self.assertIn("macbook-pro", err.getvalue())
+
     def test_canonical_repo_key_normalizes_https_and_ssh_remotes(self):
         self.assertEqual(sync.canonical_repo_key("https://github.com/Artic0din/Molt.git"), "github.com/artic0din/molt")
         self.assertEqual(sync.canonical_repo_key("https://github.com:443/Artic0din/Molt.git"), "github.com/artic0din/molt")
