@@ -9,8 +9,8 @@ wt="$HOME/Metisary/Enviroment/worktrees" scratch="$HOME/Metisary/Enviroment/scra
 mkdir -p "$HOME/.cursor/worktrees/repo/a" "$HOME/.codex" "$HOME/.t3/scratch/job" "$HOME/.claude" "$HOME/Metisary/Enviroment/config/hooks"
 echo x > "$HOME/.cursor/worktrees/repo/a/file"
 echo x > "$HOME/.t3/scratch/job/out"
-touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh"
-echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}]}}' > "$HOME/.claude/settings.json"
+touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py"
+echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "pre-mine"}]}, {"matcher": "old", "hooks": [{"type": "command", "command": "python3 /old/t3-fleet-host.py"}, {"type": "command", "command": "audit-mine"}]}]}}' > "$HOME/.claude/settings.json"
 
 ! "$here/agent-locations" status >/dev/null || fail "status passed before install"
 "$here/agent-locations" install >/dev/null
@@ -20,7 +20,7 @@ echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}],
 [[ "$(readlink "$HOME/.t3/scratch")" == "$scratch/t3" ]] || fail "t3 scratch not linked"
 [[ -f "$wt/cursor/repo/a/file" && -f "$scratch/t3/job/out" ]] || fail "contents not moved"
 python3 -I - "$HOME/.claude/settings.json" "$scratch/claude" <<'PY' || fail "settings wrong"
-import json, sys
+import json, re, sys
 d = json.load(open(sys.argv[1]))
 assert d["model"] == "opus" and d["env"]["KEEP"] == "1" and "Stop" in d["hooks"], d
 assert d["env"]["CLAUDE_CODE_TMPDIR"] == sys.argv[2], d
@@ -28,9 +28,16 @@ assert d["hooks"]["WorktreeCreate"][0]["hooks"][0]["command"].endswith("claude-w
 starts = d["hooks"]["SessionStart"]
 assert starts[0]["hooks"][0]["command"] == "mine", d
 assert len(starts) == 2 and starts[1]["hooks"][0]["command"].endswith("claude-session-env.sh"), d
+pre = d["hooks"]["PreToolUse"]
+assert len(pre) == 3 and pre[0]["hooks"][0]["command"] == "pre-mine", d  # user's kept, stale copy replaced
+assert pre[1] == {"matcher": "old", "hooks": [{"type": "command", "command": "audit-mine"}]}, d  # group-mate survives
+fleet = pre[2]
+assert fleet["hooks"][0]["command"].endswith("Enviroment/config/hooks/t3-fleet-host.py"), d
+assert re.search(fleet["matcher"], "mcp__t3-code__delegate_task") and re.search(fleet["matcher"], "mcp__t3-code__t3_thread_launch"), d
+assert not re.search(fleet["matcher"], "mcp__t3-code__create_threads") and not re.search(fleet["matcher"], "mcp__t3-code__t3_thread_read"), d
 PY
 "$here/agent-locations" status >/dev/null || fail "status drift after install"
 rm "$HOME/.codex/worktrees"; ln -s "$tmp/external" "$HOME/.codex/worktrees"
 ! "$here/agent-locations" install >/dev/null 2>&1 || fail "install repointed a foreign link"
 [[ "$(readlink "$HOME/.codex/worktrees")" == "$tmp/external" ]] || fail "foreign link changed"
-echo "PASS: install links folders, moves contents, keeps settings, adds the session hook once, is idempotent"
+echo "PASS: install links folders, moves contents, keeps settings, adds the session and fleet hooks once, is idempotent"

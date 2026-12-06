@@ -40,7 +40,10 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 - Isolate every parallel subagent from the main worktree and staged changes: persistent worktrees belong in `/Users/ryanfoyle/Metisary/Enviroment/worktrees/<tool>/`; scratch files go in `/Users/ryanfoyle/Metisary/Enviroment/scratch/<tool>/`, never `/tmp`.
 - Never let agents write to a shared inventory file or to staged files. Each returns its result; the parent merges.
 - Maintain an expected-response roster; require findings, an explicit no-findings result, or a precise blocker from every scope, retry one failed response, and do not synthesize until coverage is complete.
-- In T3 Code, spread subagents across the fleet (Max, Rex, Ace) by load instead of stacking them on the Mac running the thread: [agent-operations.md#t3-code-fleet](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#t3-code-fleet).
+- In T3 Code, every `delegate_task` and `t3_thread_launch` call names its host.
+  First read `t3_environment_read` for Max, Rex and Ace, then pass the least-loaded host that has the project as `environmentId`.
+  Leaving out `environmentId` runs the thread on your own Mac, and `create_threads` always does; T3's load balancing only places threads Ryan starts from the composer.
+  Details: [agent-operations.md#t3-code-fleet](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#t3-code-fleet).
 
 ## Workspace hygiene
 

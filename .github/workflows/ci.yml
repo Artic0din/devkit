@@ -65,6 +65,9 @@ jobs:
       - name: Test Claude worktree hook (offline, synthetic)
         run: python3 hooks/test-claude-worktree.py
 
+      - name: Test T3 fleet host hook (offline, synthetic)
+        run: python3 hooks/test-t3-fleet-host.py
+
       - name: Test reusable baseline (offline, consumer fixtures)
         run: python3 scripts/test-baseline.py
 
