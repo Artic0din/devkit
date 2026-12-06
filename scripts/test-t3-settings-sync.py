@@ -444,7 +444,7 @@ class ConvergenceTest(FleetTestCase):
 
 
 class ClockTest(FleetTestCase):
-    """Versions order edits that saw each other; clocks only settle edits that did not."""
+    """An edit made on top of the newest value wins; corrected clocks settle everything else."""
 
     def test_a_skewed_orchestrator_cannot_stop_a_later_edit_winning(self):
         for skew in (30, -30):
@@ -478,6 +478,35 @@ class ClockTest(FleetTestCase):
                         self.assertEqual(self.fleet.sync(local=second)[0], 0)
                         for host in sync.FLEET:
                             self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": winner})
+
+    def test_the_last_save_wins_however_many_versions_the_other_side_made_apart(self):
+        """ace and max save while apart, one of them twice. Once they meet the later save wins, whether
+        ace's last save synced alone or is still pending."""
+        for ace_last in (False, True):
+            for pending in (False, True):
+                with self.subTest(ace_last=ace_last, pending=pending):
+                    self.restart()
+                    self.seed_in_sync()
+                    now = time.time()
+
+                    def save(host, width, ago, run=True):
+                        self.fleet.edit(host, "settings.json", now - ago, chatWidth=width)
+                        if run:
+                            self.fleet.down = {"max", "rex"} if host == "ace" else {"ace"}
+                            self.assertEqual(self.fleet.sync(local=host)[0], 1)
+
+                    if ace_last:
+                        save("max", 1150, 50)
+                        save("max", 1200, 40)
+                        save("ace", 1100, 20, run=not pending)
+                    else:
+                        save("ace", 1000, 50)
+                        save("ace", 1100, 40, run=not pending)
+                        save("max", 1200, 20)
+                    self.fleet.down.clear()
+                    self.assertEqual(self.fleet.sync()[0], 0)
+                    for host in sync.FLEET:
+                        self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1100 if ace_last else 1200})
 
     def test_a_slow_project_scan_does_not_shift_a_macs_edit_times(self):
         for ace_after_max, winner in ((1, 1100), (-1, 1000)):

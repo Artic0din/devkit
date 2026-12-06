@@ -11,11 +11,11 @@ keys of settings.json and client-settings.json, plus keybindings.json and
 ~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
 settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
 ~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
-number the fleet shares, and when that version was made. A value that differs from its hash is
-an edit. An edit made on top of the newest version wins, whatever the clocks say, and becomes
-the next version; with no edit, the highest version wins. Edits that did not see each other,
-and versions made apart that reach the same number, are settled by when they were made: file
-mtimes, corrected for each Mac's clock offset. A Mac with no state for a file, new or with
+number, and when that version was made. A value that differs from its hash is an edit. Of the
+values held unchanged, the one made last wins. An edit whose synced hash is that value was made
+on top of it, so it wins whatever the clocks say and becomes the next version. Any other edit
+did not see it, and wins only if saved after it was made. Times are file mtimes, corrected for
+each Mac's clock offset. A Mac with no state for a file, new or with
 ~/.t3 reset, is joining it: its values rank last, and nothing is written to that file until a
 Mac with state for it answers. A Mac whose project ID for a repository changed is joining that
 repository's keys. A key that only joining or stale values could settle is left alone until a
@@ -24,7 +24,8 @@ three fleet Macs and takes Max's value wherever they differ.
 Also reports T3 Code server-runtime.json version skew.
 
 Known limits:
-- A value changed and changed back within one sync interval reads as no change.
+- A value changed and changed back within one sync interval reads as no change. Likewise, an
+  edit made apart from a fleet that changed the value away and back counts as made on top of it.
 - Deleting settings.json alone, while keeping its state, deletes those settings everywhere
   (.bak-fleet-sync keeps a copy).
 - Conflicts between edits that did not see each other are settled by the Macs' clocks, and an
@@ -447,21 +448,23 @@ def fleet_rank(name: str) -> tuple[int, str]:
     return (FLEET.index(name) if name in FLEET else len(FLEET), name)
 
 
-def rank(host: Host, file: str, key: str, top: int, top_at: float, made: dict) -> tuple:
-    """Lowest wins. `top` is the highest version held unchanged, made at `top_at`; `made` maps each
-    held (v, hash) to when it was made, so Macs holding the same version tie.
+def rank(host: Host, file: str, key: str, top: str | None, made: dict) -> tuple:
+    """Lowest wins. `made` maps the hash of each value held unchanged to when it was last made, so
+    Macs holding the same value tie; `top` is the hash made last. Version numbers are not compared:
+    Macs apart from each other count them separately.
 
-    0. An edit made on top of `top`, or newer than it: the latest save wins, then FLEET order.
-    1. A held version: the highest wins, then the later made, then FLEET order.
+    0. An edit whose synced hash is `top`, so made on top of it, or saved after `top` was made: the
+       latest save wins, then FLEET order.
+    1. A held value: the later made wins, then FLEET order.
     2. An edit that missed `top` and is older than it.
     3. A joining or stale value: present over MISSING, then FLEET order.
     """
+    entry = host.entry(file, key)
     if host.holds(file, key):
-        entry = host.entry(file, key)
-        return (1, -entry["v"], -made[entry["v"], entry["hash"]], fleet_rank(host.name))
+        return (1, -made[entry["hash"]], fleet_rank(host.name))
     if host.demoted(file, key):
         return (3, host.value(file, key) is MISSING, fleet_rank(host.name))
-    current = host.entry(file, key)["v"] >= top or host.edited_at(file) > top_at
+    current = entry["hash"] == top or host.edited_at(file) > made.get(top, float("-inf"))
     return (0 if current else 2, -host.edited_at(file), fleet_rank(host.name))
 
 
@@ -491,14 +494,13 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
         parts = [h for h in hosts if h.addressable(file, key)]
         if not parts or file in waiting:
             continue
-        made: dict[tuple[int, str], float] = {}
+        made: dict[str, float] = {}
         for h in parts:
             if h.holds(file, key):
-                held = (h.entry(file, key)["v"], h.entry(file, key)["hash"])
+                held = h.entry(file, key)["hash"]
                 made[held] = max(made.get(held, float("-inf")), h.at(file, key))
-        top = max((v for v, _ in made), default=0)
-        top_at = max((at for (v, _), at in made.items() if v == top), default=float("-inf"))
-        winner = min(parts, key=lambda h: rank(h, file, key, top, top_at, made))
+        top = max(made, key=made.get, default=None)  # parts are in FLEET order, so a tie keeps the earlier Mac's
+        winner = min(parts, key=lambda h: rank(h, file, key, top, made))
         demoted = not winner.holds(file, key) and winner.demoted(file, key)
         if demoted and not (everyone and all(h.joining(file, key) for h in parts)):
             held_back.add(file)
