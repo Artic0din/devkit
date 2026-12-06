@@ -8,12 +8,15 @@ remote was deleted after merging) is removed at any age; any worktree idle for
 dead and removed with its branch, uncommitted and unmerged work included. Either
 way it must sit inside the scanned folders, is not on the default branch, and
 has no ignored file or folder outside rebuildable folders that looks like a
-secret (see secret_file; templates such as .env.example don't count). Locked worktrees, active or snoozed T3
-Code threads, and ones a process works in are kept. A branch with no worktree is
+secret (see secret_file; .env templates don't count). Locked worktrees, active
+or snoozed T3 Code threads, and ones a process works in are kept. Full clones in
+the shared worktree folder follow the same rules and are kept while they host
+worktrees; clones elsewhere are never removed. A branch with no worktree is
 removed only when it is merged: its tip is an ancestor of origin's default
 branch, or a merged PR on GitHub has exactly that tip as its head (squash
-merges). Scratch entries under the shared scratch folder idle for --days are
-removed too, except agent-job folders: a job whose runner and command are gone
+merges). Xcode DerivedData folders no build touched for 7 days are removed, and
+so are scratch entries idle for --scratch-days (default 3), except agent-job
+folders: a job whose runner and command are gone
 (none holds its lock) has exactly what it recorded removed, its Colima profile
 and disk included, at any age.
 """
@@ -82,6 +85,11 @@ def secret_file(name: str) -> bool:
 
 
 SCRATCH_ROOT = "~/Metisary/Enviroment/scratch"
+SCRATCH_IDLE_DAYS = 3  # Scratch is throwaway; a short window keeps it from filling the small disks.
+# Full clones agents made in the shared worktree folder follow the worktree rules; clones elsewhere are kept.
+CLONE_ROOT = "~/Metisary/Enviroment/worktrees"
+DERIVED_DATA = "~/Library/Developer/Xcode/DerivedData"
+DERIVED_DATA_IDLE_DAYS = 7
 SCRATCH_DEPTH = 3  # e.g. claude/claude-501/<project>/<session>: descend past active parents
 DEFAULT_IDLE_DAYS = 10  # Match T3 Code storageCleanup.worktreeAfterDays so snoozed threads keep worktrees.
 FETCH_TIMEOUT_S = 60
@@ -640,7 +648,7 @@ def newest_mtime(path: Path) -> float:
 def sweep_scratch(scratch: Optional[Path], apply: bool, cutoff: float, days: int, cwds: Optional[List[str]],
                   totals: Dict[str, int], emit, t3_activity: Optional[Dict[str, float]] = None,
                   t3_checked: bool = False) -> None:
-    """Remove scratch entries untouched for --days, descending into active folders to find idle ones."""
+    """Remove scratch entries untouched for days, descending into active folders to find idle ones."""
     if scratch is None or not scratch.is_dir() or cwds is None or (t3_checked and t3_activity is None):
         return
     now_ts = time.time()
@@ -687,16 +695,129 @@ def sweep_scratch(scratch: Optional[Path], apply: bool, cutoff: float, days: int
             visit(tool, 1)
 
 
+def t3_project_in(path: Path, root: Path, activity: Dict[str, float]) -> bool:
+    """A live T3 project sits at the clone, inside it, or between the clone root and the clone. Threads
+    working in a project folder record no worktree, so the project alone marks it as in use."""
+    targets = _norm_paths(str(path)) | _norm_paths(str(path.resolve()))
+    roots = _norm_paths(str(root))
+    for k in activity:
+        if not k.startswith("\0project:"):
+            continue
+        pp = k[len("\0project:"):]
+        for p in targets:
+            if p == pp or pp.startswith(p + "/") or (p.startswith(pp + "/") and any(pp.startswith(r + "/") for r in roots)):
+                return True
+    return False
+
+
+def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
+                  t3_activity: Optional[Dict[str, float]]) -> Dict[str, object]:
+    """Everything that decides a clone's fate, so the same check can run again just before removal."""
+    trees = worktrees(path)
+    busy = cwds is None or me.startswith(str(path)) or any(c == str(path) or c.startswith(str(path) + "/") for c in cwds)
+    real = str(path.resolve())
+    state = worktree_state(path)
+    stashes = len(git(path, "stash", "list").splitlines())
+    branch, sha = git(path, "branch", "--show-current"), git(path, "rev-parse", "HEAD")
+    tips = [line.split() for line in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines()]
+    unmerged = [name for name, tip in tips if not repo.merged(tip)]
+    done = bool(state) and not state[0] and not stashes and not unmerged and repo.finished(sha, branch)
+    now_ts = time.time()
+    idle = t3_activity is not None and max(last_activity(path), t3_path_stamp(path, real, t3_activity)) < now_ts - days * 86400
+    if len(trees) > 1:
+        reason = f"hosts {len(trees) - 1} worktree(s)"
+    elif busy:
+        reason = "a process may be working in it" if cwds is not None else "running processes could not be checked"
+    elif state is None:
+        reason = "git status failed"
+    elif t3_activity is None:
+        reason = "T3 thread activity could not be checked"
+    elif t3_project_in(path, root, t3_activity):
+        reason = "T3 project folder"
+    elif t3_holds_worktree(path, real, t3_activity, now_ts) or (not idle and not done):
+        reason = f"active in the last {days} days"
+    else:
+        reason = state[1]
+    return {"reason": reason, "state": state, "stashes": stashes, "unmerged": unmerged, "idle": idle, "sha": sha,
+            "branch": branch, "tips": tips}
+
+
+def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
+                t3_activity: Optional[Dict[str, float]], t3_db: Path, apply: bool, totals: Dict[str, int], emit) -> None:
+    """Remove a full clone in the shared worktree folder by the worktree rules: its work landed, or it
+    has been idle for --days. Unlike a worktree, its commits go with it, so the whole check runs again
+    with fresh T3 activity and processes just before removal."""
+    v = clone_verdict(path, root, repo, days, cwds, me, t3_activity)
+    kb = size_kb(path)
+    if v["reason"]:
+        totals["kept"] += 1
+        emit("clone", "keep", str(path), str(v["reason"]), kb)
+        return
+    state = v["state"]
+    lost = (["uncommitted changes"] if state[0] else []) + ([f"{v['stashes']} stash(es)"] if v["stashes"] else [])
+    unpushed = int(git(path, "rev-list", "--count", "--branches", "--not", "--remotes") or 0)
+    if unpushed:
+        lost.append(f"{unpushed} unpushed commit(s)")
+    elif v["unmerged"]:
+        lost.append("unmerged commits")
+    emit("clone", "remove", str(path), f"{f'idle {days}+ days' if v['idle'] else 'merged'} "
+         f"({'discards ' + ', '.join(lost) if lost else 'merged'})", kb)
+    totals["clones"] += 1
+    if not apply:
+        totals["reclaimable_kb"] += kb
+        return
+    again = clone_verdict(path, root, repo, days, process_cwds(), me, t3_worktree_activity(t3_db))
+    if again["reason"] or any(again[k] != v[k] for k in ("sha", "branch", "state", "stashes", "tips", "idle")):
+        emit("clone", "error", str(path), f"changed during the sweep; kept ({again['reason'] or 'new commits or edits'})")
+        return
+    try:
+        shutil.rmtree(path)
+        totals["freed_kb"] += kb
+    except OSError as err:
+        emit("clone", "error", str(path), str(err))
+
+
+def sweep_derived_data(root: Optional[Path], apply: bool, totals: Dict[str, int], emit) -> None:
+    """Remove Xcode DerivedData folders no build has touched for DERIVED_DATA_IDLE_DAYS. A build adds
+    logs and products, which updates the folders two levels down."""
+    if root is None or not root.is_dir():
+        return
+    cutoff = time.time() - DERIVED_DATA_IDLE_DAYS * 86400
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        try:
+            kids = list(entry.iterdir())
+            grandkids = [g for k in kids if k.is_dir() and not k.is_symlink() for g in k.iterdir()]
+            newest = max(p.lstat().st_mtime for p in [entry, *kids, *grandkids])
+        except OSError:
+            continue
+        if newest >= cutoff:
+            continue
+        kb = size_kb(entry)
+        emit("deriveddata", "remove", str(entry), f"unused {DERIVED_DATA_IDLE_DAYS}+ days, rebuildable", kb)
+        totals["deriveddata"] += 1
+        if not apply:
+            totals["reclaimable_kb"] += kb
+            continue
+        try:
+            shutil.rmtree(entry)
+            totals["freed_kb"] += kb
+        except OSError as err:
+            emit("deriveddata", "error", str(entry), str(err))
+
+
 def sweep(roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout,
-          scratch: Optional[Path] = None) -> Dict[str, int]:
+          scratch: Optional[Path] = None, scratch_days: Optional[int] = None, clone_roots: Optional[List[Path]] = None,
+          derived_data: Optional[Path] = None) -> Dict[str, int]:
     cwds = process_cwds()
     me = str(Path.cwd().resolve())
     now_start = time.time()
     cutoff = now_start - days * 86400
     t3_db = Path(os.environ.get("AGENT_SWEEP_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite")).expanduser()
     t3_activity = t3_worktree_activity(t3_db)
-    totals = {"worktrees": 0, "branches": 0, "node_modules": 0, "scratch": 0, "jobs": 0, "kept": 0, "freed_kb": 0,
-              "reclaimable_kb": 0}
+    totals = {"worktrees": 0, "branches": 0, "node_modules": 0, "scratch": 0, "jobs": 0, "clones": 0,
+              "deriveddata": 0, "kept": 0, "freed_kb": 0, "reclaimable_kb": 0}
 
     def emit(kind: str, verdict: str, path: str, why: str, kb: int = 0) -> None:
         print(f"{kind}\t{verdict}\t{human(kb) if kb else '-'}\t{path}\t{why}", file=out)
@@ -838,8 +959,14 @@ def sweep(roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout
                 git(path, "branch", "-D", name)
         if repo.pr_lookup_failed:
             emit("github", "warning", label, "merged-PR lookup failed; squash merges were not recognised")
+        clone_root = next((r for r in clone_roots or [] if str(main).startswith(str(r) + "/")), None)
+        if trees and clone_root:
+            sweep_clone(main, clone_root, repo, days, cwds, me, t3_activity, t3_db, apply, totals, emit)
 
-    sweep_scratch(scratch, apply, cutoff, days, cwds, totals, emit, t3_activity=t3_activity, t3_checked=True)
+    scratch_days = days if scratch_days is None else scratch_days
+    sweep_scratch(scratch, apply, now_start - scratch_days * 86400, scratch_days, cwds, totals, emit,
+                  t3_activity=t3_activity, t3_checked=True)
+    sweep_derived_data(derived_data, apply, totals, emit)
     if scratch is not None:
         totals["jobs"] = agent_job.sweep_jobs(scratch / agent_job.JOBS_TOOL, apply, emit)
 
@@ -857,17 +984,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("roots", nargs="*", help=f"folders to scan (default: {' '.join(DEFAULT_ROOTS)})")
     p.add_argument("--apply", action="store_true", help="remove what the report marks 'remove'")
     p.add_argument("--days", type=int, default=DEFAULT_IDLE_DAYS,
-                   help="idle days before an unmerged worktree, its node_modules or scratch is removed")
+                   help="idle days before an unmerged worktree, clone or its node_modules is removed")
+    p.add_argument("--scratch-days", type=int, default=SCRATCH_IDLE_DAYS, help="idle days before scratch is removed")
     p.add_argument("--no-fetch", action="store_true", help="skip 'git fetch --prune' before judging merges")
     a = p.parse_args(argv)
-    if a.days < 0:
-        p.error("--days must be 0 or more")
+    if a.days < 0 or a.scratch_days < 0:
+        p.error("--days and --scratch-days must be 0 or more")
     roots = [Path(r).expanduser().resolve() for r in (a.roots or DEFAULT_ROOTS)]
+    # Scratch, clones and DerivedData are only swept on a default run, never for folders named on the command line.
     scratch = None if a.roots else Path(SCRATCH_ROOT).expanduser().resolve()
-    t = sweep(roots, a.apply, a.days, not a.no_fetch, scratch=scratch)
+    clone_roots = [] if a.roots else [Path(CLONE_ROOT).expanduser().resolve()]
+    derived_data = None if a.roots else Path(DERIVED_DATA).expanduser()
+    t = sweep(roots, a.apply, a.days, not a.no_fetch, scratch=scratch, scratch_days=a.scratch_days,
+              clone_roots=clone_roots, derived_data=derived_data)
     done = f"freed {human(t['freed_kb'])}" if a.apply else f"reclaimable {human(t['reclaimable_kb'])}"
     print(f"summary\tworktrees={t['worktrees']} branches={t['branches']} node_modules={t['node_modules']} scratch={t['scratch']} "
-          f"jobs={t['jobs']} kept={t['kept']} {done}{'' if a.apply else ' (report only; rerun with --apply)'}")
+          f"jobs={t['jobs']} clones={t['clones']} deriveddata={t['deriveddata']} kept={t['kept']} {done}{'' if a.apply else ' (report only; rerun with --apply)'}")
     return 0
 
 

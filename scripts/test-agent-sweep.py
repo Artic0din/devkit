@@ -280,6 +280,103 @@ class AgentSweepTest(unittest.TestCase):
             self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
             self.assertTrue(wt.exists(), f)
 
+    def clone(self, where: Path) -> Path:
+        sh(self.tmp, "git", "clone", "-q", str(self.remote), str(where))
+        sh(where, "git", "remote", "set-url", "origin", "https://github.com/o/app.git")
+        sh(where, "git", "remote", "set-url", "--push", "origin", str(self.remote))
+        return where
+
+    def test_clones_in_the_worktrees_folder_follow_worktree_rules(self) -> None:
+        idle = self.clone(self.wts / "idle-clone")
+        sh(idle, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", idle)
+        self.age(idle)
+        landed = self.clone(self.wts / "landed-clone")
+        sh(landed, "git", "checkout", "-q", "-b", "landed")
+        tip = self.commit("landed-work", landed)
+        sh(landed, "git", "push", "-q", "origin", "landed")
+        Path(os.environ["AGENT_SWEEP_GH"] + ".sha").write_text(tip)
+        Path(os.environ["AGENT_SWEEP_GH"] + ".name").write_text("landed")
+        fresh = self.clone(self.wts / "fresh-clone")
+        sh(fresh, "git", "checkout", "-q", "-b", "wip")
+        self.commit("in-progress", fresh)
+        untouched = self.clone(self.wts / "untouched-clone")
+        secret = self.clone(self.wts / "secret-clone")
+        (secret / ".git/info/exclude").write_text(".env.local\n")
+        (secret / ".env.local").write_text("TOKEN=x")
+        self.age(secret)
+        host = self.clone(self.wts / "host-clone")
+        sh(host, "git", "worktree", "add", "-q", "-b", "side", str(self.tmp / "side"), "main")
+        self.age(host)
+        checkout = self.clone(self.tmp / "projects" / "checkout")
+        sh(checkout, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", checkout)
+        self.age(checkout)
+        # A T3 project folder: its threads record no worktreePath, so only the project marks it as in use.
+        t3_project = self.clone(self.wts / "t3-project")
+        sh(t3_project, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", t3_project)
+        self.age(t3_project)
+        con = sqlite3.connect(os.environ["AGENT_SWEEP_T3_DB"])
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        con.execute("INSERT INTO projection_projects VALUES ('p-clone', ?, NULL)", (str(t3_project),))
+        con.commit()
+        con.close()
+
+        buf = io.StringIO()
+        sweep_mod.sweep([self.tmp / "projects", self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        report = buf.getvalue()
+        self.assertIn("discards 1 unpushed commit(s)", self.line(report, f"{idle}\t"))
+        self.assertIn("\tremove\t", self.line(report, f"{landed}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{fresh}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{untouched}\t"))
+        self.assertIn("could be secrets", self.line(report, f"{secret}\t"))
+        self.assertIn("hosts 1 worktree(s)", self.line(report, f"{host}\t"))
+        self.assertNotIn(str(checkout), report)
+        self.assertIn("T3 project folder", self.line(report, f"{t3_project}\t"))
+        for gone in (idle, landed):
+            self.assertFalse(gone.exists(), gone)
+        for kept in (fresh, untouched, secret, host, checkout, t3_project):
+            self.assertTrue(kept.exists(), kept)
+
+    def test_unused_derived_data_removed(self) -> None:
+        dd = self.tmp / "DerivedData"
+        old, used = dd / "Old-abc", dd / "Used-def"
+        for f in (old / "Build/Products/app", old / "Logs/Build/a.xcactivitylog", used / "Build/Products/app"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x")
+        stamp = time.time() - 8 * 86400
+        for root, dirs, files in os.walk(old):
+            for name in dirs + files:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(old, (stamp, stamp))
+        # Old everywhere except a build log added this week two levels down.
+        for root, dirs, files in os.walk(used):
+            for name in dirs + files:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(used, (stamp, stamp))
+        (used / "Logs/Build").mkdir(parents=True)
+        os.utime(used / "Logs", (stamp, stamp))
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, derived_data=dd)
+        self.assertIn("unused 7+ days", self.line(buf.getvalue(), str(old)))
+        self.assertFalse(old.exists())
+        self.assertTrue(used.exists())
+
+    def test_scratch_has_its_own_idle_window(self) -> None:
+        scratch = self.tmp / "scratch"
+        entry = scratch / "claude" / "five-days-old"
+        entry.mkdir(parents=True)
+        (entry / "x").write_text("x")
+        stamp = time.time() - 5 * 86400
+        for p in (entry / "x", entry):
+            os.utime(p, (stamp, stamp))
+        sweep_mod.sweep([self.wts], True, 10, False, out=io.StringIO(), scratch=scratch)
+        self.assertTrue(entry.exists())
+        sweep_mod.sweep([self.wts], True, 10, False, out=io.StringIO(), scratch=scratch, scratch_days=3)
+        self.assertFalse(entry.exists())
+
     def test_missing_outside_worktree_is_not_pruned(self) -> None:
         outside = self.tmp / "elsewhere" / "gone"
         sh(self.repo, "git", "worktree", "add", "-q", "-b", "gone", str(outside), "main")
