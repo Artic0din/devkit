@@ -187,11 +187,12 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("active in the last 14 days", self.line(report, str(fresh)))
         report, _ = self.run_sweep(apply=True)
         self.assertIn("ignored file local.env", self.line(report, str(secret)))
-        self.assertIn("ignored file build", self.line(report, str(plain)))
+        self.assertIn("\tremove\t", self.line(report, str(plain)))
         self.assertIn("outside the scanned folders", self.line(report, str(outside)))
         self.assertIn("default branch", self.line(report, str(on_main)))
         for wt in (secret, outside, on_main):
             self.assertTrue(wt.exists(), wt)
+        self.assertFalse(plain.exists())
         self.assertTrue((secret / "local.env").exists())
         self.assertIn("main", sh(self.repo, "git", "branch", "--format=%(refname:short)").split())
 
@@ -209,6 +210,83 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("has submodules", self.line(report, str(subs)))
         self.assertTrue((inner / "s.env").exists())
         self.assertTrue(subs.exists())
+
+    def test_only_secret_looking_ignored_files_keep_a_worktree(self) -> None:
+        # Untracked, so git reports the folder whole: Swift package checkouts are nested repositories.
+        spm = self.worktree("spm")
+        (spm / ".deriveddata/x/SourcePackages/checkouts/dep/.git").mkdir(parents=True)
+        (spm / "iosApp/.spm-packages/checkouts/dep/.git").mkdir(parents=True)
+        # Untracked work is discarded once idle; only an ignored secret inside it keeps the worktree.
+        untracked_secret = self.worktree("untracked-secret")
+        (untracked_secret / "notes").mkdir()
+        (untracked_secret / "notes/todo.md").write_text("x")
+        (untracked_secret / "notes/.gitignore").write_text(".env.local\n")
+        (untracked_secret / "notes/.env.local").write_text("TOKEN=x")
+        untracked_code = self.worktree("untracked-code")
+        for f in ("src/keyboard.browser.test.ts", "tests/test_import_track_keys.py",
+                  ".validation/venv313/lib/packaging/_tokenizer.py", ".validation/venv313/pyvenv.cfg"):
+            (untracked_code / f).parent.mkdir(parents=True, exist_ok=True)
+            (untracked_code / f).write_text("x")
+        # Named like a virtual environment but a checkout with its own commits: kept.
+        venv_repo = self.worktree("venv-repo")
+        (venv_repo / "venv").mkdir()
+        sh(venv_repo / "venv", "git", "init", "-q")
+        self.commit("nested-work", venv_repo / "venv")
+        # An ignore file the sweep can't read hides what it ignores, so the worktree is kept.
+        hidden_rules = self.worktree("hidden-rules")
+        (hidden_rules / "config").mkdir()
+        (hidden_rules / "config/app.yml").write_text("x")
+        (hidden_rules / "config/.env.local").write_text("TOKEN=x")
+        (hidden_rules / "config/.gitignore").write_text(".env.local\n")
+        (hidden_rules / "config/.gitignore").chmod(0)
+        self.addCleanup(lambda: (hidden_rules / "config").is_dir() and (hidden_rules / "config/.gitignore").chmod(0o644))
+        (self.tmp / "vault").mkdir()
+        (self.tmp / "vault/env").write_text("TOKEN=x")
+        (self.tmp / "vault").chmod(0)
+        self.addCleanup((self.tmp / "vault").chmod, 0o755)
+        (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
+        self.commit("ignore-everything")
+        sh(self.repo, "git", "push", "-q", "origin", "main")
+        output = self.worktree("output")
+        for f in ("build.log", "tsconfig.tsbuildinfo", ".t3/setup-done", "notes/decisions.tsv",
+                  ".env.example", "config/kodus.env.sample", ".deriveddata/x/checkouts/dep/.git/HEAD",
+                  "app/.venv314/lib/packaging/_tokenizer.py", "app/.venv314/pyvenv.cfg",
+                  "venv313/lib/packaging/_tokenizer.py", "venv313/pyvenv.cfg",
+                  "src/keyboard.css", "monkey.png"):
+            (output / f).parent.mkdir(parents=True, exist_ok=True)
+            (output / f).write_text("x")
+        secrets = {}
+        for f in (".env.local", "certs/push.pem", "deploy.key", ".npmrc", "config/api-token.json",
+                  "service-credentials.yml", "vault/SECRET.txt.bak", "secrets/prod.yaml", "keys/gcp.json",
+                  ".ssh/config", ".dev.vars", "service-account.json", "infra/terraform.tfvars", ".pgpass",
+                  "id_dsa", "prod.env.bak", "terraform.tfstate.backup", ".venv-secrets/local.env",
+                  "deploy-key.pem.example", "tls/server.crt", "outer/unreadable/data.bin", "wg/privatekey"):
+            wt = self.worktree("s-" + f.replace("/", "-").replace(".", "-"))
+            (wt / f).parent.mkdir(parents=True, exist_ok=True)
+            (wt / f).write_text("x")
+            secrets[f] = wt
+        # An ignored secret symlink into a folder the sweep can't enter is judged by its name.
+        linked = self.worktree("s-linked-env")
+        (linked / ".env.local").symlink_to(self.tmp / "vault/env")
+        secrets[".env.local symlink"] = linked
+        locked = secrets["outer/unreadable/data.bin"] / "outer/unreadable"
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        report, _ = self.run_sweep(apply=True)
+        self.assertIn("\tremove\t", self.line(report, f"{output}\t"))
+        self.assertFalse(output.exists())
+        self.assertIn("\tremove\t", self.line(report, f"{spm}\t"))
+        self.assertFalse(spm.exists())
+        self.assertIn("could be secrets", self.line(report, f"{untracked_secret}\t"))
+        self.assertTrue((untracked_secret / "notes/.env.local").exists())
+        self.assertIn("\tremove\t", self.line(report, f"{untracked_code}\t"))
+        self.assertFalse(untracked_code.exists())
+        self.assertIn("nested repository venv", self.line(report, f"{venv_repo}\t"))
+        self.assertIn("unreadable", self.line(report, f"{hidden_rules}\t"))
+        self.assertTrue((hidden_rules / "config/.env.local").exists())
+        for f, wt in secrets.items():
+            self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
+            self.assertTrue(wt.exists(), f)
 
     def test_missing_outside_worktree_is_not_pruned(self) -> None:
         outside = self.tmp / "elsewhere" / "gone"
