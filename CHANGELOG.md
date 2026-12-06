@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.24.1] - 2026-12-06
+
+### Fixes
+
+- **Agent Sweep**: Keep finished worktrees only for secret-like files ([#154](https://github.com/Artic0din/devkit/pull/154), [`3d06a834`](https://github.com/Artic0din/devkit/commit/3d06a834))
+
 ## [0.24.0] - 2026-12-06
 
 ### Features
