@@ -110,6 +110,10 @@ class Fleet:
         path.write_text(value if name == "models.md" else json.dumps(value))
         os.utime(path, (at, at))
 
+    def state(self, host: str) -> dict:
+        path = self.home(host) / ".t3/userdata/fleet-sync-state.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
     def get(self, host: str, name: str):
         path = self.path(host, name)
         if not path.exists():
@@ -390,6 +394,43 @@ class ConvergenceTest(FleetTestCase):
             for host in sync.FLEET:
                 self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 15})
 
+    def test_a_stale_desktop_flush_changes_nothing_while_the_mac_with_the_newest_version_sleeps(self):
+        self.seed_in_sync()
+        self.fleet.down = {"max"}
+        self.fleet.edit("ace", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.assertEqual(self.fleet.sync()[0], 1)  # ace and rex reach v2; 13 is stale on rex
+        self.fleet.down = {"max", "ace"}
+        self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)  # T3 on rex saves its old copy
+        before = self.fleet.state("rex")
+        self.fleet.write_calls.clear()
+        self.assertEqual(self.fleet.sync(local="rex")[0], 1)
+        self.assertEqual(self.fleet.write_calls, [])
+        self.assertEqual(self.fleet.state("rex"), before)
+        self.assertEqual(self.fleet.get("rex", "client-settings.json"), {"fontSizeCode": 13})
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 14})
+
+    def test_a_joining_mac_cannot_beat_a_stale_desktop_value_now_or_later(self):
+        self.seed_in_sync()
+        self.fleet.down = {"max"}
+        self.fleet.edit("ace", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.sync()
+        self.fleet.down = {"ace"}
+        self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)
+        shutil.rmtree(self.fleet.home("max") / ".t3")
+        self.fleet.put("max", "client-settings.json", {"fontSizeCode": 12}, time.time())
+        rex_state = self.fleet.state("rex")["client-settings.json"]
+        self.assertEqual(self.fleet.sync()[0], 1)
+        self.assertEqual(self.fleet.state("rex")["client-settings.json"], rex_state)
+        self.assertEqual(self.fleet.get("max", "client-settings.json"), {"fontSizeCode": 12})
+        self.assertEqual(self.fleet.get("rex", "client-settings.json"), {"fontSizeCode": 13})
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 14})
+
     def test_dry_run_reports_and_writes_nothing(self):
         self.seed_in_sync()
         self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
@@ -450,6 +491,35 @@ class ClockTest(FleetTestCase):
                 self.fleet.sync()
                 for host in sync.FLEET:
                     self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": winner})
+
+
+    def test_versions_made_apart_are_settled_by_when_they_were_made_not_by_fleet_order(self):
+        """ace deletes models.md offline and its own run records the deletion; max writes a new
+        models.md while ace is away. Once they meet, the later of the two wins everywhere."""
+        def max_writes_without_ace(at):
+            self.fleet.down = {"ace"}
+            self.fleet.put("max", "models.md", "# max\n", at)
+            self.assertEqual(self.fleet.sync(local="max")[0], 1)
+
+        for ace_deletes_first in (True, False):
+            with self.subTest(ace_deletes_first=ace_deletes_first):
+                self.restart()
+                for host in sync.FLEET:
+                    self.fleet.put(host, "models.md", "# defaults: 3\n", T0)
+                self.seed_in_sync()
+                if not ace_deletes_first:
+                    max_writes_without_ace(T0 + 100)
+                self.fleet.path("ace", "models.md").unlink()
+                self.fleet.down = {"max", "rex"}
+                self.assertEqual(self.fleet.sync(local="ace")[0], 1)  # ace's own LaunchAgent, alone
+                recorded = self.fleet.state("ace")["models.md"][sync.WHOLE]
+                self.assertEqual((recorded["hash"], recorded["v"]), (sync.digest(sync.MISSING), 2))
+                if ace_deletes_first:
+                    max_writes_without_ace(time.time())
+                self.fleet.down.clear()
+                self.assertEqual(self.fleet.sync()[0], 0)
+                for host in sync.FLEET:
+                    self.assertEqual(self.fleet.get(host, "models.md"), "# max\n" if ace_deletes_first else None)
 
 
 class JoiningTest(FleetTestCase):
@@ -606,8 +676,8 @@ class ConcurrencyTest(FleetTestCase):
 
 
 class ProjectOverrideTest(FleetTestCase):
-    def add_project(self, host: str, pid: str, remote):
-        repo = self.fleet.home(host) / "Projects" / pid
+    def add_project(self, host: str, pid: str, remote, parent: str = "Projects"):
+        repo = self.fleet.home(host) / parent / pid
         repo.mkdir(parents=True)
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         if remote:
@@ -679,6 +749,25 @@ class ProjectOverrideTest(FleetTestCase):
                 "chatWidth": 1000,
                 "projectSettingsOverrides": {f"{host[0]}-molt": {"defaultAutoPull": True}},
             })
+
+    def test_a_rebound_project_id_takes_the_fleet_override_instead_of_deleting_it(self):
+        molt = "https://github.com/Artic0din/Molt.git"
+        override = {"defaultAutoPull": True}
+        for host in sync.FLEET:
+            pid = f"{host[0]}-molt"
+            self.add_project(host, pid, molt, "worktrees/molt" if host == "ace" else "Projects")
+            self.fleet.put(host, "settings.json", {"projectSettingsOverrides": {pid: override}}, T0)
+        self.assertEqual(self.fleet.sync()[0], 0)
+        self.add_project("ace", "a-primary", molt)  # the Molt key now resolves to a primary checkout with no override
+        self.fleet.down = {"max", "rex"}
+        self.fleet.sync(local="ace")
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync()[0], 0)
+        self.assertEqual(self.fleet.get("ace", "settings.json"),
+                         {"projectSettingsOverrides": {"a-molt": override, "a-primary": override}})
+        for host in ("max", "rex"):
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"projectSettingsOverrides": {f"{host[0]}-molt": override}})
+        self.assertEqual(changes(self.fleet.sync()[1]), [])
 
     def test_one_project_whose_git_times_out_does_not_hide_the_others(self):
         self.molt_fleet()

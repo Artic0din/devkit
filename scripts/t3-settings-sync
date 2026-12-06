@@ -13,11 +13,14 @@ settings overrides sync per repository, matched across Macs by Git remote. Each 
 ~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
 number the fleet shares, and when that version was made. A value that differs from its hash is
 an edit. An edit made on top of the newest version wins, whatever the clocks say, and becomes
-the next version; with no edit, the highest version wins. Edits that did not see each other
-are settled by their file mtimes, corrected for each Mac's clock offset. A Mac with no state for
-a file, new or with ~/.t3 reset, is joining it: its values rank last, and nothing is written to
-that file until a Mac with state for it answers. The very first run, when no Mac has state,
-waits for all three fleet Macs and takes Max's value wherever they differ.
+the next version; with no edit, the highest version wins. Edits that did not see each other,
+and versions made apart that reach the same number, are settled by when they were made: file
+mtimes, corrected for each Mac's clock offset. A Mac with no state for a file, new or with
+~/.t3 reset, is joining it: its values rank last, and nothing is written to that file until a
+Mac with state for it answers. A Mac whose project ID for a repository changed is joining that
+repository's keys. A key that only joining or stale values could settle is left alone until a
+Mac holding its version answers. The very first run, when no Mac has state, waits for all
+three fleet Macs and takes Max's value wherever they differ.
 Also reports T3 Code server-runtime.json version skew.
 
 Known limits:
@@ -26,6 +29,8 @@ Known limits:
   (.bak-fleet-sync keeps a copy).
 - Conflicts between edits that did not see each other are settled by the Macs' clocks, and an
   edit is timed by its file's mtime, which a later edit to another key in that file moves forward.
+  A deleted file is timed by the first run that finds it gone, which that Mac's LaunchAgent
+  starts within seconds; a deletion made while it is not loaded is timed later.
 - A crash between the client-settings.json write and the state write drops the stale guard for
   that write.
 - The T3 desktop app writes back its in-memory copy of client-settings.json, so there every value
@@ -339,11 +344,12 @@ STALE_LIMIT = 20
 class Host:
     """One Mac as read at the start of a run. `flat` maps (file, key) to every value present there.
 
-    `state` maps file -> key -> {hash, v, at[, stale]}: the key's last synced version on this Mac. A
-    file with no state here is one this Mac is joining. `mtimes`, `wrote` (each file's mtime after
-    sync last wrote it) and every stored `at` are on this Mac's clock, like the files themselves;
-    `offset` is that clock minus the orchestrator's, and `now` is the orchestrator's time when the
-    read returned.
+    `state` maps file -> key -> {hash, v, at[, stale][, pid]}: the key's last synced version on this
+    Mac, and for a project key the project ID it was synced under. A file with no state here, or a
+    project key whose project ID here has changed since, is one this Mac is joining. `mtimes`,
+    `wrote` (each file's mtime after sync last wrote it) and every stored `at` are on this Mac's
+    clock, like the files themselves; `offset` is that clock minus the orchestrator's, and `now` is
+    the orchestrator's time when the read returned.
     """
 
     name: str
@@ -366,8 +372,13 @@ class Host:
         group, sep, canonical = key.partition("/")
         return not (file == "settings.json" and group in PROJECT_GROUPS and sep) or canonical in self.projects
 
-    def joining(self, file: str) -> bool:
-        return file not in self.state
+    def project_id(self, file: str, key: str) -> str | None:
+        group, sep, canonical = key.partition("/")
+        return self.projects.get(canonical) if file == "settings.json" and group in PROJECT_GROUPS and sep else None
+
+    def joining(self, file: str, key: str = "") -> bool:
+        pid = self.project_id(file, key)
+        return file not in self.state or self.entry(file, key).get("pid", pid) != pid
 
     def entry(self, file: str, key: str) -> dict:
         return self.state.get(file, {}).get(key) or NEVER
@@ -378,7 +389,7 @@ class Host:
 
     def demoted(self, file: str, key: str) -> bool:
         """A joining Mac, or a value sync replaced here coming back from T3's stale in-memory copy."""
-        return self.joining(file) or digest(self.value(file, key)) in self.entry(file, key).get("stale", ())
+        return self.joining(file, key) or digest(self.value(file, key)) in self.entry(file, key).get("stale", ())
 
     def at(self, file: str, key: str) -> float:
         """When the held version was made, on the orchestrator's clock."""
@@ -436,16 +447,18 @@ def fleet_rank(name: str) -> tuple[int, str]:
     return (FLEET.index(name) if name in FLEET else len(FLEET), name)
 
 
-def rank(host: Host, file: str, key: str, top: int, top_at: float) -> tuple:
-    """Lowest wins. `top` is the highest version held unchanged, made at `top_at`.
+def rank(host: Host, file: str, key: str, top: int, top_at: float, made: dict) -> tuple:
+    """Lowest wins. `top` is the highest version held unchanged, made at `top_at`; `made` maps each
+    held (v, hash) to when it was made, so Macs holding the same version tie.
 
     0. An edit made on top of `top`, or newer than it: the latest save wins, then FLEET order.
-    1. A held version: the highest wins, then FLEET order.
+    1. A held version: the highest wins, then the later made, then FLEET order.
     2. An edit that missed `top` and is older than it.
     3. A joining or stale value: present over MISSING, then FLEET order.
     """
     if host.holds(file, key):
-        return (1, -host.entry(file, key)["v"], fleet_rank(host.name))
+        entry = host.entry(file, key)
+        return (1, -entry["v"], -made[entry["v"], entry["hash"]], fleet_rank(host.name))
     if host.demoted(file, key):
         return (3, host.value(file, key) is MISSING, fleet_rank(host.name))
     current = host.entry(file, key)["v"] >= top or host.edited_at(file) > top_at
@@ -456,12 +469,15 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
     """Per key, the best rank wins. Returns per-host content changes, the state entries that change,
     and the files left alone because every Mac that answered is joining them.
 
-    A winning edit becomes the next version; a held version keeps its number. In DESKTOP_FILES each
+    A winning edit becomes the next version; a held version keeps its number. A key whose best value
+    is joining or stale is left alone, unless every fleet Mac answered and all are joining it (the
+    first run), and a Mac joining that file stays joining it. In DESKTOP_FILES each
     entry keeps `stale`, every hash sync replaced on that Mac, so T3 writing one back from memory is
     not taken for an edit. It clears once T3 saves the file (mtime after `wrote`) holding the synced value.
     """
-    waiting = set()
-    if hosts and not set(FLEET) <= {h.name for h in hosts}:  # the very first run needs every fleet Mac
+    everyone = set(FLEET) <= {h.name for h in hosts}
+    waiting, held_back = set(), set()
+    if hosts and not everyone:  # the very first run needs every fleet Mac
         waiting = {file for file in FILES if all(h.joining(file) for h in hosts)}
     universe = set()
     for host in hosts:
@@ -475,10 +491,18 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
         parts = [h for h in hosts if h.addressable(file, key)]
         if not parts or file in waiting:
             continue
-        held = [h for h in parts if h.holds(file, key)]
-        top = max((h.entry(file, key)["v"] for h in held), default=0)
-        top_at = max((h.at(file, key) for h in held if h.entry(file, key)["v"] == top), default=float("-inf"))
-        winner = min(parts, key=lambda h: rank(h, file, key, top, top_at))
+        made: dict[tuple[int, str], float] = {}
+        for h in parts:
+            if h.holds(file, key):
+                held = (h.entry(file, key)["v"], h.entry(file, key)["hash"])
+                made[held] = max(made.get(held, float("-inf")), h.at(file, key))
+        top = max((v for v, _ in made), default=0)
+        top_at = max((at for (v, _), at in made.items() if v == top), default=float("-inf"))
+        winner = min(parts, key=lambda h: rank(h, file, key, top, top_at, made))
+        demoted = not winner.holds(file, key) and winner.demoted(file, key)
+        if demoted and not (everyone and all(h.joining(file, key) for h in parts)):
+            held_back.add(file)
+            continue
         value = winner.value(file, key)
         synced = digest(value)
         if winner.holds(file, key):
@@ -490,6 +514,8 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
             here = digest(host.value(file, key))
             same = old is not None and (old["hash"], old["v"]) == (synced, version)
             entry = {"hash": synced, "v": version, "at": old["at"] if same else at + host.offset}
+            if pid := host.project_id(file, key):
+                entry["pid"] = pid
             stale = old.get("stale", []) if old else []
             if here != synced:
                 changes[host.name].setdefault(file, {})[key] = (value, winner.name)
@@ -501,6 +527,11 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
                 entry["stale"] = stale
             if entry != old:
                 states[host.name].setdefault(file, {})[key] = entry
+    for host in hosts:  # else its value for the held-back key would read as an edit once it has state
+        for file in held_back:
+            if host.joining(file):
+                states[host.name].pop(file, None)
+                changes[host.name].pop(file, None)
     return changes, states, waiting
 
 
