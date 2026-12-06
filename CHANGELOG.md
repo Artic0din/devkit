@@ -6,6 +6,30 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.23.1] - 2026-12-06
+
+### Fixes
+
+- **Hooks**: Make agents name a fleet host for new T3 threads ([#151](https://github.com/Artic0din/devkit/pull/151), [`e6ee484e`](https://github.com/Artic0din/devkit/commit/e6ee484e))
+
+### Refactors & Maintenance
+
+- **GitHub**: Remove vendored Copilot instructions and agents ([#147](https://github.com/Artic0din/devkit/pull/147), [`f43b62ee`](https://github.com/Artic0din/devkit/commit/f43b62ee))
+
+### Tests
+
+- **Hooks**: Guard whitespace runs in quoted secret field names ([#146](https://github.com/Artic0din/devkit/pull/146), [`a7370169`](https://github.com/Artic0din/devkit/commit/a7370169))
+
+### Documentation
+
+- **Agents**: Prune rules that checks enforce or no run needed ([#148](https://github.com/Artic0din/devkit/pull/148), [`65e9d1f7`](https://github.com/Artic0din/devkit/commit/65e9d1f7))
+- **Agents**: Make i-have-adhd output rules always on ([#150](https://github.com/Artic0din/devkit/pull/150), [`09f755dc`](https://github.com/Artic0din/devkit/commit/09f755dc))
+
+### CI
+
+- **Baseline**: Fail draft PRs and closing keywords in commits ([#144](https://github.com/Artic0din/devkit/pull/144), [`680acf3a`](https://github.com/Artic0din/devkit/commit/680acf3a))
+- **Checks**: Block hand-edited changelogs and cap AGENTS.MD ([#145](https://github.com/Artic0din/devkit/pull/145), [`68b5301a`](https://github.com/Artic0din/devkit/commit/68b5301a))
+
 ## [0.23.0] - 2026-12-05
 
 ### Features
