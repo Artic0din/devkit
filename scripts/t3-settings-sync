@@ -1,152 +1,183 @@
 #!/usr/bin/env python3
-"""t3-settings-sync: copy this Mac's T3 Code settings to the other fleet Macs over SSH.
+"""t3-settings-sync: keep T3 Code settings the same on every fleet Mac (max, rex, ace).
 
-  t3-settings-sync [--apply] [HOST ...]   report what differs; --apply writes it (default hosts: ace rex)
+  t3-settings-sync [--apply] [HOST ...]   report what differs; --apply writes it (default peers: the other fleet Macs)
   t3-settings-sync install [HOST ...]     LaunchAgent: run --apply when a settings file changes and every 15 minutes
   t3-settings-sync uninstall              unload and remove the LaunchAgent
   t3-settings-sync status                 show whether it is loaded and the last run
 
-This Mac is the master copy. Keys that only make sense on one Mac (provider binaries,
-unmapped project-ID overrides, microphones) keep each target's own value, while project
-scripts and portable project settings sync across Macs when both hosts share a unique
-Git remote canonical key. Also syncs ~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME)
-and reports T3 Code server-runtime.json version skew.
+Any Mac can change a setting and the most recent change wins, per key. Keys are the top-level
+keys of settings.json and client-settings.json, plus keybindings.json and
+~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
+settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
+~/Library/Application Support/t3-settings-sync/state.json, the hash and time of every key's
+last known value, so a value received from sync is never mistaken for a local edit.
+Also reports T3 Code server-runtime.json version skew.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
 import re
-import shlex
-import sqlite3
-from stat import S_ISREG
 import subprocess
 import sys
-from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "com.metisary.t3-settings-sync"
-DEFAULT_HOSTS = ("ace", "rex")
+FLEET = ("max", "rex", "ace")  # also the tie-break order: on equal times the earlier Mac wins
 USERDATA = Path.home() / ".t3" / "userdata"
-REMOTE_USERDATA = ".t3/userdata"
-REMOTE_PSTACK_MODELS = "__PSTACK_MODELS__"
 LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", Path.home() / "Library/Logs/t3-settings-sync"))
 INTERVAL_SECONDS = 900
-MISSING = "__T3_SETTINGS_SYNC_MISSING__"
 SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
 PUBLIC_FORGE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"})
 SCP_REMOTE_RE = re.compile(r"^(?:([^@/\\\s]+)@)?([^@:/\\\s\[\]]+):(.+)\Z")
 
-# Keys whose values are tied to one Mac: IDs, paths, or hardware that differ per machine.
-LOCAL_KEYS: dict[str, frozenset[str]] = {
-    "settings.json": frozenset({
-        "providerInstances",
-        "projectScriptOverrides",
-        "projectSettingsOverrides",
-        "projectSettingsFolded",
-        "worktreesDirectory",
-        "previousWorktreesDirectories",
-        "addProjectBaseDirectory",
-        "enableAgentDeviceAccess",
-        "enableDeviceSupport",
-        "deviceOnboardingCompleted",
-        "sourceControlHosts",
-        "textGenerators",
-    }),
-    "client-settings.json": frozenset({
-        "voiceMicrophone",
-        "voiceMicrophones",
-        "onboardingCompletedAt",
-        "dismissedProviderUpdateNotificationKeys",
-        "loadBalancingWeights",
-        "environmentIdentificationMode",
-        "browserProfiles",
-        "browserDefaultProfileId",
-    }),
-}
-FILES = ("settings.json", "client-settings.json", "keybindings.json")
-BUILTIN_PROVIDER_IDS = frozenset({
-    "antigravity", "claudeAgent", "codex", "cursor", "fx", "grok", "kiro", "muse", "opencode", "pi",
-})
-TEXT_GENERATOR_SELECTIONS = frozenset({
-    "textGenerationModelSelection",
-    "sourceControlWriterModelSelection",
-    "speechPostProcessingModelSelection",
-})
-PROJECT_MODEL_SELECTION_KEYS = frozenset({
-    "defaultModelSelection",
-    "textGenerationModelSelection",
-    "sourceControlWriterModelSelection",
-    "reviewGuideModelSelection",
-})
-PORTABLE_PROJECT_SETTING_KEYS = frozenset({
-    "worktreeCleanup",
-    "defaultRuntimeMode",
-    "defaultThreadEnvMode",
-    "newWorktreesStartFromOrigin",
-    "worktreeSubmodules",
-    "defaultAutoPull",
-    "defaultProjectScripts",
-    "enableAgentBrowserAccess",
-    "threadTitleInstructions",
-    "reviewGuideInstructions",
-    "sourceControlWritingStyle",
-    "removeAgentCreditsOnMerge",
-    "branchNamingMode",
-    "branchNamePrefix",
-    "branchNameInstructions",
-    "pullRequestMergeMethod",
-    "sidebarAutoSettleOnMerge",
-    "sidebarAutoSettleAfterDays",
-    "sidebarAutoSettleKeepPullRequests",
-    "continueThreadsAfterServerUpdate",
-    "responseStreamingMode",
-    "speechProjectCustomWords",
-})
-REMOTE_PROJECT_PROBE = """
-import json, os, pathlib, sqlite3, subprocess
+FILES = ("settings.json", "client-settings.json", "keybindings.json", "models.md")
+WHOLE_FILES = frozenset({"keybindings.json", "models.md"})
+WHOLE = "(whole file)"
+PROJECT_GROUPS = frozenset({"projectScriptOverrides", "projectSettingsOverrides"})
+MISSING = object()  # a key or file that does not exist, distinct from a JSON null
+
+# Runs on each Mac (python3 -I - over ssh, or locally) with /usr/bin/python3 3.9, so no newer syntax.
+HOST_SCRIPT = r'''
+import hashlib, json, os, pathlib, shutil, sqlite3, subprocess, tempfile
 from stat import S_ISREG
-db = pathlib.Path.home() / ".t3/userdata/statev2.sqlite"
-rows = []
-try:
-    if S_ISREG(db.stat().st_mode):
-        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+
+HOME = pathlib.Path.home()
+USERDATA = HOME / ".t3" / "userdata"
+STATE = HOME / "Library" / "Application Support" / "t3-settings-sync" / "state.json"
+FILES = ("settings.json", "client-settings.json", "keybindings.json", "models.md")
+
+
+def path_of(name):
+    if name != "models.md":
+        path = USERDATA / name
+    else:
+        x = os.environ.get("XDG_CONFIG_HOME", "")
+        if not x and shutil.which("launchctl"):
+            x = subprocess.run(["launchctl", "getenv", "XDG_CONFIG_HOME"], capture_output=True, text=True).stdout.strip()
+        path = pathlib.Path(os.path.expanduser(x) if x else HOME / ".config") / "t3-pstack" / "models.md"
+    return path.resolve() if path.is_symlink() else path
+
+
+def read_text(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+
+
+def raw_digest(text):
+    return "missing" if text is None else hashlib.sha256(text.encode()).hexdigest()
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-c", "core.quotepath=false", "-C", root, *args], capture_output=True, text=True, timeout=5)
+
+
+def project_rows():
+    db = USERDATA / "statev2.sqlite"
+    rows = []
+    try:
+        if not S_ISREG(db.stat().st_mode):
+            return rows
+        con = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)
         try:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "projection_projects" in tables:
-                items = con.execute(
-                    "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"
-                ).fetchall()
-            else:
-                items = []
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            items = con.execute(
+                "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"
+            ).fetchall() if "projection_projects" in tables else []
         finally:
             con.close()
         for pid, root in items:
             if not isinstance(pid, str) or not pid or not isinstance(root, str) or not os.path.isdir(root):
                 continue
-            pfx = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "-C", root, "rev-parse", "--show-prefix"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if pfx.returncode != 0:
+            prefix = git(root, "rev-parse", "--show-prefix")
+            if prefix.returncode != 0:
                 continue
-            urls = []
-            for remote in ("upstream", "origin"):
-                out = subprocess.run(["git", "-C", root, "remote", "get-url", remote], capture_output=True, text=True, timeout=5)
-                if out.returncode == 0 and out.stdout.strip():
-                    urls.append(out.stdout.strip())
+            urls = [out.stdout.strip() for out in (git(root, "remote", "get-url", r) for r in ("upstream", "origin"))
+                    if out.returncode == 0 and out.stdout.strip()]
             if urls:
-                rows.append([pid, root, urls, pfx.stdout.strip().rstrip("/")])
-except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
-    rows = []
-print(json.dumps(rows))
-""".strip()
+                rows.append([pid, root, urls, prefix.stdout.strip().rstrip("/")])
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+        return []
+    return rows
+
+
+def read_host():
+    files = {}
+    for name in FILES:
+        path = path_of(name)
+        text = read_text(path)
+        files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else 0.0}
+    state = read_text(STATE)
+    return {
+        "files": files,
+        "state": json.loads(state) if state else {},
+        "projects": project_rows(),
+        "runtime": read_text(USERDATA / "server-runtime.json"),
+    }
+
+
+def write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".sync-")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        os.replace(tmp, str(path))
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def backup_once(path):
+    bak = path.with_name(path.name + ".bak-fleet-sync")
+    if path.exists() and not bak.exists():
+        tmp = bak.with_name(bak.name + ".tmp")
+        shutil.copy2(str(path), str(tmp))
+        os.replace(str(tmp), str(bak))
+
+
+def write_host(payload):
+    """Compare-and-swap per file: a file that changed since it was read is skipped and its state kept."""
+    text = read_text(STATE)
+    state = json.loads(text) if text else {}
+    ok, skipped = [], []
+    for name, spec in payload.items():
+        if raw_digest(read_text(path_of(name))) != spec["expect"]:
+            skipped.append(name)
+            continue
+        ok.append(name)
+        state[name] = spec["state"]
+    if ok:
+        write_atomic(STATE, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    written = []
+    for name in ok:
+        if "content" not in payload[name]:
+            continue
+        path = path_of(name)
+        backup_once(path)
+        content = payload[name]["content"]
+        if content is None:
+            if path.exists():
+                path.unlink()
+        else:
+            write_atomic(path, content)
+        written.append(name)
+    return {"written": written, "skipped": skipped}
+'''.strip()
 
 
 def pstack_models_path() -> Path:
@@ -237,280 +268,148 @@ def resolve_project_keys(rows: list[tuple] | list[list]) -> dict[str, str]:
     return resolved
 
 
-def merge(
-    name: str,
-    master: object,
-    target: object | None,
-    master_projects: dict[str, str] | None = None,
-    target_projects: dict[str, str] | None = None,
-) -> object:
-    """Master's shared keys win; the target keeps its local keys and any model
-    selection pointing at a provider instance the target does not have."""
-    if not isinstance(master, dict):
-        return master
-    target = target if isinstance(target, dict) else {}
-    local = LOCAL_KEYS.get(name, frozenset())
-    result = {k: v for k, v in master.items() if k not in local}
-    for key in local:
-        if key in target:
-            result[key] = target[key]
-    if name == "settings.json":
-        instances = merge_registry_instances(master, target)
-        if instances:
-            result["providerInstances"] = instances
-        for key, value in master.items():
-            if key.endswith("ModelSelection") and isinstance(value, dict) and not portable(key, value.get("instanceId"), master, result):
-                fallback = target.get(key)
-                if key in target and (
-                    not isinstance(fallback, dict) or portable(key, fallback.get("instanceId"), target, result)
-                ):
-                    result[key] = fallback
-                else:
-                    result.pop(key, None)
-        if master_projects and target_projects:
-            merge_project_overrides(master, target, result, master_projects, target_projects)
-    return result
-
-
-def merge_project_overrides(
-    master: dict,
-    target: dict,
-    result: dict,
-    master_projects: dict[str, str],
-    target_projects: dict[str, str],
-) -> None:
-    """Copy projectScriptOverrides and portable projectSettingsOverrides across matched canonical keys."""
-    master_scripts = defined(master, "projectScriptOverrides")
-    scripts_out = dict(defined(target, "projectScriptOverrides"))
-    master_settings = defined(master, "projectSettingsOverrides")
-    settings_out = {
-        k: (dict(v) if isinstance(v, dict) else v)
-        for k, v in defined(target, "projectSettingsOverrides").items()
-    }
-    for canonical_key, master_pid in master_projects.items():
-        target_pid = target_projects.get(canonical_key)
-        if not target_pid:
-            continue
-        if master_pid in master_scripts and isinstance(master_scripts[master_pid], list):
-            scripts_out[target_pid] = master_scripts[master_pid]
-        else:
-            scripts_out.pop(target_pid, None)
-
-        source_cfg = master_settings.get(master_pid)
-        source_dict = source_cfg if isinstance(source_cfg, dict) else {}
-        existing_raw = settings_out.get(target_pid)
-        existing_dict = existing_raw if isinstance(existing_raw, dict) else {}
-        merged_cfg = {
-            k: v for k, v in existing_dict.items()
-            if k not in PORTABLE_PROJECT_SETTING_KEYS and k not in PROJECT_MODEL_SELECTION_KEYS
-        }
-        for k in PORTABLE_PROJECT_SETTING_KEYS:
-            if k in source_dict:
-                merged_cfg[k] = source_dict[k]
-        for k in PROJECT_MODEL_SELECTION_KEYS:
-            if k not in source_dict:
-                if k in existing_dict:
-                    fb = existing_dict[k]
-                    if isinstance(fb, dict) and not portable(k, fb.get("instanceId"), master, result):
-                        merged_cfg[k] = fb
-                continue
-            val = source_dict[k]
-            if val is None or (isinstance(val, dict) and portable(k, val.get("instanceId"), master, result)):
-                merged_cfg[k] = val
-            elif k in existing_dict:
-                fb = existing_dict[k]
-                if fb is None or isinstance(fb, dict):
-                    merged_cfg[k] = fb
-        if merged_cfg:
-            settings_out[target_pid] = merged_cfg
-        else:
-            settings_out.pop(target_pid, None)
-
-    if scripts_out:
-        result["projectScriptOverrides"] = scripts_out
-    else:
-        result.pop("projectScriptOverrides", None)
-    if settings_out:
-        result["projectSettingsOverrides"] = settings_out
-    else:
-        result.pop("projectSettingsOverrides", None)
-
-
 def defined(settings: dict, group: str) -> dict:
     value = settings.get(group)
     return value if isinstance(value, dict) else {}
 
 
-def registry_agent_id(instance: object) -> str | None:
-    if not isinstance(instance, dict) or instance.get("driver") != "acpRegistry":
-        return None
-    config = defined(instance, "config")
-    agent_id = config.get("agentId")
-    if config.get("source", "registry") == "registry" and isinstance(agent_id, str):
-        if re.fullmatch(r"[a-z0-9][a-z0-9-]*", agent_id):
-            return agent_id
-    return None
+def digest(value: object) -> str:
+    if value is MISSING:
+        return "missing"
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def registry_enabled(instance: dict) -> bool:
-    return instance.get("enabled") is not False and instance["config"].get("enabled") is not False
+@dataclass
+class Host:
+    """One Mac as read at the start of a run. `flat` maps (file, key) to every value present there."""
+
+    name: str
+    flat: dict[tuple[str, str], object]
+    unmapped: list[str]
+    docs: dict[str, object]
+    mtimes: dict[str, float]
+    raw_hashes: dict[str, str]
+    state: dict[str, dict[str, dict]]
+    projects: dict[str, str]
+    version: str | None
+
+    def value(self, file: str, key: str) -> object:
+        return self.flat.get((file, key), MISSING)
+
+    def addressable(self, file: str, key: str) -> bool:
+        group, sep, canonical = key.partition("/")
+        return not (file == "settings.json" and group in PROJECT_GROUPS and sep) or canonical in self.projects
+
+    def stamp(self, file: str, key: str) -> float:
+        """When this Mac last set the key: its state time if unchanged since sync, else the file's mtime."""
+        value = self.value(file, key)
+        entry = self.state.get(file, {}).get(key)
+        if entry and entry.get("hash") == digest(value):
+            return float(entry["at"])
+        if value is MISSING and not entry:
+            return 0.0  # never had it, so its absence is not an edit
+        return self.mtimes[file]
 
 
-def merge_registry_instances(master: dict, target: dict) -> dict:
-    """Copy official registry registrations without carrying over local launch settings."""
-    source_instances = defined(master, "providerInstances")
-    source_agent_counts = Counter(registry_agent_id(source) for source in source_instances.values())
-    instances = dict(defined(target, "providerInstances"))
-    for instance_id, source in source_instances.items():
-        agent_id = registry_agent_id(source)
-        if agent_id is None:
+def parse_host(name: str, raw: dict) -> Host:
+    docs: dict[str, object] = {}
+    for file in FILES:
+        text = raw["files"][file]["text"]
+        docs[file] = MISSING if text is None else text if file == "models.md" else json.loads(text)
+        if file not in WHOLE_FILES and docs[file] is not MISSING and not isinstance(docs[file], dict):
+            raise ValueError(f"{file} is not a JSON object")
+    projects = resolve_project_keys(raw["projects"])
+    reverse = {pid: canonical for canonical, pid in projects.items()}
+    flat: dict[tuple[str, str], object] = {}
+    unmapped: list[str] = []
+    for file, doc in docs.items():
+        if doc is MISSING:
             continue
-        enabled = registry_enabled(source)
-        target_id = instance_id
-        if instance_id not in instances and source_agent_counts[agent_id] == 1:
-            aliases = [key for key, value in instances.items() if registry_agent_id(value) == agent_id]
-            if len(aliases) > 1:
+        if file in WHOLE_FILES:
+            flat[(file, WHOLE)] = doc
+            continue
+        for key, value in doc.items():
+            if file != "settings.json" or key not in PROJECT_GROUPS:
+                flat[(file, key)] = value
                 continue
-            if aliases:
-                target_id = aliases[0]
-        if target_id in instances:
-            existing = instances[target_id]
-            if registry_agent_id(existing) == agent_id and registry_enabled(existing) != enabled:
-                config = dict(existing["config"])
-                if enabled and config.get("enabled") is False:
-                    config["enabled"] = True
-                instances[target_id] = {**existing, "enabled": enabled, "config": config}
-            continue
-        config = {"agentId": agent_id}
-        distribution = source["config"].get("distribution")
-        if distribution in ("auto", "binary", "npx", "uvx"):
-            config["distribution"] = distribution
-        instances[instance_id] = {"driver": "acpRegistry", "enabled": enabled, "config": config}
-    return instances
-
-
-def portable(selection_key: str, instance_id: object, master: dict, target: dict) -> bool:
-    """A selection works on the target if the target defines its instance, or it is a
-    built-in default instance (its id is its driver name), which every Mac has."""
-    if not isinstance(instance_id, str) or not instance_id.strip():
-        return False
-    text_task = selection_key in TEXT_GENERATOR_SELECTIONS
-    source_instances = defined(master, "providerInstances")
-    target_has_generator = instance_id in defined(target, "textGenerators")
-    if instance_id in defined(master, "textGenerators"):
-        if text_task:
-            return target_has_generator
-        if instance_id not in source_instances and instance_id not in BUILTIN_PROVIDER_IDS:
-            return False
-    if text_task and target_has_generator:
-        return instance_id not in source_instances
-    target_instances = defined(target, "providerInstances")
-    if instance_id in target_instances:
-        existing = target_instances[instance_id]
-        return registry_agent_id(existing) is None or registry_enabled(existing)
-    master_instance = source_instances.get(instance_id)
-    return master_instance is None or (isinstance(master_instance, dict) and master_instance.get("driver", instance_id) == instance_id)
-
-
-def ssh(host: str, command: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([*SSH, host, command], input=stdin, capture_output=True, text=True, timeout=60)
-
-
-def remote_path_expr(path: str) -> str:
-    if path == REMOTE_PSTACK_MODELS:
-        return (
-            'x="${XDG_CONFIG_HOME:-}"; '
-            '[ -z "$x" ] && command -v launchctl >/dev/null 2>&1 && x=$(launchctl getenv XDG_CONFIG_HOME 2>/dev/null || true); '
-            'case "$x" in "~"*) x="$HOME${x#"~"}" ;; esac; '
-            'p="${x:-$HOME/.config}/t3-pstack/models.md"'
-        )
-    return f"p={shlex.quote(path)}"
-
-
-def read_remote_raw(host: str, path: str) -> str | None:
-    expr = remote_path_expr(path)
-    out = ssh(host, f'{expr}; if [ -e "$p" ]; then cat "$p"; else echo {MISSING}; fi')
-    if out.returncode != 0:
-        raise ConnectionError(out.stderr.strip() or f"ssh exit {out.returncode}")
-    return None if out.stdout.strip() == MISSING else out.stdout
-
-
-def read_remote(host: str, name: str) -> object | None:
-    raw = read_remote_raw(host, f"{REMOTE_USERDATA}/{name}")
-    return None if raw is None else json.loads(raw)
-
-
-def write_remote_raw(host: str, path: str, body: str) -> None:
-    size = len(body.encode("utf-8"))
-    expr = remote_path_expr(path)
-    command = (
-        f'{expr}; mkdir -p "$(dirname "$p")" || exit 1; '
-        f'[ -L "$p" ] && p=$(readlink -f "$p"); '
-        f'if [ -e "$p" ] && [ ! -e "$p.bak-fleet-sync" ]; then '
-        f'cp -p "$p" "$p.bak-tmp" && mv "$p.bak-tmp" "$p.bak-fleet-sync" || {{ rm -f "$p.bak-tmp"; exit 1; }}; fi; '
-        f't=$(mktemp "$p.sync-XXXXXX") || exit 1; '
-        f'{{ cat > "$t" && [ "$(wc -c < "$t" | tr -d \' \')" = {size} ] '
-        f'&& {{ [ ! -e "$p" ] || chmod "$(stat -f %Lp "$p")" "$t"; }} && mv "$t" "$p"; }} || {{ rm -f "$t"; exit 1; }}'
-    )
-    out = ssh(host, command, body)
-    if out.returncode != 0:
-        raise OSError(out.stderr.strip() or f"write failed: ssh exit {out.returncode}")
-
-
-def write_remote(host: str, name: str, value: object) -> None:
-    write_remote_raw(host, f"{REMOTE_USERDATA}/{name}", json.dumps(value, indent=2) + "\n")
-
-
-def probe_local_projects() -> dict[str, str]:
-    db = USERDATA / "statev2.sqlite"
+            for pid, entry in defined(doc, key).items():
+                if pid in reverse:
+                    flat[(file, f"{key}/{reverse[pid]}")] = entry
+                else:
+                    unmapped.append(f"{key}/{pid}")
     try:
-        if not S_ISREG(db.stat().st_mode):
-            return {}
-        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
-        try:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "projection_projects" not in tables:
-                return {}
-            items = con.execute("SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL").fetchall()
-        finally:
-            con.close()
-    except (OSError, ValueError, sqlite3.Error):
-        return {}
-    rows: list[tuple[str, str, list[str], str]] = []
-    for pid, root in items:
-        if not isinstance(pid, str) or not pid or not isinstance(root, str) or not os.path.isdir(root):
-            continue
-        try:
-            pfx = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "-C", root, "rev-parse", "--show-prefix"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if pfx.returncode != 0:
-                continue
-            urls = []
-            for remote in ("upstream", "origin"):
-                out = subprocess.run(["git", "-C", root, "remote", "get-url", remote], capture_output=True, text=True, timeout=5)
-                if out.returncode == 0 and out.stdout.strip():
-                    urls.append(out.stdout.strip())
-            if urls:
-                rows.append((pid, root, urls, pfx.stdout.strip().rstrip("/")))
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-    return resolve_project_keys(rows)
-
-
-def probe_remote_projects(host: str) -> dict[str, str]:
-    try:
-        out = ssh(host, "/usr/bin/python3 -I -", REMOTE_PROJECT_PROBE)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if out.returncode != 0:
-        return {}
-    try:
-        rows = json.loads(out.stdout)
+        version = runtime_version(json.loads(raw["runtime"] or "null"))
     except json.JSONDecodeError:
-        return {}
-    return resolve_project_keys(rows) if isinstance(rows, list) else {}
+        version = None
+    return Host(
+        name=name, flat=flat, unmapped=unmapped, docs=docs,
+        mtimes={f: float(raw["files"][f]["mtime"]) for f in FILES},
+        raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
+        state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
+        projects=projects, version=version,
+    )
+
+
+def fleet_rank(name: str) -> tuple[int, str]:
+    return (FLEET.index(name) if name in FLEET else len(FLEET), name)
+
+
+def reconcile(hosts: list[Host]) -> tuple[dict, dict]:
+    """Per key, the newest stamp wins. Returns per-host content changes and the state each Mac should hold."""
+    universe = set()
+    for host in hosts:
+        universe |= host.flat.keys()
+        universe |= {(file, key) for file, entries in host.state.items() for key in entries}
+    changes: dict[str, dict[str, dict[str, tuple[object, str]]]] = {h.name: {} for h in hosts}
+    states: dict[str, dict[str, dict[str, dict]]] = {h.name: {} for h in hosts}
+    for file, key in sorted(universe):
+        parts = [h for h in hosts if h.addressable(file, key)]
+        if not parts:
+            continue
+        stamps = {h.name: h.stamp(file, key) for h in parts}
+        winner = min(parts, key=lambda h: (-stamps[h.name], fleet_rank(h.name)))
+        value = winner.value(file, key)
+        entry = {"hash": digest(value), "at": stamps[winner.name]}
+        for host in parts:
+            states[host.name].setdefault(file, {})[key] = entry
+            if digest(host.value(file, key)) != entry["hash"]:
+                changes[host.name].setdefault(file, {})[key] = (value, winner.name)
+    return changes, states
+
+
+def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str | None:
+    if file in WHOLE_FILES:
+        value = changes[WHOLE][0]
+        if value is MISSING:
+            return None
+        if file == "models.md":
+            return value
+        return json.dumps(value, indent=2) + "\n"
+    doc = {} if host.docs[file] is MISSING else dict(host.docs[file])
+    for key, (value, _) in changes.items():
+        group, sep, canonical = key.partition("/")
+        target = doc
+        if file == "settings.json" and group in PROJECT_GROUPS and sep:
+            target = doc[group] = dict(defined(doc, group))
+            key = host.projects[canonical]
+        if value is MISSING:
+            target.pop(key, None)
+        else:
+            target[key] = value
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def run_on(host: str, src: str, local: bool) -> subprocess.CompletedProcess[str]:
+    argv = [sys.executable, "-I", "-"] if local else [*SSH, host, "/usr/bin/python3 -I -"]
+    return subprocess.run(argv, input=src, capture_output=True, text=True, timeout=120)
+
+
+def call(host: str, local: bool, expression: str) -> dict:
+    out = run_on(host, f"{HOST_SCRIPT}\nprint(json.dumps({expression}))\n", local)
+    if out.returncode != 0:
+        lines = out.stderr.strip().splitlines()
+        raise ConnectionError(lines[-1] if lines else f"exit {out.returncode}")
+    return json.loads(out.stdout)
 
 
 def runtime_version(doc: object) -> str | None:
@@ -523,80 +422,58 @@ def runtime_version(doc: object) -> str | None:
     return None
 
 
-def local_server_version() -> str | None:
-    rt = USERDATA / "server-runtime.json"
-    if not rt.exists():
-        return None
-    try:
-        return runtime_version(json.loads(rt.read_text()))
-    except (OSError, json.JSONDecodeError):
-        return None
+def local_host() -> str:
+    return subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, check=True).stdout.strip().lower()
 
 
-def changed_keys(before: object | None, after: object) -> list[str]:
-    if not isinstance(after, dict) or not isinstance(before, dict):
-        return [] if before == after else ["(whole file)"]
-    keys = set(before) | set(after)
-    return sorted(k for k in keys if k not in before or k not in after or before[k] != after[k])
-
-
-def sync(hosts: list[str], apply: bool) -> int:
-    # One run at a time, so a manual --apply and the LaunchAgent never merge from stale reads.
+def sync(local: str, peers: list[str], apply: bool) -> int:
+    # One run at a time on this Mac; runs on other Macs are kept safe by the per-file compare-and-swap.
     LOGS.mkdir(parents=True, exist_ok=True)
     with open(LOGS / "sync.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return sync_locked(hosts, apply)
+        return sync_locked(local, peers, apply)
 
 
-def sync_locked(hosts: list[str], apply: bool) -> int:
-    masters = {name: json.loads((USERDATA / name).read_text()) for name in FILES if (USERDATA / name).exists()}
-    models_file = pstack_models_path()
-    master_models = models_file.read_text() if models_file.exists() else None
-    settings_master = masters.get("settings.json")
-    has_project_overrides = isinstance(settings_master, dict) and bool(
-        defined(settings_master, "projectScriptOverrides") or defined(settings_master, "projectSettingsOverrides")
-    )
-    master_projects = probe_local_projects() if has_project_overrides else {}
-    master_ver = local_server_version()
-    failures = 0
+def sync_locked(local: str, peers: list[str], apply: bool) -> int:
     lines: list[str] = []
-    for host in hosts:
+    failures = 0
+    hosts: list[Host] = []
+    for name in sorted({local, *peers}, key=fleet_rank):
         try:
-            target_projects = probe_remote_projects(host) if master_projects else {}
-            for name, master in masters.items():
-                current = read_remote(host, name)
-                wanted = merge(name, master, current, master_projects, target_projects)
-                diff = changed_keys(current, wanted)
-                if not diff:
-                    if not apply:
-                        lines.append(f"{host}\t{name}\tin sync")
-                    continue
-                if apply:
-                    write_remote(host, name, wanted)
-                verb = "updated" if apply else "would update"
-                lines.append(f"{host}\t{name}\t{verb} {len(diff)}: {', '.join(diff)}")
-            if master_models is not None:
-                remote_models = read_remote_raw(host, REMOTE_PSTACK_MODELS)
-                if remote_models == master_models:
-                    if not apply:
-                        lines.append(f"{host}\tmodels.md\tin sync")
-                else:
-                    if apply:
-                        write_remote_raw(host, REMOTE_PSTACK_MODELS, master_models)
-                    verb = "updated" if apply else "would update"
-                    lines.append(f"{host}\tmodels.md\t{verb} 1: (whole file)")
-            if master_ver is not None:
-                try:
-                    remote_ver = runtime_version(read_remote(host, "server-runtime.json"))
-                except (OSError, json.JSONDecodeError):
-                    remote_ver = None
-                if remote_ver and remote_ver != master_ver:
-                    lines.append(f"{host}\tserver-runtime.json\tversion skew: master={master_ver} {host}={remote_ver}")
-                elif not apply and remote_ver == master_ver:
-                    lines.append(f"{host}\tserver-runtime.json\tin sync ({master_ver})")
-        except (ConnectionError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            hosts.append(parse_host(name, call(name, name == local, "read_host()")))
+        except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
             failures += 1
-            lines.append(f"{host}\tunreachable or failed: {error}")
+            lines.append(f"{name}\tunreachable or failed: {error}")
+    changes, states = reconcile(hosts)
+    for host in hosts:
+        payload = {}
+        for file in FILES:
+            content = changes[host.name].get(file)
+            state = states[host.name].get(file, {})
+            if not content and state == host.state.get(file, {}):
+                continue
+            payload[file] = {"expect": host.raw_hashes[file], "state": state}
+            if content:
+                payload[file]["content"] = render(host, file, content)
+        report = {f: [f"{host.name}\t{f}\t{k}\tfrom {w}" for k, (_, w) in sorted(c.items())]
+                  for f, c in changes[host.name].items()}
+        if not apply:
+            lines += [line for file in FILES for line in report.get(file, [])]
+            lines += [f"{host.name}\tsettings.json\t{entry}\tunmapped, stays on {host.name}" for entry in host.unmapped]
+            continue
+        if not payload:
+            continue
+        try:
+            result = call(host.name, host.name == local, f"write_host(json.loads({json.dumps(payload)!r}))")
+        except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError) as error:
+            failures += 1
+            lines.append(f"{host.name}\twrite failed: {error}")
+            continue
+        lines += [line for file in result["written"] for line in report.get(file, [])]
+        lines += [f"{host.name}\t{file}\tskipped: changed during sync, next run retries" for file in result["skipped"]]
+    versions = {h.name: h.version for h in hosts if h.version}
+    if len(set(versions.values())) > 1:
+        lines.append("server-runtime.json\tversion skew: " + " ".join(f"{n}={v}" for n, v in versions.items()))
     # Quiet when nothing changed so the LaunchAgent log only grows on real syncs.
     if lines:
         print(f"--- {datetime.now():%F %T} {'apply' if apply else 'report'}")
@@ -614,7 +491,7 @@ def install(hosts: list[str]) -> int:
     log = str(LOGS / "launchd.log")
     plist = plist_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
-    watch_paths = [*(str(USERDATA / name) for name in FILES), str(pstack_models_path())]
+    watch_paths = [*(str(USERDATA / name) for name in FILES if name != "models.md"), str(pstack_models_path())]
     plist_doc: dict[str, object] = {
         "Label": LABEL,
         "ProgramArguments": ["/usr/bin/python3", "-I", str(script), "--apply", *hosts],
@@ -637,7 +514,8 @@ def install(hosts: list[str]) -> int:
     domain = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
-    print(f"installed {LABEL}: syncs to {' '.join(hosts)} on change and every {INTERVAL_SECONDS // 60} min, log {log}")
+    peers = " ".join(hosts) or "the other fleet Macs"
+    print(f"installed {LABEL}: syncs with {peers} on change and every {INTERVAL_SECONDS // 60} min, log {log}")
     return 0
 
 
@@ -650,7 +528,7 @@ def main(argv: list[str]) -> int:
         if gitdir != common and not os.environ.get("T3_SETTINGS_SYNC_NO_LAUNCHCTL"):
             print(f"run install from the main config checkout, not a worktree: {script}", file=sys.stderr)
             return 2
-        return install(argv[1:] or list(DEFAULT_HOSTS))
+        return install(argv[1:])
     if command == "uninstall":
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         plist_path().unlink(missing_ok=True)
@@ -668,11 +546,12 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 0
     apply = "--apply" in argv
-    hosts = [a for a in argv if a != "--apply"] or list(DEFAULT_HOSTS)
-    if any(h.startswith("-") for h in hosts):
+    peers = [a for a in argv if a != "--apply"]
+    if any(h.startswith("-") for h in peers):
         print(__doc__, file=sys.stderr)
         return 2
-    return sync(hosts, apply)
+    local = local_host()
+    return sync(local, peers or [h for h in FLEET if h != local], apply)
 
 
 if __name__ == "__main__":

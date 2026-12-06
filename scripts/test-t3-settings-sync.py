@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for scripts/t3-settings-sync: merge rules, project override mapping, models.md, and skew."""
+"""Offline tests for scripts/t3-settings-sync: three fake Macs, each with its own HOME, no real ssh."""
 
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -7,239 +7,317 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 _loader = SourceFileLoader("t3_settings_sync", str(HERE / "t3-settings-sync"))
 sync = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+sys.modules[_loader.name] = sync
 _loader.exec_module(sync)
 
+T0 = time.time() - 10_000
 
-class MergeTest(unittest.TestCase):
-    def test_master_wins_shared_keys_and_target_keeps_local_keys(self):
-        master = {"chatWidth": 900, "providerInstances": {"codex": {}, "max-only": {}}, "worktreesDirectory": "/m"}
-        target = {"chatWidth": 700, "providerInstances": {"codex": {}}, "worktreesDirectory": "/t"}
-        self.assertEqual(
-            sync.merge("settings.json", master, target),
-            {"chatWidth": 900, "providerInstances": {"codex": {}}, "worktreesDirectory": "/t"},
-        )
 
-    def test_key_reset_on_master_is_removed_on_target(self):
-        merged = sync.merge("settings.json", {"a": 1}, {"a": 2, "threadTitleInstructions": "old"})
-        self.assertEqual(merged, {"a": 1})
+class Fleet:
+    """Three Macs as temp HOME folders. The fake ssh layer runs the real host script in each."""
 
-    def test_local_key_absent_on_target_is_not_copied(self):
-        merged = sync.merge("client-settings.json", {"voiceMicrophone": "max mic", "x": 1}, {})
-        self.assertEqual(merged, {"x": 1})
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.down: set[str] = set()
+        self.before_write = {}  # host -> callable run just before that host's write call
+        self.write_calls: list[str] = []
 
-    def test_model_selection_for_missing_instance_keeps_target_value(self):
-        master = {
-            "providerInstances": {"codex": {}, "acp": {}},
-            "defaultModelSelection": {"instanceId": "acp", "model": "m"},
-            "textGenerationModelSelection": {"instanceId": "codex", "model": "c"},
-        }
-        master["providerInstances"]["acp"] = {"driver": "acpRegistry"}
-        target = {"providerInstances": {}, "defaultModelSelection": {"instanceId": "codex", "model": "t"}}
-        merged = sync.merge("settings.json", master, target)
-        self.assertEqual(merged["defaultModelSelection"], {"instanceId": "codex", "model": "t"})
-        self.assertEqual(merged["textGenerationModelSelection"], {"instanceId": "codex", "model": "c"})
+    def home(self, host: str) -> Path:
+        return self.tmp / host
 
-    def test_target_text_generators_are_kept_with_selections_that_use_them(self):
-        master = {"textGenerators": {"m": {}}, "textGenerationModelSelection": {"instanceId": "m"}}
-        target = {"textGenerators": {"t": {}}, "textGenerationModelSelection": {"instanceId": "t"}}
-        self.assertEqual(sync.merge("settings.json", master, target), target)
+    def path(self, host: str, name: str) -> Path:
+        if name == "models.md":
+            return self.home(host) / ".config/t3-pstack/models.md"
+        return self.home(host) / ".t3/userdata" / name
 
-    def test_registry_provider_and_its_model_selection_sync_without_local_config(self):
-        selection = {"instanceId": "acpRegistry_github_copilot", "model": "gpt"}
-        master = {
-            "providerInstances": {
-                "acpRegistry_github_copilot": {
-                    "driver": "acpRegistry",
-                    "enabled": True,
-                    "config": {
-                        "agentId": "github-copilot-cli",
-                        "distribution": "auto",
-                        "commandPath": "/max/bin/copilot",
-                        "commandArgs": ["local-only"],
-                    },
-                },
-                "local-acp": {"driver": "acpRegistry", "config": {
-                    "source": "local", "agentId": "local", "commandPath": "/max/bin/local",
-                }},
-            },
-            "defaultModelSelection": selection,
-        }
-        target = {"providerInstances": {"cursor": {"driver": "cursor"}}}
-        expected_instances = {
-            **target["providerInstances"],
-            "acpRegistry_github_copilot": {
-                "driver": "acpRegistry",
-                "enabled": True,
-                "config": {"agentId": "github-copilot-cli", "distribution": "auto"},
-            },
-        }
-        merged = sync.merge("settings.json", master, target)
-        self.assertEqual(merged["providerInstances"], expected_instances)
-        self.assertEqual(merged["defaultModelSelection"], selection)
-        self.assertEqual(sync.merge("settings.json", master, merged), merged)
+    def put(self, host: str, name: str, value, at: float):
+        path = self.path(host, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value if name == "models.md" else json.dumps(value))
+        os.utime(path, (at, at))
 
-    def test_registry_sync_keeps_target_overrides_and_other_instances(self):
-        master = {"providerInstances": {
-            "devin": {"driver": "acpRegistry", "enabled": False, "config": {"agentId": "devin"}},
-            "collision": {"driver": "acpRegistry", "enabled": False, "config": {"agentId": "devin"}},
-        }}
-        target = {"providerInstances": {
-            "devin": {"driver": "acpRegistry", "enabled": True, "config": {
-                "agentId": "devin", "commandPath": "/ace/bin/devin", "distribution": "binary",
-            }},
-            "collision": {"driver": "acpRegistry", "config": {
-                "source": "local", "agentId": "devin", "commandPath": "/ace/bin/local",
-            }},
-            "target-only": {"driver": "codex"},
-        }}
-        expected = {**target["providerInstances"], "devin": {
-            **target["providerInstances"]["devin"], "enabled": False,
-        }}
-        self.assertEqual(sync.merge("settings.json", master, target)["providerInstances"], expected)
+    def get(self, host: str, name: str):
+        path = self.path(host, name)
+        if not path.exists():
+            return None
+        return path.read_text() if name == "models.md" else json.loads(path.read_text())
 
-    def test_registry_sync_uses_effective_enabled_state(self):
-        def instance(config_enabled):
-            return {"driver": "acpRegistry", "enabled": True, "config": {
-                "agentId": "devin", "enabled": config_enabled, "commandPath": "/local/bin/devin",
-            }}
+    def edit(self, host: str, name: str, at: float, **changes):
+        doc = self.get(host, name) or {}
+        for key, value in changes.items():
+            if value is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = value
+        self.put(host, name, doc, at)
 
-        disabled = {"providerInstances": {"devin": instance(False)}}
-        enabled = {"providerInstances": {"devin": instance(True)}}
-        added = sync.merge("settings.json", disabled, {})["providerInstances"]["devin"]
-        self.assertFalse(added["enabled"])
-        merged = sync.merge("settings.json", enabled, disabled)["providerInstances"]["devin"]
-        self.assertTrue(merged["enabled"])
-        self.assertIsNot(merged["config"].get("enabled"), False)
-        self.assertEqual(merged["config"]["commandPath"], "/local/bin/devin")
+    def run_on(self, host: str, src: str, local: bool):
+        if host in self.down:
+            return subprocess.CompletedProcess([host], 255, "", f"ssh: connect to host {host}: Operation timed out")
+        if "print(json.dumps(write_host(" in src:
+            self.write_calls.append(host)
+            if host in self.before_write:
+                self.before_write.pop(host)()
+        home = self.home(host)
+        home.mkdir(parents=True, exist_ok=True)
+        env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": os.environ.get("PATH", "")}
+        return subprocess.run([sys.executable, "-I", "-"], input=src, env=env, capture_output=True, text=True)
 
-    def test_disabled_registry_selection_keeps_working_target_default(self):
-        master = {
-            "providerInstances": {"devin": {
-                "driver": "acpRegistry", "config": {"agentId": "devin", "enabled": False},
-            }},
-            "defaultModelSelection": {"instanceId": "devin", "model": "devin"},
-        }
-        target = {"defaultModelSelection": {"instanceId": "codex", "model": "gpt"}}
-        merged = sync.merge("settings.json", master, target)
-        self.assertFalse(merged["providerInstances"]["devin"]["enabled"])
-        self.assertEqual(merged["defaultModelSelection"], target["defaultModelSelection"])
+    def sync(self, local: str = "rex", apply: bool = True, peers=None) -> tuple[int, str]:
+        peers = peers or [h for h in sync.FLEET if h != local]
+        buf = io.StringIO()
+        with patch.object(sync, "run_on", side_effect=self.run_on), \
+             patch.object(sync, "LOGS", self.tmp / "logs"), \
+             patch("sys.stdout", buf):
+            rc = sync.sync(local, peers, apply)
+        return rc, buf.getvalue()
 
-        target = {
-            "providerInstances": {"devin": {
-                "driver": "acpRegistry", "enabled": True, "config": {"agentId": "devin"},
-            }},
-            "defaultModelSelection": {"instanceId": "devin", "model": "devin"},
-        }
-        merged = sync.merge("settings.json", master, target)
-        self.assertFalse(merged["providerInstances"]["devin"]["enabled"])
-        self.assertNotIn("defaultModelSelection", merged)
 
-    def test_existing_registry_agent_under_a_different_id_keeps_local_identity(self):
-        master = {
-            "providerInstances": {"devin": {
-                "driver": "acpRegistry", "enabled": True, "config": {"agentId": "devin"},
-            }},
-            "defaultModelSelection": {"instanceId": "devin", "model": "source-model"},
-        }
-        target = {
-            "providerInstances": {"local-devin": {
-                "driver": "acpRegistry", "enabled": True,
-                "config": {"agentId": "devin", "commandPath": "/local/bin/devin"},
-            }},
-            "defaultModelSelection": {"instanceId": "local-devin", "model": "local-model"},
-        }
-        self.assertEqual(sync.merge("settings.json", master, target), target)
+def changes(out: str) -> list[str]:
+    return sorted(line for line in out.splitlines() if not line.startswith("---"))
 
-    def test_distinct_master_instances_of_the_same_agent_both_sync(self):
-        master = {"providerInstances": {
-            "devin-old": {"driver": "acpRegistry", "enabled": False, "config": {"agentId": "devin"}},
-            "devin-current": {"driver": "acpRegistry", "enabled": True, "config": {"agentId": "devin"}},
-        }}
-        target = {"providerInstances": {"devin-old": master["providerInstances"]["devin-old"]}}
-        self.assertEqual(sync.merge("settings.json", master, {})["providerInstances"], master["providerInstances"])
-        self.assertEqual(sync.merge("settings.json", master, target)["providerInstances"], master["providerInstances"])
 
-    def test_single_registry_alias_syncs_enabled_state_without_replacing_its_config(self):
-        for enabled in (True, False):
-            with self.subTest(enabled=enabled):
-                master = {"providerInstances": {"devin": {
-                    "driver": "acpRegistry", "enabled": enabled,
-                    "config": {"agentId": "devin"},
-                }}}
-                local_config = {"agentId": "devin", "commandPath": "/local/bin/devin"}
-                target = {"providerInstances": {"local-devin": {
-                    "driver": "acpRegistry", "enabled": not enabled, "config": local_config,
-                }}}
-                merged = sync.merge("settings.json", master, target)
-                self.assertEqual(merged["providerInstances"], {"local-devin": {
-                    "driver": "acpRegistry", "enabled": enabled, "config": local_config,
-                }})
+class FleetTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fleet = Fleet(Path(self._tmp.name))
 
-    def test_text_generator_selection_works_alongside_disabled_registry_instance(self):
-        selection = {"instanceId": "devin", "model": "text-model"}
-        master = {"textGenerationModelSelection": selection, "defaultModelSelection": selection}
-        target = {
-            "textGenerators": {"devin": {}},
-            "defaultModelSelection": {"instanceId": "codex", "model": "gpt"},
-            "providerInstances": {"devin": {
-                "driver": "acpRegistry", "enabled": False, "config": {"agentId": "devin"},
-            }},
-        }
-        merged = sync.merge("settings.json", master, target)
-        self.assertEqual(merged["textGenerationModelSelection"], selection)
-        self.assertEqual(merged["defaultModelSelection"], target["defaultModelSelection"])
+    def tearDown(self):
+        self._tmp.cleanup()
 
-    def test_malformed_fallback_instance_id_is_ignored(self):
-        master = {
-            "providerInstances": {"local": {"driver": "acpRegistry", "config": {"source": "local"}}},
-            "defaultModelSelection": {"instanceId": "local", "model": "model"},
-        }
-        for invalid_id in ([], {}):
-            with self.subTest(instance_id=invalid_id):
-                target = {"defaultModelSelection": {"instanceId": invalid_id, "model": "model"}}
-                self.assertNotIn("defaultModelSelection", sync.merge("settings.json", master, target))
+    def seed_in_sync(self, settings=None, client=None):
+        """All three Macs hold the same files and a first run has recorded state."""
+        for host in sync.FLEET:
+            self.fleet.put(host, "settings.json", settings or {"chatWidth": 900}, T0)
+            self.fleet.put(host, "client-settings.json", client or {"fontSizeCode": 13}, T0)
+        rc, out = self.fleet.sync()
+        self.assertEqual((rc, changes(out)), (0, []))
+        self.fleet.write_calls.clear()
 
-    def test_configured_provider_selection_does_not_switch_to_a_same_id_generator(self):
-        selection = {"instanceId": "devin", "model": "provider-model"}
-        provider = {"driver": "acpRegistry", "config": {"agentId": "devin"}}
-        master = {"providerInstances": {"devin": provider}, "textGenerationModelSelection": selection}
-        working = {"instanceId": "codex", "model": "working-model"}
-        target = {"providerInstances": {"devin": provider}, "textGenerators": {"devin": {}},
-                  "textGenerationModelSelection": working}
-        merged = sync.merge("settings.json", master, target)
-        self.assertEqual(merged["textGenerationModelSelection"], working)
 
-    def test_generator_only_id_does_not_override_default_chat_model(self):
-        master = {"textGenerators": {"writer": {}},
-                  "defaultModelSelection": {"instanceId": "writer", "model": "model"}}
-        target = {"defaultModelSelection": {"instanceId": "codex", "model": "model"}}
-        self.assertEqual(sync.merge("settings.json", master, target), target)
+class ConvergenceTest(FleetTestCase):
+    def test_an_edit_on_any_one_mac_reaches_the_other_two(self):
+        for editor in sync.FLEET:
+            with self.subTest(editor=editor):
+                self.tearDown()
+                self.setUp()
+                self.seed_in_sync()
+                self.fleet.edit(editor, "settings.json", T0 + 100, chatWidth=1200)
+                rc, out = self.fleet.sync()
+                others = [h for h in sync.FLEET if h != editor]
+                self.assertEqual(rc, 0)
+                self.assertEqual(changes(out), sorted(f"{h}\tsettings.json\tchatWidth\tfrom {editor}" for h in others))
+                for host in sync.FLEET:
+                    self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
 
-    def test_builtin_chat_id_keeps_working_when_generator_shares_the_id(self):
-        selection = {"instanceId": "codex", "model": "gpt"}
-        master = {"textGenerators": {"codex": {}}, "defaultModelSelection": selection}
-        target = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "sonnet"}}
-        merged = sync.merge("settings.json", master, target)
-        self.assertEqual(merged["defaultModelSelection"], selection)
+    def test_two_macs_editing_different_keys_both_survive(self):
+        self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1000)
+        self.fleet.edit("ace", "settings.json", T0 + 50, theme="light")
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1000, "theme": "light"})
 
-    def test_keybindings_array_is_copied_whole(self):
-        self.assertEqual(sync.merge("keybindings.json", [{"key": "mod+k"}], [{"key": "x"}]), [{"key": "mod+k"}])
+    def test_two_macs_editing_the_same_key_the_later_mtime_wins(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 200, chatWidth=1000)
+        self.fleet.edit("ace", "settings.json", T0 + 300, chatWidth=1100)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(changes(out), [
+            "max\tsettings.json\tchatWidth\tfrom ace",
+            "rex\tsettings.json\tchatWidth\tfrom ace",
+        ])
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1100})
 
-    def test_changed_keys_lists_only_differences(self):
-        self.assertEqual(sync.changed_keys({"a": 1, "b": 2}, {"a": 1, "b": 3, "c": 4}), ["b", "c"])
-        self.assertEqual(sync.changed_keys(None, {"a": 1}), ["(whole file)"])
-        self.assertEqual(sync.changed_keys({}, {"a": None}), ["a"])
-        self.assertEqual(sync.changed_keys({"a": None}, {}), ["a"])
+    def test_a_received_write_does_not_bounce_back(self):
+        self.seed_in_sync()
+        self.fleet.edit("ace", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.sync()
+        mtimes = {h: self.fleet.path(h, "settings.json").stat().st_mtime for h in sync.FLEET}
+        self.fleet.write_calls.clear()
+        for local in sync.FLEET:
+            rc, out = self.fleet.sync(local=local)
+            self.assertEqual((rc, changes(out)), (0, []))
+        self.assertEqual(self.fleet.write_calls, [])
+        self.assertEqual({h: self.fleet.path(h, "settings.json").stat().st_mtime for h in sync.FLEET}, mtimes)
 
+    def test_a_deleted_key_is_deleted_everywhere(self):
+        self.seed_in_sync({"chatWidth": 900, "threadTitleInstructions": "short"})
+        self.fleet.edit("max", "settings.json", T0 + 100, threadTitleInstructions=None)
+        rc, out = self.fleet.sync()
+        self.assertEqual(changes(out), [
+            "ace\tsettings.json\tthreadTitleInstructions\tfrom max",
+            "rex\tsettings.json\tthreadTitleInstructions\tfrom max",
+        ])
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900})
+
+    def test_a_null_value_syncs_as_a_value_not_a_deletion(self):
+        self.seed_in_sync({"chatWidth": 900, "fallbackModelSelection": {"instanceId": "codex"}})
+        path = self.fleet.path("max", "settings.json")
+        path.write_text(json.dumps({"chatWidth": 900, "fallbackModelSelection": None}))
+        os.utime(path, (T0 + 100, T0 + 100))
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "fallbackModelSelection": None})
+
+    def test_first_run_without_state_takes_the_newest_file_per_differing_key(self):
+        self.fleet.put("max", "settings.json", {"chatWidth": 900, "theme": "dark", "maxOnly": 1}, T0 + 10)
+        self.fleet.put("rex", "settings.json", {"chatWidth": 1000, "theme": "dark"}, T0 + 30)
+        self.fleet.put("ace", "settings.json", {"chatWidth": 1100, "theme": "light"}, T0 + 20)
+        rc, out = self.fleet.sync(local="ace")
+        self.assertEqual(rc, 0)
+        self.assertEqual(changes(out), [
+            "ace\tsettings.json\tchatWidth\tfrom rex",
+            "ace\tsettings.json\tmaxOnly\tfrom max",
+            "ace\tsettings.json\ttheme\tfrom rex",
+            "max\tsettings.json\tchatWidth\tfrom rex",
+            "rex\tsettings.json\tmaxOnly\tfrom max",
+        ])
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1000, "theme": "dark", "maxOnly": 1})
+
+    def test_a_tie_is_broken_by_fleet_order_whichever_mac_runs(self):
+        for local in sync.FLEET:
+            with self.subTest(local=local):
+                self.tearDown()
+                self.setUp()
+                self.fleet.put("max", "settings.json", {"chatWidth": 900}, T0)
+                self.fleet.put("rex", "settings.json", {"chatWidth": 1000}, T0)
+                self.fleet.put("ace", "settings.json", {"chatWidth": 1100}, T0)
+                self.fleet.sync(local=local)
+                for host in sync.FLEET:
+                    self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900})
+
+    def test_microphones_load_balancing_and_provider_instances_sync_like_any_key(self):
+        self.seed_in_sync({"providerInstances": {"codex": {}}}, {"voiceMicrophone": "old", "loadBalancingWeights": {}})
+        self.fleet.edit("max", "client-settings.json", T0 + 100,
+                        voiceMicrophone="MacBook Pro Microphone", loadBalancingWeights={"rex": 2, "ace": 1})
+        self.fleet.edit("ace", "settings.json", T0 + 100, providerInstances={"codex": {}, "devin": {"driver": "acpRegistry"}})
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"),
+                             {"voiceMicrophone": "MacBook Pro Microphone", "loadBalancingWeights": {"rex": 2, "ace": 1}})
+            self.assertEqual(self.fleet.get(host, "settings.json"),
+                             {"providerInstances": {"codex": {}, "devin": {"driver": "acpRegistry"}}})
+
+    def test_keybindings_and_models_md_sync_as_whole_files(self):
+        self.seed_in_sync()
+        self.fleet.put("ace", "keybindings.json", [{"key": "mod+k", "command": "x"}], T0 + 100)
+        self.fleet.put("max", "models.md", "# defaults: 3\n", T0 + 100)
+        rc, out = self.fleet.sync()
+        self.assertIn("rex\tkeybindings.json\t(whole file)\tfrom ace", changes(out))
+        self.assertIn("ace\tmodels.md\t(whole file)\tfrom max", changes(out))
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "keybindings.json"), [{"key": "mod+k", "command": "x"}])
+            self.assertEqual(self.fleet.get(host, "models.md"), "# defaults: 3\n")
+
+    def test_dry_run_reports_and_writes_nothing(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        rc, out = self.fleet.sync(apply=False)
+        self.assertEqual(changes(out), [
+            "ace\tsettings.json\tchatWidth\tfrom max",
+            "rex\tsettings.json\tchatWidth\tfrom max",
+        ])
+        self.assertEqual(self.fleet.write_calls, [])
+        self.assertEqual(self.fleet.get("rex", "settings.json"), {"chatWidth": 900})
+
+
+class FailureTest(FleetTestCase):
+    def test_an_unreachable_mac_is_skipped_and_the_run_fails_while_the_others_converge(self):
+        self.seed_in_sync()
+        self.fleet.down.add("ace")
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 1)
+        self.assertIn("ace\tunreachable or failed: ssh: connect to host ace: Operation timed out", out)
+        self.assertEqual(self.fleet.get("rex", "settings.json"), {"chatWidth": 1200})
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {"chatWidth": 900})
+        self.fleet.down.clear()
+        rc, out = self.fleet.sync()
+        self.assertEqual((rc, changes(out)), (0, ["ace\tsettings.json\tchatWidth\tfrom max"]))
+
+    def test_a_file_changed_during_the_run_is_skipped_then_converges_next_run(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        late = time.time() + 5
+        self.fleet.before_write["ace"] = lambda: self.fleet.edit("ace", "settings.json", late, theme="light")
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 0)
+        self.assertIn("ace\tsettings.json\tskipped: changed during sync, next run retries", out)
+        self.assertNotIn("ace\tsettings.json\tchatWidth\tfrom max", out)
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {"chatWidth": 900, "theme": "light"})
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "theme": "light"})
+
+
+class ProjectOverrideTest(FleetTestCase):
+    def add_project(self, host: str, pid: str, remote):
+        repo = self.fleet.home(host) / "Projects" / pid
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        if remote:
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", remote], check=True)
+        db = self.fleet.home(host) / ".t3/userdata/statev2.sqlite"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE IF NOT EXISTS projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        con.execute("INSERT INTO projection_projects VALUES (?, ?, NULL)", (pid, str(repo)))
+        con.commit()
+        con.close()
+
+    def test_project_overrides_translate_across_project_ids_and_unmapped_ones_stay(self):
+        molt = "https://github.com/Artic0din/Molt.git"
+        self.add_project("max", "m-molt", molt)
+        self.add_project("rex", "r-molt", "git@github.com:Artic0din/Molt.git")
+        self.add_project("ace", "a-molt", molt)
+        self.add_project("ace", "a-local", None)
+        scripts = [{"id": "setup", "command": "uv sync"}]
+        per_project = {"defaultAutoPull": True, "reviewGuideModelSelection": {"instanceId": "codex", "model": "m"}}
+        self.fleet.put("max", "settings.json", {
+            "projectScriptOverrides": {"m-molt": scripts},
+            "projectSettingsOverrides": {"m-molt": per_project},
+        }, T0 + 100)
+        self.fleet.put("rex", "settings.json", {"projectSettingsOverrides": {"r-molt": {"defaultAutoPull": False}}}, T0)
+        self.fleet.put("ace", "settings.json", {"projectScriptOverrides": {"a-local": [{"id": "mine"}]}}, T0)
+
+        rc, out = self.fleet.sync(apply=False)
+        self.assertIn("ace\tsettings.json\tprojectScriptOverrides/a-local\tunmapped, stays on ace", out)
+        self.assertIn("rex\tsettings.json\tprojectSettingsOverrides/github.com/artic0din/molt\tfrom max", out)
+        self.assertEqual(self.fleet.sync()[0], 0)
+
+        self.assertEqual(self.fleet.get("rex", "settings.json"), {
+            "projectScriptOverrides": {"r-molt": scripts},
+            "projectSettingsOverrides": {"r-molt": per_project},
+        })
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {
+            "projectScriptOverrides": {"a-local": [{"id": "mine"}], "a-molt": scripts},
+            "projectSettingsOverrides": {"a-molt": per_project},
+        })
+        self.assertEqual(self.fleet.get("max", "settings.json")["projectScriptOverrides"], {"m-molt": scripts})
+
+        self.fleet.edit("rex", "settings.json", T0 + 500, projectScriptOverrides={})
+        self.fleet.sync()
+        self.assertEqual(self.fleet.get("max", "settings.json")["projectScriptOverrides"], {})
+        self.assertEqual(self.fleet.get("ace", "settings.json")["projectScriptOverrides"], {"a-local": [{"id": "mine"}]})
+
+
+class HelpersTest(unittest.TestCase):
     def test_canonical_repo_key_normalizes_https_and_ssh_remotes(self):
         self.assertEqual(sync.canonical_repo_key("https://github.com/Artic0din/Molt.git"), "github.com/artic0din/molt")
         self.assertEqual(sync.canonical_repo_key("https://github.com:443/Artic0din/Molt.git"), "github.com/artic0din/molt")
@@ -267,90 +345,17 @@ class MergeTest(unittest.TestCase):
             {"github.com/artic0din/molt": "max-molt", "github.com/artic0din/solo": "wt-only"},
         )
 
-    def test_project_overrides_sync_across_host_project_ids_by_canonical_key(self):
-        scripts = [{"id": "setup", "name": "Setup", "command": "uv sync", "icon": "configure", "runOnWorktreeCreate": True}]
-        master = {
-            "providerInstances": {"local": {"driver": "acpRegistry", "config": {"source": "local"}}},
-            "projectScriptOverrides": {"m-molt": scripts, "m-unmapped": [{"id": "x"}]},
-            "projectSettingsOverrides": {
-                "m-molt": {
-                    "defaultAutoPull": True,
-                    "defaultModelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
-                    "reviewGuideModelSelection": {"instanceId": "local", "model": "local-only"},
-                },
-            },
-        }
-        target = {
-            "projectScriptOverrides": {"t-keep": [{"id": "local-script"}]},
-            "projectSettingsOverrides": {
-                "t-molt": {
-                    "enableAgentDeviceAccess": True,
-                    "reviewGuideModelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
-                },
-                "t-keep": {"defaultAutoPull": False},
-            },
-        }
-        merged = sync.merge(
-            "settings.json",
-            master,
-            target,
-            {"github.com/artic0din/molt": "m-molt"},
-            {"github.com/artic0din/molt": "t-molt"},
-        )
-        self.assertEqual(merged["projectScriptOverrides"], {"t-keep": [{"id": "local-script"}], "t-molt": scripts})
-        self.assertEqual(
-            merged["projectSettingsOverrides"]["t-molt"],
-            {
-                "enableAgentDeviceAccess": True,
-                "defaultAutoPull": True,
-                "defaultModelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
-                "reviewGuideModelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
-            },
-        )
-        self.assertEqual(merged["projectSettingsOverrides"]["t-keep"], {"defaultAutoPull": False})
 
+class ReportAndInstallTest(FleetTestCase):
+    def test_server_version_skew_is_reported(self):
+        for host, version in (("max", "0.1.14"), ("rex", "0.1.14"), ("ace", "0.1.13")):
+            path = self.fleet.path(host, "server-runtime.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"serverVersion": version}))
+        rc, out = self.fleet.sync(apply=False)
+        self.assertIn("server-runtime.json\tversion skew: max=0.1.14 rex=0.1.14 ace=0.1.13", out)
 
-class SyncAndInstallTest(unittest.TestCase):
-    def test_sync_transfers_models_md_and_reports_server_version_skew(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            userdata = tmp_path / "userdata"
-            userdata.mkdir()
-            (userdata / "settings.json").write_text('{"chatWidth": 900}\n')
-            (userdata / "server-runtime.json").write_text('{"serverVersion": "0.1.14-nightly.5385"}\n')
-            xdg = tmp_path / "xdg"
-            models_file = xdg / "t3-pstack" / "models.md"
-            models_file.parent.mkdir(parents=True)
-            models_file.write_text("# defaults: 3\nswarm workers: codex/gpt-6-luna reasoningEffort=high\n")
-
-            remote_files = {
-                ("ace", ".t3/userdata/settings.json"): '{"chatWidth": 900}\n',
-                ("ace", sync.REMOTE_PSTACK_MODELS): "old models\n",
-                ("ace", ".t3/userdata/server-runtime.json"): '{"serverVersion": "0.1.13-nightly.5000"}\n',
-            }
-            written: dict[tuple[str, str], str] = {}
-
-            def fake_read_raw(host: str, path: str):
-                return remote_files.get((host, path))
-
-            def fake_write_raw(host: str, path: str, body: str):
-                written[(host, path)] = body
-
-            buf = io.StringIO()
-            with patch.object(sync, "USERDATA", userdata), \
-                 patch.object(sync, "LOGS", tmp_path / "logs"), \
-                 patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}), \
-                 patch.object(sync, "probe_local_projects", return_value={}), \
-                 patch.object(sync, "read_remote_raw", side_effect=fake_read_raw), \
-                 patch.object(sync, "write_remote_raw", side_effect=fake_write_raw), \
-                 patch("sys.stdout", buf):
-                rc = sync.sync(["ace"], apply=True)
-            self.assertEqual(rc, 0)
-            self.assertEqual(written[("ace", sync.REMOTE_PSTACK_MODELS)], models_file.read_text())
-            self.assertIn("ace\tmodels.md\tupdated 1: (whole file)", buf.getvalue())
-            self.assertIn("version skew: master=0.1.14-nightly.5385 ace=0.1.13-nightly.5000", buf.getvalue())
-
-    def test_install_writes_valid_watching_launch_agent_including_models_md(self):
+    def test_install_without_hosts_runs_apply_with_no_hosts_and_watches_every_synced_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 **os.environ,
@@ -359,32 +364,13 @@ class SyncAndInstallTest(unittest.TestCase):
                 "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
                 "XDG_CONFIG_HOME": f"{tmp}/xdg",
             }
-            subprocess.run([sys.executable, "-I", str(HERE / "t3-settings-sync"), "install", "ace"], env=env, check=True, capture_output=True)
-            plist = (Path(tmp) / f"{sync.LABEL}.plist").read_text()
-            self.assertIn("<string>--apply</string>\n\t\t<string>ace</string>", plist)
-            self.assertIn("WatchPaths", plist)
-            self.assertIn("settings.json</string>", plist)
-            self.assertIn("t3-pstack/models.md</string>", plist)
-            self.assertIn("EnvironmentVariables", plist)
-            self.assertIn(f"{tmp}/xdg</string>", plist)
-
-    def test_probe_local_projects_reads_sqlite_and_git_checkout(self):
-        import sqlite3
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            userdata = tmp_path / "userdata"
-            userdata.mkdir()
-            repo = tmp_path / "Molt"
-            repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/Artic0din/Molt.git"], check=True)
-            con = sqlite3.connect(str(userdata / "statev2.sqlite"))
-            con.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
-            con.execute("INSERT INTO projection_projects VALUES ('p-molt', ?, NULL)", (str(repo),))
-            con.commit()
-            con.close()
-            with patch.object(sync, "USERDATA", userdata):
-                self.assertEqual(sync.probe_local_projects(), {"github.com/artic0din/molt": "p-molt"})
+            subprocess.run([sys.executable, "-I", str(HERE / "t3-settings-sync"), "install"], env=env, check=True, capture_output=True)
+            with (Path(tmp) / f"{sync.LABEL}.plist").open("rb") as handle:
+                plist = plistlib.load(handle)
+            self.assertEqual(plist["ProgramArguments"][-1], "--apply")
+            self.assertEqual([Path(p).name for p in plist["WatchPaths"]],
+                             ["settings.json", "client-settings.json", "keybindings.json", "models.md"])
+            self.assertEqual(plist["EnvironmentVariables"], {"XDG_CONFIG_HOME": f"{tmp}/xdg"})
 
 
 if __name__ == "__main__":
