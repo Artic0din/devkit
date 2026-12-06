@@ -379,7 +379,9 @@ class AgentSweepTest(unittest.TestCase):
     def test_unused_derived_data_removed(self) -> None:
         dd = self.tmp / "DerivedData"
         old, used = dd / "Old-abc", dd / "Used-def"
-        for f in (old / "Build/Products/app", old / "Logs/Build/a.xcactivitylog", used / "Build/Products/app"):
+        deep = dd / "Deep-ghi"
+        for f in (old / "Build/Products/app", old / "Logs/Build/a.xcactivitylog", used / "Build/Products/app",
+                  deep / "Build/Intermediates.noindex/App.build/Objects/main.o"):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x")
         stamp = time.time() - 8 * 86400
@@ -394,11 +396,49 @@ class AgentSweepTest(unittest.TestCase):
         os.utime(used, (stamp, stamp))
         (used / "Logs/Build").mkdir(parents=True)
         os.utime(used / "Logs", (stamp, stamp))
+        # Old everywhere except an object file a build rewrote this week, five levels down.
+        for root, dirs, files in os.walk(deep):
+            for name in dirs:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(deep, (stamp, stamp))
         buf = io.StringIO()
         sweep_mod.sweep([self.wts], True, 10, False, out=buf, derived_data=dd)
         self.assertIn("unused 7+ days", self.line(buf.getvalue(), str(old)))
         self.assertFalse(old.exists())
         self.assertTrue(used.exists())
+        self.assertTrue(deep.exists())
+
+    def test_unreadable_derived_data_does_not_stop_the_sweep(self) -> None:
+        dd = self.tmp / "DerivedData"
+        dd.mkdir()
+        dd.chmod(0)
+        self.addCleanup(dd.chmod, 0o755)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, derived_data=dd)
+        self.assertIn("\terror\t", self.line(buf.getvalue(), str(dd)))
+
+    def test_clone_changed_during_the_sweep_is_kept(self) -> None:
+        racing = self.clone(self.wts / "racing-clone")
+        sh(racing, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", racing)
+        self.age(racing)
+        old = time.time() - 30 * 86400
+        (racing / "init.txt").write_text("old edit")
+        os.utime(racing / "init.txt", (old, old))
+        real, calls = sweep_mod.clone_verdict, []
+
+        def verdict(path, *args):
+            # A writer deletes a tracked file between the first check and removal: no new mtime, new status.
+            if calls:
+                (racing / "local-only.txt").unlink()
+            calls.append(path)
+            return real(path, *args)
+        sweep_mod.clone_verdict = verdict
+        self.addCleanup(setattr, sweep_mod, "clone_verdict", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\terror\t", self.line(buf.getvalue(), f"{racing}\tchanged during the sweep"))
+        self.assertTrue(racing.exists())
 
     def test_scratch_has_its_own_idle_window(self) -> None:
         scratch = self.tmp / "scratch"

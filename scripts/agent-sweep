@@ -744,7 +744,7 @@ def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optiona
     hosted is how many linked worktrees it had when the run began: one removed this run still counts,
     so apply keeps what report mode keeps."""
     trees = worktrees(path)
-    busy = cwds is None or me.startswith(str(path)) or any(c == str(path) or c.startswith(str(path) + "/") for c in cwds)
+    busy = cwds is None or any(c == str(path) or c.startswith(str(path) + "/") for c in [*cwds, me])
     real = str(path.resolve())
     state = worktree_state(path)
     stashes = len(git(path, "stash", "list").splitlines())
@@ -771,8 +771,9 @@ def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optiona
         reason = f"active in the last {days} days"
     else:
         reason = state[1]
+    status = run(["git", "-C", str(path), "status", "--porcelain", "-z"]).stdout
     return {"reason": reason, "state": state, "stashes": stashes, "unmerged": unmerged, "idle": idle, "sha": sha,
-            "branch": branch, "tips": tips}
+            "branch": branch, "tips": tips, "status": status}
 
 
 def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
@@ -801,7 +802,7 @@ def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[
         totals["reclaimable_kb"] += kb
         return
     again = clone_verdict(path, root, repo, days, process_cwds(), me, t3_worktree_activity(t3_db), hosted)
-    if again["reason"] or any(again[k] != v[k] for k in ("sha", "branch", "state", "stashes", "tips", "idle")):
+    if again["reason"] or any(again[k] != v[k] for k in ("sha", "branch", "state", "stashes", "tips", "idle", "status")):
         emit("clone", "error", str(path), f"changed during the sweep; kept ({again['reason'] or 'new commits or edits'})")
         return
     try:
@@ -812,18 +813,21 @@ def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[
 
 
 def sweep_derived_data(root: Optional[Path], apply: bool, totals: Dict[str, int], emit) -> None:
-    """Remove Xcode DerivedData folders no build has touched for DERIVED_DATA_IDLE_DAYS. A build adds
-    logs and products, which updates the folders two levels down."""
+    """Remove Xcode DerivedData folders no build has touched for DERIVED_DATA_IDLE_DAYS, judged by the
+    newest file or folder anywhere inside."""
     if root is None or not root.is_dir():
         return
     cutoff = time.time() - DERIVED_DATA_IDLE_DAYS * 86400
-    for entry in sorted(root.iterdir()):
+    try:
+        entries = sorted(root.iterdir())
+    except OSError as err:
+        emit("deriveddata", "error", str(root), str(err))
+        return
+    for entry in entries:
         if not entry.is_dir() or entry.is_symlink():
             continue
         try:
-            kids = list(entry.iterdir())
-            grandkids = [g for k in kids if k.is_dir() and not k.is_symlink() for g in k.iterdir()]
-            newest = max(p.lstat().st_mtime for p in [entry, *kids, *grandkids])
+            newest = newest_mtime(entry)
         except OSError:
             continue
         if newest >= cutoff:
