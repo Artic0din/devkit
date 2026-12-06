@@ -288,6 +288,213 @@ class AgentSweepTest(unittest.TestCase):
             self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
             self.assertTrue(wt.exists(), f)
 
+    def clone(self, where: Path) -> Path:
+        sh(self.tmp, "git", "clone", "-q", str(self.remote), str(where))
+        sh(where, "git", "remote", "set-url", "origin", "https://github.com/o/app.git")
+        sh(where, "git", "remote", "set-url", "--push", "origin", str(self.remote))
+        return where
+
+    def test_clones_in_the_worktrees_folder_follow_worktree_rules(self) -> None:
+        idle = self.clone(self.wts / "idle-clone")
+        sh(idle, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", idle)
+        self.age(idle)
+        landed = self.clone(self.wts / "landed-clone")
+        sh(landed, "git", "checkout", "-q", "-b", "landed")
+        tip = self.commit("landed-work", landed)
+        sh(landed, "git", "push", "-q", "origin", "landed")
+        Path(os.environ["AGENT_SWEEP_GH"] + ".sha").write_text(tip)
+        Path(os.environ["AGENT_SWEEP_GH"] + ".name").write_text("landed")
+        fresh = self.clone(self.wts / "fresh-clone")
+        sh(fresh, "git", "checkout", "-q", "-b", "wip")
+        self.commit("in-progress", fresh)
+        untouched = self.clone(self.wts / "untouched-clone")
+        secret = self.clone(self.wts / "secret-clone")
+        (secret / ".git/info/exclude").write_text(".env.local\n")
+        (secret / ".env.local").write_text("TOKEN=x")
+        self.age(secret)
+        host = self.clone(self.wts / "host-clone")
+        sh(host, "git", "worktree", "add", "-q", "-b", "side", str(self.tmp / "side"), "main")
+        self.age(host)
+        # Its last worktree goes in this run; the clone waits for the next run, as report mode says.
+        last_host = self.clone(self.wts / "last-host-clone")
+        sh(last_host, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", last_host)
+        self.age(last_host)
+        last_side = self.wts / "last-host-side"
+        sh(last_host, "git", "worktree", "add", "-q", "-b", "side", str(last_side), "main")
+        self.age(last_side)
+        # Old HEAD, but a tracked file edited today.
+        edited = self.clone(self.wts / "edited-clone")
+        sh(edited, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", edited)
+        self.age(edited)
+        (edited / "init.txt").write_text("edited today")
+        # Landed and its remote branch deleted, but a local-only tag would be lost.
+        tagged = self.clone(self.wts / "tagged-clone")
+        sh(tagged, "git", "checkout", "-q", "-b", "tagged")
+        tagged_tip = self.commit("tagged-work", tagged)
+        sh(tagged, "git", "push", "-q", "-u", "origin", "tagged")
+        sh(tagged, "git", "push", "-q", "origin", "tagged:main")
+        sh(tagged, "git", "push", "-q", "origin", "--delete", "tagged")
+        sh(tagged, "git", "update-ref", "refs/remotes/origin/main", tagged_tip)
+        sh(tagged, "git", "update-ref", "-d", "refs/remotes/origin/tagged")
+        sh(tagged, "git", "tag", "-a", "v1", "-m", "release")
+        checkout = self.clone(self.tmp / "projects" / "checkout")
+        sh(checkout, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", checkout)
+        self.age(checkout)
+        # A T3 project folder: its threads record no worktreePath, so only the project marks it as in use.
+        t3_project = self.clone(self.wts / "t3-project")
+        sh(t3_project, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", t3_project)
+        self.age(t3_project)
+        con = sqlite3.connect(os.environ["AGENT_SWEEP_T3_DB"])
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (updated_at TEXT NOT NULL, deleted_at TEXT, payload_json TEXT NOT NULL)")
+        con.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        con.execute("INSERT INTO projection_projects VALUES ('p-clone', ?, NULL)", (str(t3_project),))
+        con.commit()
+        con.close()
+
+        buf = io.StringIO()
+        sweep_mod.sweep([self.tmp / "projects", self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        report = buf.getvalue()
+        self.assertIn("discards 1 unpushed commit(s)", self.line(report, f"{idle}\t"))
+        self.assertIn("\tremove\t", self.line(report, f"{landed}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{fresh}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{untouched}\t"))
+        self.assertIn("could be secrets", self.line(report, f"{secret}\t"))
+        self.assertIn("hosts 1 worktree(s)", self.line(report, f"{host}\t"))
+        self.assertNotIn(str(checkout), report)
+        self.assertIn("T3 project folder", self.line(report, f"{t3_project}\t"))
+        self.assertIn("\tremove\t", self.line(report, f"{last_side}\t"))
+        self.assertIn("hosts 1 worktree(s)", self.line(report, f"{last_host}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{edited}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{tagged}\t"))
+        for gone in (idle, landed):
+            self.assertFalse(gone.exists(), gone)
+        for kept in (fresh, untouched, secret, host, checkout, t3_project, last_host, edited, tagged):
+            self.assertTrue(kept.exists(), kept)
+
+    def landed_clone(self) -> Path:
+        landed = self.clone(self.wts / "landed-clone")
+        sh(landed, "git", "checkout", "-q", "-b", "landed")
+        tip = self.commit("landed-work", landed)
+        sh(landed, "git", "push", "-q", "origin", "landed")
+        Path(os.environ["AGENT_SWEEP_GH"] + ".sha").write_text(tip)
+        Path(os.environ["AGENT_SWEEP_GH"] + ".name").write_text("landed")
+        return landed
+
+    def test_clone_edited_during_the_final_tag_lookup_is_kept(self) -> None:
+        landed = self.landed_clone()
+        real, calls = sweep_mod.tags_on_remote, []
+
+        def slow_origin(path):
+            # An editor saves a tracked file while origin answers the final tag lookup.
+            if calls:
+                (landed / "init.txt").write_text("saved mid-lookup")
+            calls.append(path)
+            return real(path)
+        sweep_mod.tags_on_remote = slow_origin
+        self.addCleanup(setattr, sweep_mod, "tags_on_remote", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\terror\t", self.line(buf.getvalue(), f"{landed}\tchanged during the sweep"))
+        self.assertTrue(landed.exists())
+
+    def test_tag_lookup_timeout_keeps_the_clone_and_the_sweep_going(self) -> None:
+        landed = self.landed_clone()
+        sh(landed, "git", "tag", "v1")
+        real = sweep_mod.run
+
+        def stalled(args, *rest, **kw):
+            if "ls-remote" in args:
+                raise subprocess.TimeoutExpired(args, kw.get("timeout", 0))
+            return real(args, *rest, **kw)
+        sweep_mod.run = stalled
+        self.addCleanup(setattr, sweep_mod, "run", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\tkeep\t", self.line(buf.getvalue(), f"{landed}\t"))
+        self.assertTrue(landed.exists())
+
+    def test_unused_derived_data_removed(self) -> None:
+        dd = self.tmp / "DerivedData"
+        old, used = dd / "Old-abc", dd / "Used-def"
+        deep = dd / "Deep-ghi"
+        for f in (old / "Build/Products/app", old / "Logs/Build/a.xcactivitylog", used / "Build/Products/app",
+                  deep / "Build/Intermediates.noindex/App.build/Objects/main.o"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x")
+        stamp = time.time() - 8 * 86400
+        for root, dirs, files in os.walk(old):
+            for name in dirs + files:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(old, (stamp, stamp))
+        # Old everywhere except a build log added this week two levels down.
+        for root, dirs, files in os.walk(used):
+            for name in dirs + files:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(used, (stamp, stamp))
+        (used / "Logs/Build").mkdir(parents=True)
+        os.utime(used / "Logs", (stamp, stamp))
+        # Old everywhere except an object file a build rewrote this week, five levels down.
+        for root, dirs, files in os.walk(deep):
+            for name in dirs:
+                os.utime(Path(root) / name, (stamp, stamp))
+        os.utime(deep, (stamp, stamp))
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, derived_data=dd)
+        self.assertIn("unused 7+ days", self.line(buf.getvalue(), str(old)))
+        self.assertFalse(old.exists())
+        self.assertTrue(used.exists())
+        self.assertTrue(deep.exists())
+
+    def test_unreadable_derived_data_does_not_stop_the_sweep(self) -> None:
+        dd = self.tmp / "DerivedData"
+        dd.mkdir()
+        dd.chmod(0)
+        self.addCleanup(dd.chmod, 0o755)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, derived_data=dd)
+        self.assertIn("\terror\t", self.line(buf.getvalue(), str(dd)))
+
+    def test_clone_changed_during_the_sweep_is_kept(self) -> None:
+        racing = self.clone(self.wts / "racing-clone")
+        sh(racing, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", racing)
+        self.age(racing)
+        old = time.time() - 30 * 86400
+        (racing / "init.txt").write_text("old edit")
+        os.utime(racing / "init.txt", (old, old))
+        real, calls = sweep_mod.clone_verdict, []
+
+        def verdict(path, *args):
+            # A writer deletes a tracked file between the first check and removal: no new mtime, new status.
+            if calls:
+                (racing / "local-only.txt").unlink()
+            calls.append(path)
+            return real(path, *args)
+        sweep_mod.clone_verdict = verdict
+        self.addCleanup(setattr, sweep_mod, "clone_verdict", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\terror\t", self.line(buf.getvalue(), f"{racing}\tchanged during the sweep"))
+        self.assertTrue(racing.exists())
+
+    def test_scratch_has_its_own_idle_window(self) -> None:
+        scratch = self.tmp / "scratch"
+        entry = scratch / "claude" / "five-days-old"
+        entry.mkdir(parents=True)
+        (entry / "x").write_text("x")
+        stamp = time.time() - 5 * 86400
+        for p in (entry / "x", entry):
+            os.utime(p, (stamp, stamp))
+        sweep_mod.sweep([self.wts], True, 10, False, out=io.StringIO(), scratch=scratch)
+        self.assertTrue(entry.exists())
+        sweep_mod.sweep([self.wts], True, 10, False, out=io.StringIO(), scratch=scratch, scratch_days=3)
+        self.assertFalse(entry.exists())
+
     def test_missing_outside_worktree_is_not_pruned(self) -> None:
         outside = self.tmp / "elsewhere" / "gone"
         sh(self.repo, "git", "worktree", "add", "-q", "-b", "gone", str(outside), "main")
