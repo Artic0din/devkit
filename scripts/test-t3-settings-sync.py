@@ -807,6 +807,16 @@ class ProjectOverrideTest(FleetTestCase):
                 "projectSettingsOverrides": {f"{host[0]}-molt": {"defaultAutoPull": True}},
             })
 
+    def test_a_malformed_project_group_skips_that_mac_instead_of_deleting_overrides(self):
+        self.molt_fleet()
+        self.fleet.edit("ace", "settings.json", T0 + 200, projectSettingsOverrides=["not", "an", "object"])
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 1)
+        self.assertIn("ace\tunreachable or failed: settings.json projectSettingsOverrides is not a JSON object", out)
+        for host in ("max", "rex"):
+            self.assertEqual(self.fleet.get(host, "settings.json")["projectSettingsOverrides"],
+                             {f"{host[0]}-molt": {"defaultAutoPull": False}})
+
     def test_a_rebound_project_id_joins_then_takes_the_fleet_override(self):
         molt = "https://github.com/Artic0din/Molt.git"
         old, new = {"defaultAutoPull": True}, {"defaultAutoPull": False}
@@ -901,6 +911,14 @@ class ReportAndInstallTest(FleetTestCase):
         rc, out = self.fleet.sync(apply=False)
         self.assertIn("server-runtime.json\tversion skew: max=0.1.14 rex=0.1.14 ace=0.1.13", out)
 
+    def test_an_unreadable_server_runtime_file_does_not_stop_that_mac_syncing(self):
+        self.seed_in_sync()
+        self.fleet.path("ace", "server-runtime.json").mkdir()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {"chatWidth": 1200})
+
     def test_install_without_hosts_runs_apply_with_no_hosts_and_watches_every_synced_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {
@@ -914,8 +932,11 @@ class ReportAndInstallTest(FleetTestCase):
             with (Path(tmp) / f"{sync.LABEL}.plist").open("rb") as handle:
                 plist = plistlib.load(handle)
             self.assertEqual(plist["ProgramArguments"][-1], "--apply")
-            self.assertEqual([Path(p).name for p in plist["WatchPaths"]],
-                             ["settings.json", "client-settings.json", "keybindings.json", "models.md"])
+            userdata = Path.home() / ".t3/userdata"
+            self.assertEqual(plist["WatchPaths"], [
+                *(str(userdata / name) for name in ("settings.json", "client-settings.json", "keybindings.json")),
+                f"{tmp}/xdg/t3-pstack/models.md",
+            ])
             self.assertEqual(plist["EnvironmentVariables"], {"XDG_CONFIG_HOME": f"{tmp}/xdg"})
 
 

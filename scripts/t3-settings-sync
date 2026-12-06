@@ -34,6 +34,8 @@ Known limits:
   starts within seconds; a deletion made while it is not loaded is timed later.
 - A crash between the client-settings.json write and the state write drops the stale guard for
   that write.
+- The stale guard remembers the last 20 values sync replaced per key, so a desktop that
+  goes more than that many changes to one setting without restarting T3 can spread an older one.
 - The T3 desktop app writes back its in-memory copy of client-settings.json, so there every value
   sync replaced is reverted, not spread, until T3 on that Mac saves a fresh copy; setting a key
   back to one of those values before then is reverted too. Restart T3 on a Mac to see synced
@@ -105,6 +107,13 @@ def read_text(path):
         return None
 
 
+def read_runtime():
+    try:
+        return read_text(USERDATA / "server-runtime.json")
+    except OSError:
+        return None  # version metadata is optional; an unreadable file must not stop the sync
+
+
 def raw_digest(text):
     return "missing" if text is None else hashlib.sha256(text.encode()).hexdigest()
 
@@ -172,7 +181,7 @@ def read_host():
         "files": files,
         "state": state,
         "projects": project_rows(),
-        "runtime": read_text(USERDATA / "server-runtime.json"),
+        "runtime": read_runtime(),
         "start": start,
     }
     result["now"] = time.time()
@@ -420,6 +429,10 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         docs[file] = MISSING if text is None else text if file == "models.md" else json.loads(text)
         if file not in WHOLE_FILES and docs[file] is not MISSING and not isinstance(docs[file], dict):
             raise ValueError(f"{file} is not a JSON object")
+        if file == "settings.json" and docs[file] is not MISSING:
+            for group in PROJECT_GROUPS & docs[file].keys():
+                if not isinstance(docs[file][group], dict):
+                    raise ValueError(f"settings.json {group} is not a JSON object")
     projects = resolve_project_keys(raw["projects"])
     reverse = {pid: canonical for canonical, pid in projects.items()}
     flat: dict[tuple[str, str], object] = {}
