@@ -532,8 +532,9 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
             continue
         value = winner.value(file, key)
         synced = digest(value)
-        if winner.holds(file, key):
-            version, at = winner.entry(file, key)["v"], winner.at(file, key)
+        if winner.holds(file, key):  # Macs holding this value may have saved it apart: keep the latest
+            version = max(h.entry(file, key)["v"] for h in parts if h.holds(file, key) and h.entry(file, key)["hash"] == synced)
+            at = made[synced]
         else:
             version, at = max(h.entry(file, key)["v"] for h in parts) + 1, winner.edited_at(file)
         for host in parts:

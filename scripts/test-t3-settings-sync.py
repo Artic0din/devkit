@@ -520,6 +520,28 @@ class ClockTest(FleetTestCase):
                     for host in sync.FLEET:
                         self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1100 if ace_last else 1200})
 
+    def test_macs_holding_the_same_value_keep_its_latest_save_time(self):
+        """Apart from each other, max saves 1100, ace saves 1200, then rex saves 1100 last. max and
+        rex meet first and must keep rex's later time, so 1100 still wins once ace reconnects."""
+        self.seed_in_sync()
+        now = time.time()
+
+        def alone(host, width, ago):
+            self.fleet.edit(host, "settings.json", now - ago, chatWidth=width)
+            self.fleet.down = set(sync.FLEET) - {host}
+            self.assertEqual(self.fleet.sync(local=host)[0], 1)
+
+        alone("max", 1100, 50)
+        alone("ace", 1200, 40)
+        alone("rex", 1150, 35)
+        alone("rex", 1100, 30)
+        self.fleet.down = {"ace"}
+        self.assertEqual(self.fleet.sync()[0], 1)
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1100})
+
     def test_a_slow_project_scan_does_not_shift_a_macs_edit_times(self):
         for ace_after_max, winner in ((1, 1100), (-1, 1000)):
             with self.subTest(ace_after_max=ace_after_max):
