@@ -179,19 +179,32 @@ def read_host():
     return result
 
 
-def write_atomic(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".sync-")
+def write_atomic(path, text, expect=None):
+    """Replace path with text, or delete it when text is None. With `expect`, only if path still
+    has that digest once the new file is staged; returns whether it did."""
+    tmp = None
+    if text is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".sync-")
     try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
-        if path.exists():
-            os.chmod(tmp, path.stat().st_mode & 0o7777)
-        os.replace(tmp, str(path))
-    except BaseException:
-        if os.path.exists(tmp):
+        if tmp:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if path.exists():
+                os.chmod(tmp, path.stat().st_mode & 0o7777)
+        # T3 does not take our lock, so a save in the microseconds between this check and the replace is still lost.
+        if expect is not None and raw_digest(read_text(path)) != expect:
+            return False
+        if tmp:
+            os.replace(tmp, str(path))
+        elif path.exists():
+            path.unlink()
+        return True
+    finally:
+        if tmp and os.path.exists(tmp):
             os.unlink(tmp)
-        raise
 
 
 def backup_once(path):
@@ -209,9 +222,10 @@ def backup_once(path):
 
 def write_host(payload):
     """Under the host lock, per file: skip it if the file or its state changed since read, else
-    write the file, then merge its changed state entries. State is written last, so a crash in
-    between leaves the winning value on disk with an old hash, which next run reads as an edit of
-    that same value. `_wrote` keeps each file's mtime after sync last wrote it."""
+    back it up, stage the new file, and skip it if the file changed by then, else write it; then
+    merge its changed state entries. State is written last, so a crash in between leaves the
+    winning value on disk with an old hash, which next run reads as an edit of that same value.
+    `_wrote` keeps each file's mtime after sync last wrote it."""
     with host_lock():
         state = json.loads(read_text(STATE) or "{}")
         written, skipped, merged = [], [], False
@@ -223,11 +237,9 @@ def write_host(payload):
                 continue
             if "content" in spec:
                 backup_once(path)
-                if spec["content"] is None:
-                    if path.exists():
-                        path.unlink()
-                else:
-                    write_atomic(path, spec["content"])
+                if not write_atomic(path, spec["content"], spec["expect"]):
+                    skipped.append(name)
+                    continue
                 state.setdefault("_wrote", {})[name] = path.stat().st_mtime if path.exists() else time.time()
                 written.append(name)
             state[name] = dict(current or {}, **spec["state"])

@@ -46,37 +46,49 @@ def project_rows():
 """
 SLOW_SETTINGS_WRITE = """
 _real_write = write_atomic
-def write_atomic(path, text):
+def write_atomic(path, text, *rest):
     if path.name == "settings.json":
         __import__("time").sleep(0.5)
-    _real_write(path, text)
+    return _real_write(path, text, *rest)
 """
 PAUSE_AFTER_FIRST_WRITE = """
 _real_write = write_atomic
 _done = []
-def write_atomic(path, text):
-    _real_write(path, text)
+def write_atomic(path, text, *rest):
+    wrote = _real_write(path, text, *rest)
     _done.append(path)
     if len(_done) == 1:
         (HOME / "mid-write").touch()
         __import__("time").sleep(1)
+    return wrote
 """
 CRASH_ON_SECOND_WRITE = """
 _real_write = write_atomic
 _done = []
-def write_atomic(path, text):
+def write_atomic(path, text, *rest):
     _done.append(path)
     if len(_done) == 2:
         raise SystemExit("simulated crash")
-    _real_write(path, text)
+    return _real_write(path, text, *rest)
 """
 T3_EDITS_CLIENT_SETTINGS_MID_WRITE = """
 _real_write = write_atomic
-def write_atomic(path, text):
-    _real_write(path, text)
+def write_atomic(path, text, *rest):
+    wrote = _real_write(path, text, *rest)
     if path.name == "settings.json":
         client = path.with_name("client-settings.json")
         client.write_text(json.dumps(dict(json.loads(client.read_text()), voiceMicrophone="ace-mic")))
+    return wrote
+"""
+T3_SAVES_SETTINGS_WHILE_SYNC_STAGES_IT = """
+_real_mkstemp = tempfile.mkstemp
+def _mkstemp(*args, **kwargs):
+    made = _real_mkstemp(*args, **kwargs)
+    if kwargs.get("prefix") == "settings.json.sync-":
+        path = USERDATA / "settings.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), theme="ace-theme")))
+    return made
+tempfile.mkstemp = _mkstemp
 """
 
 
@@ -633,6 +645,22 @@ class FailureTest(FleetTestCase):
         for host in sync.FLEET:
             self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "theme": "light"})
 
+
+    def test_a_t3_save_while_sync_stages_the_same_file_survives_and_the_file_is_skipped(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        ace_state = self.fleet.state("ace")["settings.json"]
+        self.fleet.inject["ace", "write"] = T3_SAVES_SETTINGS_WHILE_SYNC_STAGES_IT
+        rc, out = self.fleet.sync()
+        self.assertIn("ace\tsettings.json\tskipped: changed during sync, next run retries", out)
+        self.assertNotIn("ace\tsettings.json\tchatWidth\tfrom max", out)
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {"chatWidth": 900, "theme": "ace-theme"})
+        self.assertEqual(self.fleet.state("ace")["settings.json"], ace_state)
+        self.assertEqual([p.name for p in self.fleet.path("ace", "settings.json").parent.glob("*.sync-*")], [])
+        del self.fleet.inject["ace", "write"]
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "theme": "ace-theme"})
 
     def test_a_settings_file_edited_while_another_is_written_is_not_overwritten(self):
         self.seed_in_sync()
