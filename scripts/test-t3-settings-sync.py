@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -26,11 +27,22 @@ _loader.exec_module(sync)
 
 T0 = time.time() - 10_000
 
+
 # Code spliced into the host script of one fake Mac, just before it runs read_host or write_host.
-CLOCK_10S_AHEAD = """
+def clock_ahead(seconds: float) -> str:
+    return f"""
 import time as _time
 _real_time = _time.time
-_time.time = lambda: _real_time() + 10
+_time.time = lambda: _real_time() + {seconds}
+"""
+
+
+CLOCK_10S_AHEAD = clock_ahead(10)
+SLOW_PROJECT_SCAN = """
+_real_rows = project_rows
+def project_rows():
+    __import__("time").sleep(3)
+    return _real_rows()
 """
 SLOW_SETTINGS_WRITE = """
 _real_write = write_atomic
@@ -77,7 +89,12 @@ class Fleet:
         self.before_write = {}  # host -> callable run once, just before that host's next write call
         self.gates = {}  # host -> callable run before every write call to that host
         self.inject = {}  # (host, "read" | "write") -> code spliced into the host script
+        self.skews = {}  # host -> seconds its clock runs ahead, also when it orchestrates
         self.write_calls: list[str] = []
+
+    def skew(self, host: str, seconds: float):
+        self.inject[host, "read"] = self.inject[host, "write"] = clock_ahead(seconds)
+        self.skews[host] = seconds
 
     def home(self, host: str) -> Path:
         return self.tmp / host
@@ -128,8 +145,11 @@ class Fleet:
     def sync(self, local: str = "rex", apply: bool = True, peers=None) -> tuple[int, str]:
         peers = peers or [h for h in sync.FLEET if h != local]
         buf = io.StringIO()
+        skew = self.skews.get(local, 0)
+        clock = types.SimpleNamespace(time=lambda: time.time() + skew)
         with patch.object(sync, "run_on", side_effect=self.run_on), \
              patch.object(sync, "LOGS", self.tmp / "logs"), \
+             patch.object(sync, "time", clock), \
              patch("sys.stdout", buf):
             rc = sync.sync(local, peers, apply)
         return rc, buf.getvalue()
@@ -147,6 +167,11 @@ class FleetTestCase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def restart(self):
+        """A fresh fleet, for each subTest."""
+        self.tearDown()
+        self.setUp()
+
     def seed_in_sync(self, settings=None, client=None):
         """All three Macs hold the same files and a first run has recorded state."""
         for host in sync.FLEET:
@@ -161,8 +186,7 @@ class ConvergenceTest(FleetTestCase):
     def test_an_edit_on_any_one_mac_reaches_the_other_two(self):
         for editor in sync.FLEET:
             with self.subTest(editor=editor):
-                self.tearDown()
-                self.setUp()
+                self.restart()
                 self.seed_in_sync()
                 self.fleet.edit(editor, "settings.json", T0 + 100, chatWidth=1200)
                 rc, out = self.fleet.sync()
@@ -304,8 +328,7 @@ class ConvergenceTest(FleetTestCase):
     def test_a_tie_is_broken_by_fleet_order_whichever_mac_runs(self):
         for local in sync.FLEET:
             with self.subTest(local=local):
-                self.tearDown()
-                self.setUp()
+                self.restart()
                 self.fleet.put("max", "settings.json", {"chatWidth": 900}, T0)
                 self.fleet.put("rex", "settings.json", {"chatWidth": 1000}, T0)
                 self.fleet.put("ace", "settings.json", {"chatWidth": 1100}, T0)
@@ -336,6 +359,37 @@ class ConvergenceTest(FleetTestCase):
             self.assertEqual(self.fleet.get(host, "keybindings.json"), [{"key": "mod+k", "command": "x"}])
             self.assertEqual(self.fleet.get(host, "models.md"), "# defaults: 3\n")
 
+    def test_stale_desktop_values_of_two_keys_synced_in_turn_stay_reverted(self):
+        old = {"fontSizeCode": 13, "voiceMicrophone": "old"}
+        self.seed_in_sync(client=old)
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.sync()
+        self.fleet.edit("max", "client-settings.json", T0 + 200, voiceMicrophone="new")
+        self.fleet.sync()
+        self.fleet.sync()  # the write above wakes the LaunchAgent, which finds nothing to do
+        for flush in (1, 2):
+            self.fleet.put("rex", "client-settings.json", old, time.time() + flush)  # T3 on rex saves its old copy
+            rc, out = self.fleet.sync()
+            self.assertEqual(changes(out), [
+                "rex\tclient-settings.json\tfontSizeCode\tfrom max",
+                "rex\tclient-settings.json\tvoiceMicrophone\tfrom max",
+            ])
+            for host in sync.FLEET:
+                self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 14, "voiceMicrophone": "new"})
+
+    def test_every_value_sync_replaced_on_a_desktop_stays_reverted(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=14)
+        self.fleet.sync()
+        self.fleet.edit("max", "client-settings.json", T0 + 200, fontSizeCode=15)
+        self.fleet.sync()
+        for flush in (1, 2):
+            self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + flush)
+            rc, out = self.fleet.sync()
+            self.assertEqual(changes(out), ["rex\tclient-settings.json\tfontSizeCode\tfrom max"])
+            for host in sync.FLEET:
+                self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 15})
+
     def test_dry_run_reports_and_writes_nothing(self):
         self.seed_in_sync()
         self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
@@ -346,6 +400,110 @@ class ConvergenceTest(FleetTestCase):
         ])
         self.assertEqual(self.fleet.write_calls, [])
         self.assertEqual(self.fleet.get("rex", "settings.json"), {"chatWidth": 900})
+
+
+class ClockTest(FleetTestCase):
+    """Versions order edits that saw each other; clocks only settle edits that did not."""
+
+    def test_a_skewed_orchestrator_cannot_stop_a_later_edit_winning(self):
+        for skew in (30, -30):
+            for second in ("rex", "max"):
+                with self.subTest(skew=skew, second_run_on=second):
+                    self.restart()
+                    self.seed_in_sync()
+                    self.fleet.skew("rex", skew)
+                    now = time.time()
+                    self.fleet.edit("max", "settings.json", now - 20, chatWidth=1000)
+                    self.fleet.sync(local="rex")
+                    self.fleet.edit("ace", "settings.json", now - 10, chatWidth=1100)
+                    self.fleet.sync(local=second)
+                    for host in sync.FLEET:
+                        self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1100})
+
+    def test_an_offline_macs_edit_loses_if_older_and_wins_if_newer_whichever_mac_orchestrates(self):
+        for skew in (30, -30):
+            for ace_edit, winner in ((-30, 1000), (-10, 1100)):
+                for second in ("rex", "max"):
+                    with self.subTest(skew=skew, ace_edit=ace_edit, second_run_on=second):
+                        self.restart()
+                        self.seed_in_sync()
+                        self.fleet.skew("rex", skew)
+                        now = time.time()
+                        self.fleet.down.add("ace")
+                        self.fleet.edit("ace", "settings.json", now + ace_edit, chatWidth=1100)
+                        self.fleet.edit("max", "settings.json", now - 20, chatWidth=1000)
+                        self.assertEqual(self.fleet.sync(local="rex")[0], 1)
+                        self.fleet.down.clear()
+                        self.assertEqual(self.fleet.sync(local=second)[0], 0)
+                        for host in sync.FLEET:
+                            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": winner})
+
+    def test_a_slow_project_scan_does_not_shift_a_macs_edit_times(self):
+        for ace_after_max, winner in ((1, 1100), (-1, 1000)):
+            with self.subTest(ace_after_max=ace_after_max):
+                self.restart()
+                self.seed_in_sync()
+                self.fleet.inject["ace", "read"] = SLOW_PROJECT_SCAN
+                now = time.time()
+                self.fleet.edit("max", "settings.json", now - 10, chatWidth=1000)
+                self.fleet.edit("ace", "settings.json", now - 10 + ace_after_max, chatWidth=1100)
+                self.fleet.sync()
+                for host in sync.FLEET:
+                    self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": winner})
+
+
+class JoiningTest(FleetTestCase):
+    def test_a_reset_mac_alone_writes_nothing_until_an_established_mac_answers(self):
+        self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
+        shutil.rmtree(self.fleet.home("ace") / ".t3")
+        self.fleet.put("ace", "settings.json", {"chatWidth": 700}, time.time())
+        self.fleet.down |= {"max", "rex"}
+        rc, out = self.fleet.sync(local="ace")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.fleet.write_calls, [])
+        self.assertIn("settings.json: waiting for an established Mac", out)
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync(local="ace")[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "theme": "dark"})
+
+    def test_a_reset_mac_stays_joining_for_a_file_its_joining_run_skipped(self):
+        self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
+        shutil.rmtree(self.fleet.home("ace") / ".t3")
+        self.fleet.put("ace", "settings.json", {"chatWidth": 700}, time.time())
+        self.fleet.before_write["ace"] = lambda: self.fleet.edit("ace", "settings.json", time.time() + 5, chatWidth=800)
+        rc, out = self.fleet.sync()
+        self.assertIn("ace\tsettings.json\tskipped: changed during sync, next run retries", out)
+        self.fleet.sync()
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "theme": "dark"})
+
+    def test_the_first_run_waits_until_every_fleet_mac_answers(self):
+        self.fleet.put("max", "settings.json", {"chatWidth": 900}, T0)
+        self.fleet.put("rex", "settings.json", {"chatWidth": 1000}, T0 + 100)
+        self.fleet.put("ace", "settings.json", {"chatWidth": 1100}, T0 + 200)
+        self.fleet.down.add("max")
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.fleet.write_calls, [])
+        for file in sync.FILES:
+            self.assertIn(f"{file}: waiting for an established Mac", out)
+        self.fleet.down.clear()
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900})
+
+    def test_a_reset_mac_cannot_add_keys_or_files_to_an_established_fleet(self):
+        self.seed_in_sync()
+        shutil.rmtree(self.fleet.home("ace") / ".t3")
+        self.fleet.put("ace", "settings.json", {"chatWidth": 900, "aceOnly": 1}, time.time())
+        self.fleet.put("ace", "keybindings.json", [{"key": "mod+k", "command": "x"}], time.time())
+        self.fleet.put("ace", "models.md", "# ace\n", time.time())
+        self.assertEqual(self.fleet.sync()[0], 0)
+        for host in sync.FLEET:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900})
+            self.assertIsNone(self.fleet.get(host, "keybindings.json"))
+            self.assertIsNone(self.fleet.get(host, "models.md"))
 
 
 class FailureTest(FleetTestCase):

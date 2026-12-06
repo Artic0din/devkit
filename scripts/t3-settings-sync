@@ -6,26 +6,32 @@
   t3-settings-sync uninstall              unload and remove the LaunchAgent
   t3-settings-sync status                 show whether it is loaded and the last run
 
-Any Mac can change a setting and the most recent change wins, per key. Keys are the top-level
+Any Mac can change a setting and the newest change wins, per key. Keys are the top-level
 keys of settings.json and client-settings.json, plus keybindings.json and
 ~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
 settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
-~/.t3/userdata/fleet-sync-state.json, the hash and time of every key's last known value, so a
-value received from sync is never mistaken for a local edit. Resetting ~/.t3 resets it too: a
-Mac with no state file is joining, so it takes the fleet's values (on the very first run, when
-no Mac has state, Max's values win). Times are corrected for each Mac's clock offset.
+~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
+number the fleet shares, and when that version was made. A value that differs from its hash is
+an edit. An edit made on top of the newest version wins, whatever the clocks say, and becomes
+the next version; with no edit, the highest version wins. Edits that did not see each other
+are settled by their file mtimes, corrected for each Mac's clock offset. A Mac with no state for
+a file, new or with ~/.t3 reset, is joining it: its values rank last, and nothing is written to
+that file until a Mac with state for it answers. The very first run, when no Mac has state,
+waits for all three fleet Macs and takes Max's value wherever they differ.
 Also reports T3 Code server-runtime.json version skew.
 
 Known limits:
-- A Mac's offline edit to one key is stamped with the file's mtime, which a later edit to
-  another key in the same file can move forward.
 - A value changed and changed back within one sync interval reads as no change.
-- Deleting settings.json alone, without its state, deletes those settings everywhere
+- Deleting settings.json alone, while keeping its state, deletes those settings everywhere
   (.bak-fleet-sync keeps a copy).
-- The T3 desktop app writes back its in-memory copy of client-settings.json, so there a value
-  sync replaced is reverted, not spread, until T3 on that Mac saves a fresh copy; setting it
-  back to its old value before then is reverted too. Restart T3 on a Mac to see synced desktop
-  settings.
+- Conflicts between edits that did not see each other are settled by the Macs' clocks, and an
+  edit is timed by its file's mtime, which a later edit to another key in that file moves forward.
+- A crash between the client-settings.json write and the state write drops the stale guard for
+  that write.
+- The T3 desktop app writes back its in-memory copy of client-settings.json, so there every value
+  sync replaced is reverted, not spread, until T3 on that Mac saves a fresh copy; setting a key
+  back to one of those values before then is reverted too. Restart T3 on a Mac to see synced
+  desktop settings.
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "com.metisary.t3-settings-sync"
-FLEET = ("max", "rex", "ace")  # also the last tie-break: on equal times the earlier Mac wins
+FLEET = ("max", "rex", "ace")  # also the last tie-break: on a tie the earlier Mac wins
 USERDATA = Path.home() / ".t3" / "userdata"
 LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", Path.home() / "Library/Logs/t3-settings-sync"))
 INTERVAL_SECONDS = 900
@@ -147,22 +153,24 @@ def file_state(state, name):
 
 
 def read_host():
-    """Files and state as one snapshot. A missing state file is None: this Mac is joining."""
+    """Files and state as one snapshot, plus this Mac's clock when the call started and as it returns."""
+    start = time.time()
     with host_lock():
-        now = time.time()
         files = {}
         for name in FILES:
             path = path_of(name)
             text = read_text(path)
-            files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else now}
-        state = read_text(STATE)
-    return {
+            files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else start}
+        state = json.loads(read_text(STATE) or "{}")
+    result = {
         "files": files,
-        "state": None if state is None else json.loads(state or "{}"),
-        "now": now,
+        "state": state,
         "projects": project_rows(),
         "runtime": read_text(USERDATA / "server-runtime.json"),
+        "start": start,
     }
+    result["now"] = time.time()
+    return result
 
 
 def write_atomic(path, text):
@@ -196,10 +204,10 @@ def backup_once(path):
 def write_host(payload):
     """Under the host lock, per file: skip it if the file or its state changed since read, else
     write the file, then merge its changed state entries. State is written last, so a crash in
-    between leaves the winning value on disk with an old hash, which only re-stamps that value."""
+    between leaves the winning value on disk with an old hash, which next run reads as an edit of
+    that same value. `_wrote` keeps each file's mtime after sync last wrote it."""
     with host_lock():
-        text = read_text(STATE)
-        state = json.loads(text) if text else {}
+        state = json.loads(read_text(STATE) or "{}")
         written, skipped, merged = [], [], False
         for name, spec in payload.items():
             path = path_of(name)
@@ -207,7 +215,6 @@ def write_host(payload):
             if raw_digest(read_text(path)) != spec["expect"] or current != spec["expectState"]:
                 skipped.append(name)
                 continue
-            entries = spec["state"]
             if "content" in spec:
                 backup_once(path)
                 if spec["content"] is None:
@@ -215,12 +222,9 @@ def write_host(payload):
                         path.unlink()
                 else:
                     write_atomic(path, spec["content"])
-                wrote = path.stat().st_mtime if path.exists() else time.time()
-                for entry in entries.values():
-                    if "prev" in entry:
-                        entry["wrote"] = wrote
+                state.setdefault("_wrote", {})[name] = path.stat().st_mtime if path.exists() else time.time()
                 written.append(name)
-            state[name] = dict(current or {}, **entries)
+            state[name] = dict(current or {}, **spec["state"])
             merged = True
         if merged:
             write_atomic(STATE, json.dumps(state, indent=2, sort_keys=True) + "\n")
@@ -327,12 +331,19 @@ def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+NEVER = {"hash": digest(MISSING), "v": 0, "at": 0.0}  # the entry of a key a Mac never had
+STALE_LIMIT = 20
+
+
 @dataclass
 class Host:
     """One Mac as read at the start of a run. `flat` maps (file, key) to every value present there.
 
-    `mtimes` are on this Mac's clock (a missing file's is its read time); `offset` moves them onto
-    the orchestrator's clock, and `now` is the orchestrator's time when the read arrived.
+    `state` maps file -> key -> {hash, v, at[, stale]}: the key's last synced version on this Mac. A
+    file with no state here is one this Mac is joining. `mtimes`, `wrote` (each file's mtime after
+    sync last wrote it) and every stored `at` are on this Mac's clock, like the files themselves;
+    `offset` is that clock minus the orchestrator's, and `now` is the orchestrator's time when the
+    read returned.
     """
 
     name: str
@@ -342,7 +353,7 @@ class Host:
     mtimes: dict[str, float]
     raw_hashes: dict[str, str]
     state: dict[str, dict[str, dict]]
-    joining: bool
+    wrote: dict[str, float]
     offset: float
     now: float
     projects: dict[str, str]
@@ -355,32 +366,30 @@ class Host:
         group, sep, canonical = key.partition("/")
         return not (file == "settings.json" and group in PROJECT_GROUPS and sep) or canonical in self.projects
 
-    def entry(self, file: str, key: str) -> dict | None:
-        return self.state.get(file, {}).get(key)
+    def joining(self, file: str) -> bool:
+        return file not in self.state
+
+    def entry(self, file: str, key: str) -> dict:
+        return self.state.get(file, {}).get(key) or NEVER
+
+    def holds(self, file: str, key: str) -> bool:
+        """Unchanged since sync: this Mac holds the version its entry records."""
+        return not self.joining(file) and digest(self.value(file, key)) == self.entry(file, key)["hash"]
 
     def demoted(self, file: str, key: str) -> bool:
         """A joining Mac, or a value sync replaced here coming back from T3's stale in-memory copy."""
-        entry = self.entry(file, key)
-        return self.joining or bool(entry) and entry.get("prev") == digest(self.value(file, key))
+        return self.joining(file) or digest(self.value(file, key)) in self.entry(file, key).get("stale", ())
 
-    def stamp(self, file: str, key: str) -> float:
-        """When this Mac last set the key: its state time if unchanged since sync, else the file's mtime."""
-        value = self.value(file, key)
-        entry = self.entry(file, key)
-        if self.demoted(file, key):
-            return 0.0
-        if entry and entry.get("hash") == digest(value):
-            return min(float(entry["at"]), self.now)
-        if value is MISSING and not entry:
-            return 0.0  # never had it, so its absence is not an edit
-        return min(self.mtimes[file] + self.offset, self.now)
+    def at(self, file: str, key: str) -> float:
+        """When the held version was made, on the orchestrator's clock."""
+        return self.entry(file, key)["at"] - self.offset
 
-    def rank(self, file: str, key: str) -> tuple:
-        """Lowest wins: newest stamp, then a present value over MISSING, then not demoted, then FLEET order."""
-        return (-self.stamp(file, key), self.value(file, key) is MISSING, self.demoted(file, key), fleet_rank(self.name))
+    def edited_at(self, file: str) -> float:
+        """When this Mac last saved the file, on the orchestrator's clock and never in its future."""
+        return min(self.mtimes[file] - self.offset, self.now)
 
 
-def parse_host(name: str, raw: dict, now: float) -> Host:
+def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
     docs: dict[str, object] = {}
     for file in FILES:
         text = raw["files"][file]["text"]
@@ -410,13 +419,16 @@ def parse_host(name: str, raw: dict, now: float) -> Host:
         version = runtime_version(json.loads(raw["runtime"] or "null"))
     except json.JSONDecodeError:
         version = None
+    # The call's midpoint on the Mac's clock minus its midpoint on ours, so time the Mac spends inside
+    # read_host (the project scan, waiting for its lock) cancels out.
+    offset = (float(raw["start"]) + float(raw["now"])) / 2 - (before + after) / 2
     return Host(
         name=name, flat=flat, unmapped=unmapped, docs=docs,
         mtimes={f: float(raw["files"][f]["mtime"]) for f in FILES},
         raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
-        state={f: e for f, e in (raw["state"] or {}).items() if f in FILES and isinstance(e, dict)},
-        joining=raw["state"] is None, offset=now - float(raw["now"]), now=now,
-        projects=projects, version=version,
+        state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
+        wrote=raw["state"].get("_wrote") or {},
+        offset=offset, now=after, projects=projects, version=version,
     )
 
 
@@ -424,39 +436,72 @@ def fleet_rank(name: str) -> tuple[int, str]:
     return (FLEET.index(name) if name in FLEET else len(FLEET), name)
 
 
-def reconcile(hosts: list[Host]) -> tuple[dict, dict]:
-    """Per key, the best rank wins. Returns per-host content changes and the state entries that change.
+def rank(host: Host, file: str, key: str, top: int, top_at: float) -> tuple:
+    """Lowest wins. `top` is the highest version held unchanged, made at `top_at`.
 
-    In DESKTOP_FILES, an entry for a key this run overwrites records `prev`, the hash it replaced, so
-    T3 writing that old value back from memory is not taken for an edit. `prev` is dropped once the
-    file is saved again (mtime after `wrote`) holding the synced value.
+    0. An edit made on top of `top`, or newer than it: the latest save wins, then FLEET order.
+    1. A held version: the highest wins, then FLEET order.
+    2. An edit that missed `top` and is older than it.
+    3. A joining or stale value: present over MISSING, then FLEET order.
     """
+    if host.holds(file, key):
+        return (1, -host.entry(file, key)["v"], fleet_rank(host.name))
+    if host.demoted(file, key):
+        return (3, host.value(file, key) is MISSING, fleet_rank(host.name))
+    current = host.entry(file, key)["v"] >= top or host.edited_at(file) > top_at
+    return (0 if current else 2, -host.edited_at(file), fleet_rank(host.name))
+
+
+def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
+    """Per key, the best rank wins. Returns per-host content changes, the state entries that change,
+    and the files left alone because every Mac that answered is joining them.
+
+    A winning edit becomes the next version; a held version keeps its number. In DESKTOP_FILES each
+    entry keeps `stale`, every hash sync replaced on that Mac, so T3 writing one back from memory is
+    not taken for an edit. It clears once T3 saves the file (mtime after `wrote`) holding the synced value.
+    """
+    waiting = set()
+    if hosts and not set(FLEET) <= {h.name for h in hosts}:  # the very first run needs every fleet Mac
+        waiting = {file for file in FILES if all(h.joining(file) for h in hosts)}
     universe = set()
     for host in hosts:
         universe |= host.flat.keys()
         universe |= {(file, key) for file, entries in host.state.items() for key in entries}
     changes: dict[str, dict[str, dict[str, tuple[object, str]]]] = {h.name: {} for h in hosts}
-    states: dict[str, dict[str, dict[str, dict]]] = {h.name: {} for h in hosts}
+    states: dict[str, dict[str, dict[str, dict]]] = {
+        h.name: {file: {} for file in FILES if h.joining(file) and file not in waiting} for h in hosts
+    }
     for file, key in sorted(universe):
         parts = [h for h in hosts if h.addressable(file, key)]
-        if not parts:
+        if not parts or file in waiting:
             continue
-        winner = min(parts, key=lambda h: h.rank(file, key))
+        held = [h for h in parts if h.holds(file, key)]
+        top = max((h.entry(file, key)["v"] for h in held), default=0)
+        top_at = max((h.at(file, key) for h in held if h.entry(file, key)["v"] == top), default=float("-inf"))
+        winner = min(parts, key=lambda h: rank(h, file, key, top, top_at))
         value = winner.value(file, key)
-        synced = {"hash": digest(value), "at": winner.stamp(file, key)}
+        synced = digest(value)
+        if winner.holds(file, key):
+            version, at = winner.entry(file, key)["v"], winner.at(file, key)
+        else:
+            version, at = max(h.entry(file, key)["v"] for h in parts) + 1, winner.edited_at(file)
         for host in parts:
-            old = host.entry(file, key)
+            old = host.state.get(file, {}).get(key)
             here = digest(host.value(file, key))
-            entry = dict(synced)
-            if here != synced["hash"]:
+            same = old is not None and (old["hash"], old["v"]) == (synced, version)
+            entry = {"hash": synced, "v": version, "at": old["at"] if same else at + host.offset}
+            stale = old.get("stale", []) if old else []
+            if here != synced:
                 changes[host.name].setdefault(file, {})[key] = (value, winner.name)
                 if file in DESKTOP_FILES:
-                    entry["prev"] = here
-            elif old and "prev" in old and old["hash"] == synced["hash"] and host.mtimes[file] <= old["wrote"]:
-                entry.update(prev=old["prev"], wrote=old["wrote"])
+                    stale = [s for s in stale if s != here][1 - STALE_LIMIT:] + [here]
+            elif host.mtimes[file] > host.wrote.get(file, 0.0):
+                stale = []
+            if stale:
+                entry["stale"] = stale
             if entry != old:
                 states[host.name].setdefault(file, {})[key] = entry
-    return changes, states
+    return changes, states, waiting
 
 
 def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str | None:
@@ -525,18 +570,20 @@ def sync_locked(local: str, peers: list[str], apply: bool) -> int:
     hosts: list[Host] = []
     for name in sorted({local, *peers}, key=fleet_rank):
         try:
+            before = time.time()
             raw = call(name, name == local, "read_host()")
-            hosts.append(parse_host(name, raw, time.time()))
+            hosts.append(parse_host(name, raw, before, time.time()))
         except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
             failures += 1
             lines.append(f"{name}\tunreachable or failed: {error}")
-    changes, states = reconcile(hosts)
+    changes, states, waiting = reconcile(hosts)
+    lines += [f"{file}: waiting for an established Mac" for file in FILES if file in waiting]
     for host in hosts:
         payload = {}
         for file in FILES:
             content = changes[host.name].get(file)
             entries = states[host.name].get(file)
-            if not content and not entries:
+            if not content and entries is None:
                 continue
             payload[file] = {"expect": host.raw_hashes[file], "expectState": host.state.get(file), "state": entries or {}}
             if content:
