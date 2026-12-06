@@ -316,6 +316,30 @@ class AgentSweepTest(unittest.TestCase):
         host = self.clone(self.wts / "host-clone")
         sh(host, "git", "worktree", "add", "-q", "-b", "side", str(self.tmp / "side"), "main")
         self.age(host)
+        # Its last worktree goes in this run; the clone waits for the next run, as report mode says.
+        last_host = self.clone(self.wts / "last-host-clone")
+        sh(last_host, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", last_host)
+        self.age(last_host)
+        last_side = self.wts / "last-host-side"
+        sh(last_host, "git", "worktree", "add", "-q", "-b", "side", str(last_side), "main")
+        self.age(last_side)
+        # Old HEAD, but a tracked file edited today.
+        edited = self.clone(self.wts / "edited-clone")
+        sh(edited, "git", "checkout", "-q", "-b", "wip")
+        self.commit("local-only", edited)
+        self.age(edited)
+        (edited / "init.txt").write_text("edited today")
+        # Landed and its remote branch deleted, but a local-only tag would be lost.
+        tagged = self.clone(self.wts / "tagged-clone")
+        sh(tagged, "git", "checkout", "-q", "-b", "tagged")
+        tagged_tip = self.commit("tagged-work", tagged)
+        sh(tagged, "git", "push", "-q", "-u", "origin", "tagged")
+        sh(tagged, "git", "push", "-q", "origin", "tagged:main")
+        sh(tagged, "git", "push", "-q", "origin", "--delete", "tagged")
+        sh(tagged, "git", "update-ref", "refs/remotes/origin/main", tagged_tip)
+        sh(tagged, "git", "update-ref", "-d", "refs/remotes/origin/tagged")
+        sh(tagged, "git", "tag", "-a", "v1", "-m", "release")
         checkout = self.clone(self.tmp / "projects" / "checkout")
         sh(checkout, "git", "checkout", "-q", "-b", "wip")
         self.commit("local-only", checkout)
@@ -343,9 +367,13 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("hosts 1 worktree(s)", self.line(report, f"{host}\t"))
         self.assertNotIn(str(checkout), report)
         self.assertIn("T3 project folder", self.line(report, f"{t3_project}\t"))
+        self.assertIn("\tremove\t", self.line(report, f"{last_side}\t"))
+        self.assertIn("hosts 1 worktree(s)", self.line(report, f"{last_host}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{edited}\t"))
+        self.assertIn("active in the last 10 days", self.line(report, f"{tagged}\t"))
         for gone in (idle, landed):
             self.assertFalse(gone.exists(), gone)
-        for kept in (fresh, untouched, secret, host, checkout, t3_project):
+        for kept in (fresh, untouched, secret, host, checkout, t3_project, last_host, edited, tagged):
             self.assertTrue(kept.exists(), kept)
 
     def test_unused_derived_data_removed(self) -> None:

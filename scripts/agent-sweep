@@ -711,9 +711,38 @@ def t3_project_in(path: Path, root: Path, activity: Dict[str, float]) -> bool:
     return False
 
 
+def edit_time(path: Path) -> float:
+    """When the newest uncommitted edit was saved: commits and HEAD miss edits nobody committed."""
+    out = run(["git", "-C", str(path), "status", "--porcelain", "-z"])
+    newest = 0.0
+    tokens = iter(out.stdout.split("\0"))
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok[0] in "RC":
+            next(tokens, None)
+        try:
+            newest = max(newest, newest_mtime(path / tok[3:].rstrip("/")))
+        except OSError:
+            pass  # a deleted file has no time; the deletion itself still marks the clone dirty
+    return newest
+
+
+def tags_on_remote(path: Path) -> bool:
+    """Every local tag exists on origin with the same object; a clone's tags go with it."""
+    local = set(git(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags").splitlines())
+    if not local:
+        return True
+    out = run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
+    remote = {" ".join(line.split("\t")) for line in out.stdout.splitlines()}
+    return out.returncode == 0 and local <= remote
+
+
 def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
-                  t3_activity: Optional[Dict[str, float]]) -> Dict[str, object]:
-    """Everything that decides a clone's fate, so the same check can run again just before removal."""
+                  t3_activity: Optional[Dict[str, float]], hosted: int) -> Dict[str, object]:
+    """Everything that decides a clone's fate, so the same check can run again just before removal.
+    hosted is how many linked worktrees it had when the run began: one removed this run still counts,
+    so apply keeps what report mode keeps."""
     trees = worktrees(path)
     busy = cwds is None or me.startswith(str(path)) or any(c == str(path) or c.startswith(str(path) + "/") for c in cwds)
     real = str(path.resolve())
@@ -722,11 +751,14 @@ def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optiona
     branch, sha = git(path, "branch", "--show-current"), git(path, "rev-parse", "HEAD")
     tips = [line.split() for line in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines()]
     unmerged = [name for name, tip in tips if not repo.merged(tip)]
-    done = bool(state) and not state[0] and not stashes and not unmerged and repo.finished(sha, branch)
+    done = (bool(state) and not state[0] and not stashes and not unmerged and repo.finished(sha, branch)
+            and tags_on_remote(path))
     now_ts = time.time()
-    idle = t3_activity is not None and max(last_activity(path), t3_path_stamp(path, real, t3_activity)) < now_ts - days * 86400
-    if len(trees) > 1:
-        reason = f"hosts {len(trees) - 1} worktree(s)"
+    stamps = [last_activity(path), t3_path_stamp(path, real, t3_activity or {}), edit_time(path) if state and state[0] else 0.0]
+    idle = t3_activity is not None and max(stamps) < now_ts - days * 86400
+    hosts = max(len(trees) - 1, hosted)
+    if hosts:
+        reason = f"hosts {hosts} worktree(s)"
     elif busy:
         reason = "a process may be working in it" if cwds is not None else "running processes could not be checked"
     elif state is None:
@@ -744,11 +776,12 @@ def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optiona
 
 
 def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
-                t3_activity: Optional[Dict[str, float]], t3_db: Path, apply: bool, totals: Dict[str, int], emit) -> None:
+                t3_activity: Optional[Dict[str, float]], t3_db: Path, hosted: int, apply: bool, totals: Dict[str, int],
+                emit) -> None:
     """Remove a full clone in the shared worktree folder by the worktree rules: its work landed, or it
     has been idle for --days. Unlike a worktree, its commits go with it, so the whole check runs again
     with fresh T3 activity and processes just before removal."""
-    v = clone_verdict(path, root, repo, days, cwds, me, t3_activity)
+    v = clone_verdict(path, root, repo, days, cwds, me, t3_activity, hosted)
     kb = size_kb(path)
     if v["reason"]:
         totals["kept"] += 1
@@ -767,7 +800,7 @@ def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[
     if not apply:
         totals["reclaimable_kb"] += kb
         return
-    again = clone_verdict(path, root, repo, days, process_cwds(), me, t3_worktree_activity(t3_db))
+    again = clone_verdict(path, root, repo, days, process_cwds(), me, t3_worktree_activity(t3_db), hosted)
     if again["reason"] or any(again[k] != v[k] for k in ("sha", "branch", "state", "stashes", "tips", "idle")):
         emit("clone", "error", str(path), f"changed during the sweep; kept ({again['reason'] or 'new commits or edits'})")
         return
@@ -962,7 +995,7 @@ def sweep(roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout
             emit("github", "warning", label, "merged-PR lookup failed; squash merges were not recognised")
         clone_root = next((r for r in clone_roots or [] if str(main).startswith(str(r) + "/")), None)
         if trees and clone_root:
-            sweep_clone(main, clone_root, repo, days, cwds, me, t3_activity, t3_db, apply, totals, emit)
+            sweep_clone(main, clone_root, repo, days, cwds, me, t3_activity, t3_db, len(trees) - 1, apply, totals, emit)
 
     scratch_days = days if scratch_days is None else scratch_days
     sweep_scratch(scratch, apply, now_start - scratch_days * 86400, scratch_days, cwds, totals, emit,
