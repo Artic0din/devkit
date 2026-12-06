@@ -187,11 +187,12 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("active in the last 14 days", self.line(report, str(fresh)))
         report, _ = self.run_sweep(apply=True)
         self.assertIn("ignored file local.env", self.line(report, str(secret)))
-        self.assertIn("ignored file build", self.line(report, str(plain)))
+        self.assertIn("\tremove\t", self.line(report, str(plain)))
         self.assertIn("outside the scanned folders", self.line(report, str(outside)))
         self.assertIn("default branch", self.line(report, str(on_main)))
         for wt in (secret, outside, on_main):
             self.assertTrue(wt.exists(), wt)
+        self.assertFalse(plain.exists())
         self.assertTrue((secret / "local.env").exists())
         self.assertIn("main", sh(self.repo, "git", "branch", "--format=%(refname:short)").split())
 
@@ -209,6 +210,38 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("has submodules", self.line(report, str(subs)))
         self.assertTrue((inner / "s.env").exists())
         self.assertTrue(subs.exists())
+
+    def test_only_secret_looking_ignored_files_keep_a_worktree(self) -> None:
+        # Untracked, so git reports the folder whole: Swift package checkouts are nested repositories.
+        spm = self.worktree("spm")
+        (spm / ".deriveddata/x/SourcePackages/checkouts/dep/.git").mkdir(parents=True)
+        (spm / "iosApp/.spm-packages/checkouts/dep/.git").mkdir(parents=True)
+        (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
+        self.commit("ignore-everything")
+        sh(self.repo, "git", "push", "-q", "origin", "main")
+        output = self.worktree("output")
+        for f in ("build.log", "tsconfig.tsbuildinfo", ".t3/setup-done", "notes/decisions.tsv",
+                  ".env.example", "config/kodus.env.sample", ".deriveddata/x/checkouts/dep/.git/HEAD",
+                  "app/.venv314/lib/packaging/_tokenizer.py"):
+            (output / f).parent.mkdir(parents=True, exist_ok=True)
+            (output / f).write_text("x")
+        secrets = {}
+        for f in (".env.local", "certs/push.pem", "deploy.key", ".npmrc", "config/api-token.json",
+                  "service-credentials.yml", "vault/SECRET.txt.bak", "secrets/prod.yaml", "keys/gcp.json",
+                  ".ssh/config", ".dev.vars", "service-account.json", "infra/terraform.tfvars", ".pgpass",
+                  "id_dsa", "prod.env.bak"):
+            wt = self.worktree("s-" + f.replace("/", "-").replace(".", "-"))
+            (wt / f).parent.mkdir(parents=True, exist_ok=True)
+            (wt / f).write_text("x")
+            secrets[f] = wt
+        report, _ = self.run_sweep(apply=True)
+        self.assertIn("\tremove\t", self.line(report, f"{output}\t"))
+        self.assertFalse(output.exists())
+        self.assertIn("\tremove\t", self.line(report, f"{spm}\t"))
+        self.assertFalse(spm.exists())
+        for f, wt in secrets.items():
+            self.assertIn("(could be secrets)", self.line(report, f"{wt}\t"))
+            self.assertTrue((wt / f).exists(), f)
 
     def test_missing_outside_worktree_is_not_pruned(self) -> None:
         outside = self.tmp / "elsewhere" / "gone"

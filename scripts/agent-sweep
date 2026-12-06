@@ -7,8 +7,8 @@ remote was deleted after merging) is removed at any age; any worktree idle for
 --days (default 10, aligned with T3 Code's storageCleanup.worktreeAfterDays) is
 dead and removed with its branch, uncommitted and unmerged work included. Either
 way it must sit inside the scanned folders, is not on the default branch, and
-has no ignored files beyond rebuildable folders and junk such as .DS_Store (any
-other ignored file could be a secret). Locked worktrees, active or snoozed T3
+has no ignored file or folder outside rebuildable folders that looks like a
+secret (see secret_file; templates such as .env.example don't count). Locked worktrees, active or snoozed T3
 Code threads, and ones a process works in are kept. A branch with no worktree is
 removed only when it is merged: its tip is an ancestor of origin's default
 branch, or a merged PR on GitHub has exactly that tip as its head (squash
@@ -39,21 +39,35 @@ from typing import Dict, List, Optional, Set, Tuple
 DEFAULT_ROOTS = ["~/Metisary/Enviroment/worktrees", "~/Metisary/Projects", "~/Development", "~/.cursor/worktrees",
                  "~/.codex/worktrees", "~/.t3/worktrees", "~/conductor", "~/orca", "~/emdash", "/private/tmp"]
 SKIP_DIRS = {"node_modules", ".build", "DerivedData", "Pods", ".venv"}
-# Ignored folders that rebuild themselves; any other ignored file (such as .env) keeps a worktree.
+# Ignored folders that rebuild themselves; nothing inside them keeps a worktree.
 REBUILDABLE = SKIP_DIRS | {"dist", "build", ".next", ".turbo", ".cache", "coverage", "__pycache__", ".ruff_cache",
-                           ".pytest_cache", ".mypy_cache", "test-results", ".deriveddata", ".vite-hooks"}
-JUNK_FILES = {".DS_Store", ".coverage"}
-# Ignored generated output: XcodeGen projects and code generators' *.gen.ts files.
+                           ".pytest_cache", ".mypy_cache", "test-results", ".deriveddata", ".vite-hooks",
+                           ".spm-packages"}
+# Ignored generated output: XcodeGen projects.
 REBUILDABLE_SUFFIXES = (".xcodeproj",)
-JUNK_SUFFIXES = (".gen.ts",)
+# Versioned virtual environments such as .venv314.
+REBUILDABLE_PREFIXES = (".venv",)
+# An ignored file that may hold credentials keeps a worktree; any other ignored file is local output,
+# and keeping worktrees for build logs and tool caches filled the fleet's disks.
+# Folder names count too: secrets/, keys/ and .ssh/ hold files with ordinary names.
+SECRET_NAMES = {".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".pgpass", ".yarnrc.yml", "kubeconfig",
+                "auth.json", "local.settings.json", "settings.local.json", ".ssh", ".aws", ".gnupg", ".kube"}
+SECRET_SUFFIXES = (".pem", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".mobileprovision", ".ppk", ".der",
+                   ".tfstate")
+SECRET_WORDS = (".env", "secret", "token", "credential", "password", "key", "vars", "id_rsa", "id_dsa", "id_ecdsa",
+                "id_ed25519", "service-account", "serviceaccount", "adminsdk")
+TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
 
 
 def rebuildable(name: str) -> bool:
-    return name in REBUILDABLE or name.endswith(REBUILDABLE_SUFFIXES)
+    return name in REBUILDABLE or name.endswith(REBUILDABLE_SUFFIXES) or name.startswith(REBUILDABLE_PREFIXES)
 
 
-def junk_file(name: str) -> bool:
-    return name in JUNK_FILES or name.endswith(JUNK_SUFFIXES)
+def secret_file(name: str) -> bool:
+    n = name.lower()
+    if n.endswith(TEMPLATE_SUFFIXES):
+        return False
+    return n in SECRET_NAMES or n.endswith(SECRET_SUFFIXES) or any(word in n for word in SECRET_WORDS)
 
 
 SCRATCH_ROOT = "~/Metisary/Enviroment/scratch"
@@ -132,27 +146,25 @@ def process_cwds() -> Optional[List[str]]:
     return paths if out.returncode == 0 and paths else None
 
 
-def is_junk(wt: Path, entry: str) -> bool:
-    """True for ignored junk files and anything inside a rebuildable folder at any depth."""
+def walk_blocker(wt: Path, entry: str, check_secrets: bool) -> str:
+    """Why an entry git reports must be kept: a nested repository (git can't see its ignored files),
+    or with check_secrets a file that looks like a secret. '' if neither, or if it sits in a
+    rebuildable folder (package checkouts there are nested repositories too)."""
     parts = entry.rstrip("/").split("/")
-    if junk_file(parts[-1]):
-        return True
-    return any(rebuildable(name) and (wt.joinpath(*parts[: i + 1])).is_dir() for i, name in enumerate(parts))
-
-
-def walk_blocker(wt: Path, entry: str, need_junk: bool) -> str:
-    """Why a folder git reports as one entry must be kept: a nested repository (git can't see its
-    ignored files), or with need_junk a file that is not junk. '' if neither."""
-    top = wt / entry.rstrip("/")
+    if any(rebuildable(name) and wt.joinpath(*parts[: i + 1]).is_dir() for i, name in enumerate(parts)):
+        return ""
+    if check_secrets and any(secret_file(name) for name in parts):
+        return f"ignored file {entry} (could be secrets)"
+    top = wt.joinpath(*parts)
     if not top.is_dir() or top.is_symlink():
-        return "" if not need_junk else f"ignored file {entry} (could be secrets)"
+        return ""
     for root, dirs, files in os.walk(top):
         if ".git" in dirs or ".git" in files:
             return f"nested repository {Path(root).relative_to(wt)}"
         dirs[:] = [d for d in dirs if not rebuildable(d)]
-        odd = next((f for f in files if not junk_file(f)), None)
-        if need_junk and odd:
-            return f"ignored file {(Path(root) / odd).relative_to(wt)} (could be secrets)"
+        secret = next((name for name in dirs + files if secret_file(name)), None)
+        if check_secrets and secret:
+            return f"ignored file {(Path(root) / secret).relative_to(wt)} (could be secrets)"
     return ""
 
 
@@ -172,10 +184,10 @@ def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
         if code[0] in "RC":
             next(tokens, None)  # -z puts a rename's original path in its own field
         if code == "!!":
-            why = "" if is_junk(wt, entry) else walk_blocker(wt, entry, need_junk=True)
+            why = walk_blocker(wt, entry, check_secrets=True)
         else:
             dirty = True
-            why = walk_blocker(wt, entry, need_junk=False) if entry.endswith("/") else ""
+            why = walk_blocker(wt, entry, check_secrets=False) if entry.endswith("/") else ""
         if why:
             return dirty, why
     return dirty, ""
