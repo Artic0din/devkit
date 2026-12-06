@@ -68,7 +68,8 @@ KEY_WORD = re.compile(r"(?<![a-z])keys?(?![a-z])")
 
 
 def rebuildable(path: Path) -> bool:
-    if not path.is_dir() or path.is_symlink():
+    # Check for a link first: following one into a folder we can't enter raises on Python 3.13 and older.
+    if path.is_symlink() or not path.is_dir():
         return False
     if VENV_NAME.fullmatch(path.name):
         return (path / "pyvenv.cfg").is_file()
@@ -178,7 +179,7 @@ def walk_blocker(wt: Path, entry: str, check_secrets: bool = True) -> str:
     if check_secrets and any(secret_file(name) for name in parts):
         return f"ignored file {entry} (could be secrets)"
     top = wt.joinpath(*parts)
-    if not top.is_dir() or top.is_symlink():
+    if top.is_symlink() or not top.is_dir():
         return ""
     errors: List[OSError] = []
     for root, dirs, files in os.walk(top, onerror=errors.append):

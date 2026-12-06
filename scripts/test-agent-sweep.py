@@ -240,6 +240,10 @@ class AgentSweepTest(unittest.TestCase):
         (hidden_rules / "config/.gitignore").write_text(".env.local\n")
         (hidden_rules / "config/.gitignore").chmod(0)
         self.addCleanup(lambda: (hidden_rules / "config").is_dir() and (hidden_rules / "config/.gitignore").chmod(0o644))
+        (self.tmp / "vault").mkdir()
+        (self.tmp / "vault/env").write_text("TOKEN=x")
+        (self.tmp / "vault").chmod(0)
+        self.addCleanup((self.tmp / "vault").chmod, 0o755)
         (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
         self.commit("ignore-everything")
         sh(self.repo, "git", "push", "-q", "origin", "main")
@@ -261,6 +265,10 @@ class AgentSweepTest(unittest.TestCase):
             (wt / f).parent.mkdir(parents=True, exist_ok=True)
             (wt / f).write_text("x")
             secrets[f] = wt
+        # An ignored secret symlink into a folder the sweep can't enter is judged by its name.
+        linked = self.worktree("s-linked-env")
+        (linked / ".env.local").symlink_to(self.tmp / "vault/env")
+        secrets[".env.local symlink"] = linked
         locked = secrets["outer/unreadable/data.bin"] / "outer/unreadable"
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o755)
