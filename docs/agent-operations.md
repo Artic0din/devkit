@@ -148,6 +148,12 @@ Spread every thread you start across the fleet by load, so the home host keeps h
 - After PR merge/ship: report in `i-have-adhd` shape. State what now works, the root cause in one line, exact PR/issue/merge state, notable CI failures or retries, and follow-ups as a numbered list.
 - Preserve contributor credit: commit body `Co-authored-by: Name <email>` from PR commit author. Changelog entries thank `@login` for user-visible work when added: at landing.
 
+### Autoreview
+
+- Where Kodus is configured, run `kodus review --prompt-only`; for a task-backed change, also `kodus pr business-validation` with the task ID or URL ([Kodus AI Agents guide](https://docs.kodus.io/en/how_to_use/cli/ai_agents)).
+- Reference the task so Kody can check the PR against it ([Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation), [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning)).
+- If `kodus` is still at "Checking authentication" after two minutes, stop it, use another reviewer, and record the gap.
+
 ## GitHub Actions quota fallback
 
 GitHub Actions billing, spending-limit, or exhausted included-minute failures are a hosted-runner capacity problem, not a request for Ryan to pay or change billing.
