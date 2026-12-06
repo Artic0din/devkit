@@ -224,16 +224,30 @@ class AgentSweepTest(unittest.TestCase):
         (untracked_secret / "notes/.env.local").write_text("TOKEN=x")
         untracked_code = self.worktree("untracked-code")
         for f in ("src/keyboard.browser.test.ts", "tests/test_import_track_keys.py",
-                  ".validation/venv313/lib/packaging/_tokenizer.py"):
+                  ".validation/venv313/lib/packaging/_tokenizer.py", ".validation/venv313/pyvenv.cfg"):
             (untracked_code / f).parent.mkdir(parents=True, exist_ok=True)
             (untracked_code / f).write_text("x")
+        # Named like a virtual environment but a checkout with its own commits: kept.
+        venv_repo = self.worktree("venv-repo")
+        (venv_repo / "venv").mkdir()
+        sh(venv_repo / "venv", "git", "init", "-q")
+        self.commit("nested-work", venv_repo / "venv")
+        # An ignore file the sweep can't read hides what it ignores, so the worktree is kept.
+        hidden_rules = self.worktree("hidden-rules")
+        (hidden_rules / "config").mkdir()
+        (hidden_rules / "config/app.yml").write_text("x")
+        (hidden_rules / "config/.env.local").write_text("TOKEN=x")
+        (hidden_rules / "config/.gitignore").write_text(".env.local\n")
+        (hidden_rules / "config/.gitignore").chmod(0)
+        self.addCleanup(lambda: (hidden_rules / "config").is_dir() and (hidden_rules / "config/.gitignore").chmod(0o644))
         (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
         self.commit("ignore-everything")
         sh(self.repo, "git", "push", "-q", "origin", "main")
         output = self.worktree("output")
         for f in ("build.log", "tsconfig.tsbuildinfo", ".t3/setup-done", "notes/decisions.tsv",
                   ".env.example", "config/kodus.env.sample", ".deriveddata/x/checkouts/dep/.git/HEAD",
-                  "app/.venv314/lib/packaging/_tokenizer.py", "venv313/lib/packaging/_tokenizer.py",
+                  "app/.venv314/lib/packaging/_tokenizer.py", "app/.venv314/pyvenv.cfg",
+                  "venv313/lib/packaging/_tokenizer.py", "venv313/pyvenv.cfg",
                   "src/keyboard.css", "monkey.png"):
             (output / f).parent.mkdir(parents=True, exist_ok=True)
             (output / f).write_text("x")
@@ -242,7 +256,7 @@ class AgentSweepTest(unittest.TestCase):
                   "service-credentials.yml", "vault/SECRET.txt.bak", "secrets/prod.yaml", "keys/gcp.json",
                   ".ssh/config", ".dev.vars", "service-account.json", "infra/terraform.tfvars", ".pgpass",
                   "id_dsa", "prod.env.bak", "terraform.tfstate.backup", ".venv-secrets/local.env",
-                  "deploy-key.pem.example", "tls/server.crt", "outer/unreadable/data.bin"):
+                  "deploy-key.pem.example", "tls/server.crt", "outer/unreadable/data.bin", "wg/privatekey"):
             wt = self.worktree("s-" + f.replace("/", "-").replace(".", "-"))
             (wt / f).parent.mkdir(parents=True, exist_ok=True)
             (wt / f).write_text("x")
@@ -259,6 +273,9 @@ class AgentSweepTest(unittest.TestCase):
         self.assertTrue((untracked_secret / "notes/.env.local").exists())
         self.assertIn("\tremove\t", self.line(report, f"{untracked_code}\t"))
         self.assertFalse(untracked_code.exists())
+        self.assertIn("nested repository venv", self.line(report, f"{venv_repo}\t"))
+        self.assertIn("unreadable", self.line(report, f"{hidden_rules}\t"))
+        self.assertTrue((hidden_rules / "config/.env.local").exists())
         for f, wt in secrets.items():
             self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
             self.assertTrue(wt.exists(), f)
