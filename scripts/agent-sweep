@@ -733,7 +733,10 @@ def tags_on_remote(path: Path) -> bool:
     local = set(git(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags").splitlines())
     if not local:
         return True
-    out = run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
+    try:
+        out = run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False
     remote = {" ".join(line.split("\t")) for line in out.stdout.splitlines()}
     return out.returncode == 0 and local <= remote
 

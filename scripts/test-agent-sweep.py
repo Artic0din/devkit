@@ -376,6 +376,48 @@ class AgentSweepTest(unittest.TestCase):
         for kept in (fresh, untouched, secret, host, checkout, t3_project, last_host, edited, tagged):
             self.assertTrue(kept.exists(), kept)
 
+    def landed_clone(self) -> Path:
+        landed = self.clone(self.wts / "landed-clone")
+        sh(landed, "git", "checkout", "-q", "-b", "landed")
+        tip = self.commit("landed-work", landed)
+        sh(landed, "git", "push", "-q", "origin", "landed")
+        Path(os.environ["AGENT_SWEEP_GH"] + ".sha").write_text(tip)
+        Path(os.environ["AGENT_SWEEP_GH"] + ".name").write_text("landed")
+        return landed
+
+    def test_clone_edited_during_the_final_tag_lookup_is_kept(self) -> None:
+        landed = self.landed_clone()
+        real, calls = sweep_mod.tags_on_remote, []
+
+        def slow_origin(path):
+            # An editor saves a tracked file while origin answers the final tag lookup.
+            if calls:
+                (landed / "init.txt").write_text("saved mid-lookup")
+            calls.append(path)
+            return real(path)
+        sweep_mod.tags_on_remote = slow_origin
+        self.addCleanup(setattr, sweep_mod, "tags_on_remote", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\terror\t", self.line(buf.getvalue(), f"{landed}\tchanged during the sweep"))
+        self.assertTrue(landed.exists())
+
+    def test_tag_lookup_timeout_keeps_the_clone_and_the_sweep_going(self) -> None:
+        landed = self.landed_clone()
+        sh(landed, "git", "tag", "v1")
+        real = sweep_mod.run
+
+        def stalled(args, *rest, **kw):
+            if "ls-remote" in args:
+                raise subprocess.TimeoutExpired(args, kw.get("timeout", 0))
+            return real(args, *rest, **kw)
+        sweep_mod.run = stalled
+        self.addCleanup(setattr, sweep_mod, "run", real)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\tkeep\t", self.line(buf.getvalue(), f"{landed}\t"))
+        self.assertTrue(landed.exists())
+
     def test_unused_derived_data_removed(self) -> None:
         dd = self.tmp / "DerivedData"
         old, used = dd / "Old-abc", dd / "Used-def"
