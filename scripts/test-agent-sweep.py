@@ -216,6 +216,10 @@ class AgentSweepTest(unittest.TestCase):
         spm = self.worktree("spm")
         (spm / ".deriveddata/x/SourcePackages/checkouts/dep/.git").mkdir(parents=True)
         (spm / "iosApp/.spm-packages/checkouts/dep/.git").mkdir(parents=True)
+        untracked_secret = self.worktree("untracked-secret")
+        (untracked_secret / "notes").mkdir()
+        (untracked_secret / "notes/todo.md").write_text("x")
+        (untracked_secret / "notes/.env.local").write_text("TOKEN=x")
         (self.repo / ".gitignore").write_text("*\n!.gitignore\n!*.txt\n")
         self.commit("ignore-everything")
         sh(self.repo, "git", "push", "-q", "origin", "main")
@@ -229,19 +233,25 @@ class AgentSweepTest(unittest.TestCase):
         for f in (".env.local", "certs/push.pem", "deploy.key", ".npmrc", "config/api-token.json",
                   "service-credentials.yml", "vault/SECRET.txt.bak", "secrets/prod.yaml", "keys/gcp.json",
                   ".ssh/config", ".dev.vars", "service-account.json", "infra/terraform.tfvars", ".pgpass",
-                  "id_dsa", "prod.env.bak"):
+                  "id_dsa", "prod.env.bak", "terraform.tfstate.backup", ".venv-secrets/local.env",
+                  "deploy-key.pem.example", "tls/server.crt", "outer/unreadable/data.bin"):
             wt = self.worktree("s-" + f.replace("/", "-").replace(".", "-"))
             (wt / f).parent.mkdir(parents=True, exist_ok=True)
             (wt / f).write_text("x")
             secrets[f] = wt
+        locked = secrets["outer/unreadable/data.bin"] / "outer/unreadable"
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
         report, _ = self.run_sweep(apply=True)
         self.assertIn("\tremove\t", self.line(report, f"{output}\t"))
         self.assertFalse(output.exists())
         self.assertIn("\tremove\t", self.line(report, f"{spm}\t"))
         self.assertFalse(spm.exists())
+        self.assertIn("could be secrets", self.line(report, f"{untracked_secret}\t"))
+        self.assertTrue((untracked_secret / "notes/.env.local").exists())
         for f, wt in secrets.items():
-            self.assertIn("(could be secrets)", self.line(report, f"{wt}\t"))
-            self.assertTrue((wt / f).exists(), f)
+            self.assertRegex(self.line(report, f"{wt}\t"), r"\(could be secrets\)|unreadable", f)
+            self.assertTrue(wt.exists(), f)
 
     def test_missing_outside_worktree_is_not_pruned(self) -> None:
         outside = self.tmp / "elsewhere" / "gone"

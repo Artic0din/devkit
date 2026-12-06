@@ -26,6 +26,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 from stat import S_ISREG
@@ -45,27 +46,28 @@ REBUILDABLE = SKIP_DIRS | {"dist", "build", ".next", ".turbo", ".cache", "covera
                            ".spm-packages"}
 # Ignored generated output: XcodeGen projects.
 REBUILDABLE_SUFFIXES = (".xcodeproj",)
-# Versioned virtual environments such as .venv314.
-REBUILDABLE_PREFIXES = (".venv",)
+# Versioned virtual environments such as .venv314 or .venv3.12, not .venv-secrets.
+VERSIONED_VENV = re.compile(r"\.venv[\d.]+")
 # An ignored file that may hold credentials keeps a worktree; any other ignored file is local output,
 # and keeping worktrees for build logs and tool caches filled the fleet's disks.
 # Folder names count too: secrets/, keys/ and .ssh/ hold files with ordinary names.
 SECRET_NAMES = {".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".pgpass", ".yarnrc.yml", "kubeconfig",
                 "auth.json", "local.settings.json", "settings.local.json", ".ssh", ".aws", ".gnupg", ".kube"}
-SECRET_SUFFIXES = (".pem", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".mobileprovision", ".ppk", ".der",
-                   ".tfstate")
-SECRET_WORDS = (".env", "secret", "token", "credential", "password", "key", "vars", "id_rsa", "id_dsa", "id_ecdsa",
+SECRET_SUFFIXES = (".pem", ".crt", ".cer", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".mobileprovision",
+                   ".ppk", ".der")
+SECRET_WORDS = (".env", ".tfstate", "secret", "token", "credential", "password", "key", "vars", "id_rsa", "id_dsa", "id_ecdsa",
                 "id_ed25519", "service-account", "serviceaccount", "adminsdk")
 TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
 
 
 def rebuildable(name: str) -> bool:
-    return name in REBUILDABLE or name.endswith(REBUILDABLE_SUFFIXES) or name.startswith(REBUILDABLE_PREFIXES)
+    return name in REBUILDABLE or name.endswith(REBUILDABLE_SUFFIXES) or bool(VERSIONED_VENV.fullmatch(name))
 
 
 def secret_file(name: str) -> bool:
     n = name.lower()
-    if n.endswith(TEMPLATE_SUFFIXES):
+    # Only .env templates are known safe; deploy-key.pem.example could still be a real key.
+    if n.endswith(TEMPLATE_SUFFIXES) and ".env" in n and not any(w in n for w in SECRET_WORDS if w != ".env"):
         return False
     return n in SECRET_NAMES or n.endswith(SECRET_SUFFIXES) or any(word in n for word in SECRET_WORDS)
 
@@ -146,25 +148,29 @@ def process_cwds() -> Optional[List[str]]:
     return paths if out.returncode == 0 and paths else None
 
 
-def walk_blocker(wt: Path, entry: str, check_secrets: bool) -> str:
-    """Why an entry git reports must be kept: a nested repository (git can't see its ignored files),
-    or with check_secrets a file that looks like a secret. '' if neither, or if it sits in a
-    rebuildable folder (package checkouts there are nested repositories too)."""
+def walk_blocker(wt: Path, entry: str, kind: str) -> str:
+    """Why an entry git reports as kind ("ignored" or "untracked") must be kept: a nested repository
+    (git can't see its ignored files), a file or folder that looks like a secret, or a folder that
+    can't be read. '' if none, or if it sits in a rebuildable folder (package checkouts there are
+    nested repositories too)."""
     parts = entry.rstrip("/").split("/")
     if any(rebuildable(name) and wt.joinpath(*parts[: i + 1]).is_dir() for i, name in enumerate(parts)):
         return ""
-    if check_secrets and any(secret_file(name) for name in parts):
-        return f"ignored file {entry} (could be secrets)"
+    if any(secret_file(name) for name in parts):
+        return f"{kind} file {entry} (could be secrets)"
     top = wt.joinpath(*parts)
     if not top.is_dir() or top.is_symlink():
         return ""
-    for root, dirs, files in os.walk(top):
+    errors: List[OSError] = []
+    for root, dirs, files in os.walk(top, onerror=errors.append):
         if ".git" in dirs or ".git" in files:
             return f"nested repository {Path(root).relative_to(wt)}"
         dirs[:] = [d for d in dirs if not rebuildable(d)]
         secret = next((name for name in dirs + files if secret_file(name)), None)
-        if check_secrets and secret:
-            return f"ignored file {(Path(root) / secret).relative_to(wt)} (could be secrets)"
+        if secret:
+            return f"{kind} file {(Path(root) / secret).relative_to(wt)} (could be secrets)"
+    if errors:
+        return f"unreadable folder {Path(errors[0].filename or top).relative_to(wt)}"
     return ""
 
 
@@ -175,6 +181,10 @@ def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
         return None
     if (wt / ".gitmodules").exists():
         return True, "has submodules (git can't see their ignored files)"
+    # git leaves a folder it can't read out of the list entirely and only warns about it.
+    unreadable = re.search(r"could not open directory '([^']+)'", out.stderr)
+    if unreadable:
+        return True, f"unreadable folder {unreadable.group(1)}"
     dirty = False
     tokens = iter(out.stdout.split("\0"))
     for tok in tokens:
@@ -184,10 +194,10 @@ def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
         if code[0] in "RC":
             next(tokens, None)  # -z puts a rename's original path in its own field
         if code == "!!":
-            why = walk_blocker(wt, entry, check_secrets=True)
+            why = walk_blocker(wt, entry, "ignored")
         else:
             dirty = True
-            why = walk_blocker(wt, entry, check_secrets=False) if entry.endswith("/") else ""
+            why = walk_blocker(wt, entry, "untracked")
         if why:
             return dirty, why
     return dirty, ""
