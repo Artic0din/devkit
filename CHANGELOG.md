@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.24.0] - 2026-12-06
+
+### Features
+
+- **T3 Settings Sync**: Sync every setting both ways, newest change wins ([#156](https://github.com/Artic0din/devkit/pull/156), [`74ae9481`](https://github.com/Artic0din/devkit/commit/74ae9481))
+
+### Documentation
+
+- **Agents**: Move Kodus specifics out of AGENTS.md ([#153](https://github.com/Artic0din/devkit/pull/153), [`6f15dca3`](https://github.com/Artic0din/devkit/commit/6f15dca3))
+
 ## [0.23.1] - 2026-12-06
 
 ### Fixes
