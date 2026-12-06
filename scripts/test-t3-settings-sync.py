@@ -807,24 +807,34 @@ class ProjectOverrideTest(FleetTestCase):
                 "projectSettingsOverrides": {f"{host[0]}-molt": {"defaultAutoPull": True}},
             })
 
-    def test_a_rebound_project_id_takes_the_fleet_override_instead_of_deleting_it(self):
+    def test_a_rebound_project_id_joins_then_takes_the_fleet_override(self):
         molt = "https://github.com/Artic0din/Molt.git"
-        override = {"defaultAutoPull": True}
-        for host in sync.FLEET:
-            pid = f"{host[0]}-molt"
-            self.add_project(host, pid, molt, "worktrees/molt" if host == "ace" else "Projects")
-            self.fleet.put(host, "settings.json", {"projectSettingsOverrides": {pid: override}}, T0)
-        self.assertEqual(self.fleet.sync()[0], 0)
-        self.add_project("ace", "a-primary", molt)  # the Molt key now resolves to a primary checkout with no override
-        self.fleet.down = {"max", "rex"}
-        self.fleet.sync(local="ace")
-        self.fleet.down.clear()
-        self.assertEqual(self.fleet.sync()[0], 0)
-        self.assertEqual(self.fleet.get("ace", "settings.json"),
-                         {"projectSettingsOverrides": {"a-molt": override, "a-primary": override}})
-        for host in ("max", "rex"):
-            self.assertEqual(self.fleet.get(host, "settings.json"), {"projectSettingsOverrides": {f"{host[0]}-molt": override}})
-        self.assertEqual(changes(self.fleet.sync()[1]), [])
+        old, new = {"defaultAutoPull": True}, {"defaultAutoPull": False}
+        for matching in (False, True):  # the new checkout has no override, or one equal to the synced one
+            with self.subTest(matching=matching):
+                self.restart()
+                for host in sync.FLEET:
+                    pid = f"{host[0]}-molt"
+                    self.add_project(host, pid, molt, "worktrees/molt" if host == "ace" else "Projects")
+                    self.fleet.put(host, "settings.json", {"projectSettingsOverrides": {pid: old}}, T0)
+                self.assertEqual(self.fleet.sync()[0], 0)
+                self.add_project("ace", "a-primary", molt)  # the Molt key now resolves to a primary checkout
+                if matching:
+                    self.fleet.edit("ace", "settings.json", T0, projectSettingsOverrides={"a-molt": old, "a-primary": old})
+                ace_state = self.fleet.state("ace")
+                self.fleet.down = {"max", "rex"}
+                self.fleet.sync(local="ace")
+                self.assertEqual(self.fleet.state("ace"), ace_state)  # nothing recorded under a-primary yet
+                self.fleet.down = {"ace"}
+                self.fleet.edit("max", "settings.json", T0 + 100, projectSettingsOverrides={"m-molt": new})
+                self.fleet.sync(local="max")
+                self.fleet.down.clear()
+                self.assertEqual(self.fleet.sync()[0], 0)
+                self.assertEqual(self.fleet.get("ace", "settings.json"),
+                                 {"projectSettingsOverrides": {"a-molt": old, "a-primary": new}})
+                for host in ("max", "rex"):
+                    self.assertEqual(self.fleet.get(host, "settings.json"), {"projectSettingsOverrides": {f"{host[0]}-molt": new}})
+                self.assertEqual(changes(self.fleet.sync()[1]), [])
 
     def test_one_project_whose_git_times_out_does_not_hide_the_others(self):
         self.molt_fleet()

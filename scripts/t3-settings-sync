@@ -398,7 +398,7 @@ class Host:
 
     def holds(self, file: str, key: str) -> bool:
         """Unchanged since sync: this Mac holds the version its entry records."""
-        return not self.joining(file) and digest(self.value(file, key)) == self.entry(file, key)["hash"]
+        return not self.joining(file, key) and digest(self.value(file, key)) == self.entry(file, key)["hash"]
 
     def demoted(self, file: str, key: str) -> bool:
         """A joining Mac, or a value sync replaced here coming back from T3's stale in-memory copy."""
