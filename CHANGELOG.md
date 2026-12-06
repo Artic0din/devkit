@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.25.0] - 2026-12-06
+
+### Features
+
+- **Agent Sweep**: Clear idle clones, stale DerivedData and old scratch ([#155](https://github.com/Artic0din/devkit/pull/155), [`59efcaab`](https://github.com/Artic0din/devkit/commit/59efcaab))
+
 ## [0.24.1] - 2026-12-06
 
 ### Fixes
