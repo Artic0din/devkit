@@ -105,9 +105,12 @@ class NativeCatalogTests(unittest.TestCase):
             "import json, sys\n"
             "req = json.loads(sys.stdin.readline())\n"
             "assert req['request']['subtype'] == 'initialize'\n"
-            "print(json.dumps({'type': 'system', 'subtype': 'hook_started'}), flush=True)\n"
-            "print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', "
-            "'response': {'commands': [{'name': 'babysit-pr'}, {'name': 't3-pstack:poteto-mode'}]}}}), flush=True)\n",
+            "# Send notification + response in one write to test unbuffered fd reader\n"
+            "sys.stdout.write("
+            "json.dumps({'type': 'system', 'subtype': 'hook_started'}) + '\\n' + "
+            "json.dumps({'type': 'control_response', 'response': {'subtype': 'success', "
+            "'response': {'commands': [{'name': 'babysit-pr'}, {'name': 't3-pstack:poteto-mode'}, {'name': 'compact', 'builtin': True}]}}}) + '\\n')\n"
+            "sys.stdout.flush()\n",
         )
         self._write_stub(
             "codex",
@@ -130,16 +133,18 @@ class NativeCatalogTests(unittest.TestCase):
             "  if msg.get('method') == 'initialize':\n"
             "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}), flush=True)\n"
             "  elif msg.get('method') == 'session/new':\n"
-            "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 's1'}}), flush=True)\n"
-            "    print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {"
+            "    sys.stdout.write("
+            "json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 's1'}}) + '\\n' + "
+            "json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {"
             "'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'babysit-pr'}, {'name': 'goal'}]"
-            "}}}), flush=True)\n"
+            "}}}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
             "    break\n",
         )
         env = {**os.environ, "HOME": str(self.root), "PATH": f"{self.bin_dir}:{os.environ['PATH']}"}
         for provider, expected in [
             ("claude", ["babysit-pr", "t3-pstack:poteto-mode"]),
-            ("antigravity", ["babysit-pr", "goal"]),
+            ("antigravity", ["babysit-pr"]),
         ]:
             r = subprocess.run(
                 [sys.executable, str(NATIVE_CATALOG), provider, "--cwd", str(self.cwd)],
@@ -618,11 +623,14 @@ class FleetSyncSyntheticTests(unittest.TestCase):
             "FLEET_SYNC_LAUNCH_AGENTS": str(la_dir),
             "FLEET_SYNC_LOG_DIR": str(h_max / "Library/Logs/fleet-sync"),
         }
-        r1 = self._run_sync("max", "install", env_override=env_mac)
+        r1 = self._run_sync("max", "install", "--no-config-pull", env_override=env_mac)
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         plist = la_dir / "com.metisary.fleet-sync.plist"
         self.assertTrue(plist.is_file())
-        self.assertIn("--apply", plist.read_text())
+        plist_text = plist.read_text()
+        self.assertIn("--apply", plist_text)
+        self.assertIn("--no-config-pull", plist_text)
+        self.assertIn("--manifest", plist_text)
         r2 = self._run_sync("max", "uninstall", env_override=env_mac)
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertFalse(plist.exists())
@@ -635,15 +643,67 @@ class FleetSyncSyntheticTests(unittest.TestCase):
             "FLEET_SYNC_SYSTEMD_DIR": str(sd_dir),
             "FLEET_SYNC_LOG_DIR": str(h_io / ".local/state/fleet-sync"),
         }
-        r3 = self._run_sync("docker-box", "install", env_override=env_lin)
+        r3 = self._run_sync("docker-box", "install", "--no-config-pull", env_override=env_lin)
         self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
         self.assertTrue((sd_dir / "fleet-sync.service").is_file())
         self.assertTrue((sd_dir / "fleet-sync.timer").is_file())
-        self.assertIn("--apply", (sd_dir / "fleet-sync.service").read_text())
+        svc_text = (sd_dir / "fleet-sync.service").read_text()
+        self.assertIn("--apply", svc_text)
+        self.assertIn("--no-config-pull", svc_text)
+        self.assertIn("--manifest", svc_text)
         r4 = self._run_sync("docker-box", "uninstall", env_override=env_lin)
         self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
         self.assertFalse((sd_dir / "fleet-sync.service").exists())
         self.assertFalse((sd_dir / "fleet-sync.timer").exists())
+
+    def test_codex_toml_comments_array_tables_permissions_and_local_lock_preserved(self) -> None:
+        h_io = self.hosts["docker-box"][0]
+        (h_io / ".codex").mkdir(parents=True, exist_ok=True)
+        (h_io / ".codex/config.toml").write_text(
+            '[marketplaces.ponytail] # comment\n'
+            'source_type = "git"\n'
+            'source = "https://old.example/ponytail.git"\n\n'
+            '[[skills.config]]\n'
+            'path = "/home/ryan/custom/SKILL.md"\n'
+            'enabled = false\n\n'
+            '[plugins."ponytail@ponytail"] # installed locally\n'
+            'enabled = false\n',
+            encoding="utf-8",
+        )
+        os.chmod(h_io / ".codex/config.toml", 0o600)
+        # Destination-only private skill with local overlay + local lock entry
+        _make_skill(h_io / ".agents/skills", "private-note")
+        (h_io / ".config/devkit").mkdir(parents=True, exist_ok=True)
+        (h_io / ".config/devkit/fleet-manifest.local.json").write_text(
+            json.dumps({"skills": {"crossOs": ["private-note"]}}) + "\n", encoding="utf-8"
+        )
+        (h_io / ".agents/.skill-lock.json").write_text(
+            json.dumps({"version": 3, "skills": {"private-note": {"source": "local/private"}}}) + "\n",
+            encoding="utf-8",
+        )
+        # Source sidecar ._SKILL.md should be ignored by tree_digest
+        (self.source_root / ".agents/skills/babysit-pr/._SKILL.md").write_bytes(b"appledouble")
+
+        res = self._run_sync("docker-box", "--apply")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        toml_text = (h_io / ".codex/config.toml").read_text()
+        self.assertEqual(toml_text.count('ponytail@ponytail'), 1, toml_text)
+        self.assertIn("[[skills.config]]", toml_text)
+        self.assertIn('path = "/home/ryan/custom/SKILL.md"', toml_text)
+        self.assertEqual(stat.S_IMODE((h_io / ".codex/config.toml").stat().st_mode), 0o600)
+
+        lock_after = json.loads((h_io / ".agents/.skill-lock.json").read_text())
+        self.assertIn("private-note", lock_after["skills"])
+        self.assertIn("babysit-pr", lock_after["skills"])
+
+        archives = list((h_io / "Metisary/Enviroment/backups").glob("fleet-sync-*.tar.gz"))
+        self.assertTrue(archives)
+        self.assertEqual(stat.S_IMODE(archives[0].stat().st_mode), 0o600)
+
+        # 2nd apply remains 0 diffs even with ._SKILL.md in source tree
+        res2 = self._run_sync("docker-box", "--apply")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(res2.stdout.strip(), "", res2.stdout)
 
 
 if __name__ == "__main__":

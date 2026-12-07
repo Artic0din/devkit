@@ -23,7 +23,58 @@ import sys
 import time
 
 
-def _terminate(proc: subprocess.Popen[str]) -> None:
+# Built-in Antigravity slash commands and built-in documentation skills that
+# `agy acp` includes in availableCommands alongside user/plugin skills.
+ANTIGRAVITY_BUILTINS = frozenset({
+    "agy-customizations",
+    "antigravity-guide",
+    "boost",
+    "browser",
+    "compact",
+    "goal",
+    "learn",
+    "plan",
+    "run-workflow",
+    "schedule",
+    "teamwork",
+})
+
+
+class _BufferedFdReader:
+    """Unbuffered fd line reader safe for use with select() when multiple lines arrive together."""
+
+    def __init__(self, stream) -> None:
+        self.fd = stream.fileno()
+        self.buf = bytearray()
+        self.eof = False
+
+    def readline(self, deadline: float) -> str | None:
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(self.buf[: nl + 1])
+                del self.buf[: nl + 1]
+                return raw.decode("utf-8", errors="replace")
+            if self.eof:
+                if self.buf:
+                    raw = bytes(self.buf)
+                    self.buf.clear()
+                    return raw.decode("utf-8", errors="replace")
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                self.eof = True
+            else:
+                self.buf.extend(chunk)
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None:
         return
     proc.terminate()
@@ -32,19 +83,6 @@ def _terminate(proc: subprocess.Popen[str]) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=3)
-
-
-def _readline_timeout(proc: subprocess.Popen[str], deadline: float) -> str | None:
-    if proc.stdout is None:
-        return None
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None
-    ready, _, _ = select.select([proc.stdout], [], [], remaining)
-    if not ready:
-        return None
-    line = proc.stdout.readline()
-    return line if line else None
 
 
 def _resolve_binary(name: str, extra_paths: list[Path] | None = None) -> str:
@@ -64,22 +102,23 @@ def catalog_claude(cwd: Path, timeout: float) -> list[str]:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        bufsize=0,
         cwd=str(cwd),
     )
     try:
-        assert proc.stdin is not None
+        assert proc.stdin is not None and proc.stdout is not None
+        reader = _BufferedFdReader(proc.stdout)
         proc.stdin.write(
-            json.dumps({
+            (json.dumps({
                 "type": "control_request",
                 "request_id": "1",
                 "request": {"subtype": "initialize"},
-            }) + "\n"
+            }) + "\n").encode("utf-8")
         )
         proc.stdin.flush()
         deadline = time.monotonic() + timeout
         while True:
-            line = _readline_timeout(proc, deadline)
+            line = reader.readline(deadline)
             if line is None:
                 raise RuntimeError("timed out waiting for Claude initialize control_response")
             line = line.strip()
@@ -103,6 +142,8 @@ def catalog_claude(cwd: Path, timeout: float) -> list[str]:
                 if isinstance(item, str) and item.strip():
                     names.append(item.strip())
                 elif isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                    if item.get("builtin") is True:
+                        continue
                     names.append(item["name"].strip())
             return sorted(set(names))
     finally:
@@ -116,24 +157,25 @@ def catalog_codex(cwd: Path, timeout: float) -> list[dict[str, object]]:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        bufsize=0,
         cwd=str(cwd),
     )
     try:
-        assert proc.stdin is not None
+        assert proc.stdin is not None and proc.stdout is not None
+        reader = _BufferedFdReader(proc.stdout)
         proc.stdin.write(
-            json.dumps({
+            (json.dumps({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": {"clientInfo": {"name": "fleet-native-catalog", "version": "1.0"}},
-            }) + "\n"
+            }) + "\n").encode("utf-8")
         )
         proc.stdin.flush()
         deadline = time.monotonic() + timeout
         init_ok = False
         while not init_ok:
-            line = _readline_timeout(proc, deadline)
+            line = reader.readline(deadline)
             if line is None:
                 raise RuntimeError("timed out waiting for Codex initialize response")
             try:
@@ -144,18 +186,18 @@ def catalog_codex(cwd: Path, timeout: float) -> list[dict[str, object]]:
                 if "error" in msg:
                     raise RuntimeError(f"Codex initialize error: {msg['error']}")
                 init_ok = True
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n")
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n").encode("utf-8"))
         proc.stdin.write(
-            json.dumps({
+            (json.dumps({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "skills/list",
                 "params": {"cwds": [str(cwd)], "forceReload": True},
-            }) + "\n"
+            }) + "\n").encode("utf-8")
         )
         proc.stdin.flush()
         while True:
-            line = _readline_timeout(proc, deadline)
+            line = reader.readline(deadline)
             if line is None:
                 raise RuntimeError("timed out waiting for Codex skills/list response")
             try:
@@ -212,24 +254,25 @@ def catalog_antigravity(cwd: Path, gemini_dir: Path | None, timeout: float) -> l
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        bufsize=0,
         cwd=str(cwd),
     )
     try:
-        assert proc.stdin is not None
+        assert proc.stdin is not None and proc.stdout is not None
+        reader = _BufferedFdReader(proc.stdout)
         deadline = time.monotonic() + timeout
         proc.stdin.write(
-            json.dumps({
+            (json.dumps({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": {"protocolVersion": 1, "clientInfo": {"name": "fleet-native-catalog", "version": "1.0"}},
-            }) + "\n"
+            }) + "\n").encode("utf-8")
         )
         proc.stdin.flush()
         init_ok = False
         while not init_ok:
-            line = _readline_timeout(proc, deadline)
+            line = reader.readline(deadline)
             if line is None:
                 raise RuntimeError("timed out waiting for Antigravity ACP initialize")
             try:
@@ -241,16 +284,16 @@ def catalog_antigravity(cwd: Path, gemini_dir: Path | None, timeout: float) -> l
                     raise RuntimeError(f"Antigravity initialize error: {msg['error']}")
                 init_ok = True
         proc.stdin.write(
-            json.dumps({
+            (json.dumps({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "session/new",
                 "params": {"cwd": str(cwd), "mcpServers": []},
-            }) + "\n"
+            }) + "\n").encode("utf-8")
         )
         proc.stdin.flush()
         while True:
-            line = _readline_timeout(proc, deadline)
+            line = reader.readline(deadline)
             if line is None:
                 raise RuntimeError("timed out waiting for Antigravity availableCommands update")
             try:
@@ -266,7 +309,10 @@ def catalog_antigravity(cwd: Path, gemini_dir: Path | None, timeout: float) -> l
                     names = [
                         c["name"].strip()
                         for c in cmds
-                        if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].strip()
+                        if isinstance(c, dict)
+                        and isinstance(c.get("name"), str)
+                        and c["name"].strip()
+                        and c["name"].strip() not in ANTIGRAVITY_BUILTINS
                     ]
                     return sorted(set(names))
     finally:

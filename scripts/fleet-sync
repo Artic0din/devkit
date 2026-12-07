@@ -101,7 +101,7 @@ def tree_digest(root: pathlib.Path, skip_rel=()):
             else:
                 real_dirs.append(d)
         dirnames[:] = real_dirs
-        filenames = sorted(f for f in filenames if f != ".DS_Store")
+        filenames = sorted(f for f in filenames if f != ".DS_Store" and not f.startswith("._"))
         rel_dir = str(base.relative_to(root))
         if rel_dir in skip:
             continue
@@ -237,7 +237,7 @@ def tree_digest(root: Path, skip_rel: tuple[str, ...] = ()) -> str | None:
             else:
                 real_dirs.append(d)
         dirnames[:] = real_dirs
-        filenames = sorted(f for f in filenames if f != ".DS_Store")
+        filenames = sorted(f for f in filenames if f != ".DS_Store" and not f.startswith("._"))
         rel_dir = str(base.relative_to(root))
         if rel_dir in skip:
             continue
@@ -490,22 +490,46 @@ def _antigravity_plugin_skill_names(home: Path) -> set[str]:
     return names
 
 
+def _strip_toml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
 def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[str], removed: list[str]) -> str:
     """Idempotently ensure Codex marketplace and plugin sections without clobbering unrelated config."""
     lines = current_text.splitlines()
-    # Parse into sections: list of (header_or_none, body_lines)
-    sections: list[tuple[str | None, list[str]]] = []
-    cur_header: str | None = None
+    # Parse into sections: list of (raw_header_or_none, normalized_header_or_none, body_lines)
+    sections: list[tuple[str | None, str | None, list[str]]] = []
+    cur_raw: str | None = None
+    cur_norm: str | None = None
     cur_body: list[str] = []
     for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
-            sections.append((cur_header, cur_body))
-            cur_header = stripped
+        code = _strip_toml_comment(line).strip()
+        is_array_table = code.startswith("[[") and code.endswith("]]")
+        is_std_table = code.startswith("[") and code.endswith("]") and not is_array_table
+        if is_array_table or is_std_table:
+            sections.append((cur_raw, cur_norm, cur_body))
+            cur_raw = line
+            cur_norm = code
             cur_body = []
         else:
             cur_body.append(line)
-    sections.append((cur_header, cur_body))
+    sections.append((cur_raw, cur_norm, cur_body))
 
     def norm_plugin_key(header: str) -> str | None:
         m = re.fullmatch(r'\[\s*(?:"plugins"|plugins)\s*\.\s*"([^"]+)"\s*\]', header)
@@ -521,9 +545,9 @@ def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[st
     seen_markets: set[str] = set()
     new_sections: list[tuple[str | None, list[str]]] = []
 
-    for header, body in sections:
-        if header is not None:
-            pkey = norm_plugin_key(header)
+    for raw_header, norm_header, body in sections:
+        if norm_header is not None and not norm_header.startswith("[["):
+            pkey = norm_plugin_key(norm_header)
             if pkey is not None:
                 if pkey in removed_set:
                     continue
@@ -537,9 +561,9 @@ def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[st
                         ]
                     else:
                         body = ["enabled = true", *body]
-                    new_sections.append((header, body))
+                    new_sections.append((raw_header, body))
                     continue
-            mkey = norm_market_key(header)
+            mkey = norm_market_key(norm_header)
             if mkey is not None and mkey in marketplaces:
                 seen_markets.add(mkey)
                 spec = marketplaces[mkey]
@@ -547,9 +571,9 @@ def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[st
                     f'source_type = "{spec["source_type"]}"',
                     f'source = "{spec["source"]}"',
                 ]
-                new_sections.append((header, new_body))
+                new_sections.append((raw_header, new_body))
                 continue
-        new_sections.append((header, body))
+        new_sections.append((raw_header, body))
 
     for mkey in sorted(marketplaces):
         if mkey not in seen_markets:
@@ -563,7 +587,7 @@ def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[st
             new_sections.append((f'[plugins."{pkey}"]', ["enabled = true"]))
 
     rendered: list[str] = []
-    for idx, (header, body) in enumerate(new_sections):
+    for header, body in new_sections:
         if header is None:
             rendered.extend(body)
         else:
@@ -575,16 +599,30 @@ def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[st
     return text
 
 
-def _compute_expected_lock(source_lock: dict | None, active_skills: list[str], absent_skills: set[str], existing_skill_names: set[str]) -> dict | None:
-    if not isinstance(source_lock, dict) or not isinstance(source_lock.get("skills"), dict):
+def _compute_expected_lock(
+    source_lock: dict | None,
+    local_lock: dict | None,
+    active_skills: list[str],
+    absent_skills: set[str],
+    existing_skill_names: set[str],
+) -> dict | None:
+    base_lock = source_lock if isinstance(source_lock, dict) else local_lock
+    if not isinstance(base_lock, dict):
+        return None
+    merged_skills: dict[str, object] = {}
+    if isinstance(local_lock, dict) and isinstance(local_lock.get("skills"), dict):
+        merged_skills.update(local_lock["skills"])
+    if isinstance(source_lock, dict) and isinstance(source_lock.get("skills"), dict):
+        merged_skills.update(source_lock["skills"])
+    if not merged_skills and not isinstance(base_lock.get("skills"), dict):
         return None
     kept = {}
-    for name, entry in sorted(source_lock["skills"].items()):
+    for name, entry in sorted(merged_skills.items()):
         if name in absent_skills:
             continue
         if name in active_skills or name in existing_skill_names:
             kept[name] = entry
-    result = dict(source_lock)
+    result = dict(base_lock)
     result["skills"] = kept
     return result
 
@@ -678,15 +716,16 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
             ))
             will_exist_in_agents.add(name)
 
-    # Reconcile ~/.agents/.skill-lock.json
+    # Reconcile ~/.agents/.skill-lock.json (preserving machine-local overlay lock entries)
     lock_path = home / ".agents/.skill-lock.json"
     source_lock = source_catalog.get("skill_lock")
-    if source_lock is None and lock_path.is_file():
+    local_lock = None
+    if lock_path.is_file():
         try:
-            source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            local_lock = json.loads(lock_path.read_text(encoding="utf-8"))
         except ValueError:
-            source_lock = None
-    expected_lock = _compute_expected_lock(source_lock, active_skills, absent_skills, will_exist_in_agents)
+            local_lock = None
+    expected_lock = _compute_expected_lock(source_lock, local_lock, active_skills, absent_skills, will_exist_in_agents)
     if expected_lock is not None:
         rendered_lock = json.dumps(expected_lock, indent=2, sort_keys=True) + "\n"
         current_lock = None
@@ -786,7 +825,7 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
             kind="write_file",
             target=".codex/config.toml",
             detail="reconcile Codex marketplaces & plugins in config.toml",
-            meta={"path": str(codex_toml_path), "content": desired_toml},
+            meta={"path": str(codex_toml_path), "content": desired_toml, "mode": 0o600},
         ))
 
     # 3c. Antigravity plugins (~/.gemini/config/plugins & T3 antigravity config/plugins)
@@ -1027,15 +1066,21 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
     if not payload_rels:
         return None
 
+    created_bdir = not ctx.backup_dir.exists()
     ctx.backup_dir.mkdir(parents=True, exist_ok=True)
+    if created_bdir:
+        try:
+            os.chmod(ctx.backup_dir, 0o700)
+        except OSError:
+            pass
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     host_tag = local_host_alias()
     receipt = ctx.backup_dir / f"fleet-sync-{ts}-{host_tag}-manifest.json"
     archive = ctx.backup_dir / f"fleet-sync-{ts}-{host_tag}.tar.gz"
-    receipt.write_text(
-        json.dumps({"timestamp": ts, "host": host_tag, "payloads": payload_rels}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    rfd = os.open(str(receipt), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(rfd, "w", encoding="utf-8") as rfh:
+        rfh.write(json.dumps({"timestamp": ts, "host": host_tag, "payloads": payload_rels}, indent=2) + "\n")
+    os.chmod(receipt, 0o600)
 
     registrations: list[str] = []
     if receipt.resolve().is_relative_to(ctx.home.resolve()):
@@ -1059,7 +1104,8 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
                 tf.add(ctx.home / parent, arcname=key, recursive=False)
                 added.add(key)
 
-    with tarfile.open(archive, "w:gz") as tf:
+    afd = os.open(str(archive), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(afd, "wb") as afh, tarfile.open(fileobj=afh, mode="w:gz") as tf:
         for reg in registrations:
             rel = Path(reg)
             add_parents(tf, rel)
@@ -1173,8 +1219,13 @@ def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction])
             elif act.kind == "write_file":
                 p = Path(str(act.meta["path"]))
                 p.parent.mkdir(parents=True, exist_ok=True)
+                default_mode = int(act.meta.get("mode", 0o644))
+                file_mode = stat.S_IMODE(p.stat().st_mode) if p.exists() and not p.is_symlink() else default_mode
                 tmp = p.with_name(p.name + ".fleet-sync.tmp")
-                tmp.write_text(str(act.meta["content"]), encoding="utf-8")
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, file_mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(str(act.meta["content"]))
+                os.chmod(tmp, file_mode)
                 os.replace(tmp, p)
             elif act.kind == "write_superpowers_ag_hook":
                 pdir = Path(str(act.meta["plugin_dir"]))
@@ -1272,8 +1323,18 @@ def cmd_install(ctx: HostContext) -> int:
     logs = default_logs_dir(ctx.home, ctx.platform)
     logs.mkdir(parents=True, exist_ok=True)
     extra_args: list[str] = ["--apply"]
+    if ctx.manifest_path != DEFAULT_MANIFEST.resolve():
+        extra_args.extend(["--manifest", str(ctx.manifest_path)])
+    if ctx.local_manifest_path is not None:
+        extra_args.extend(["--local-manifest", str(ctx.local_manifest_path)])
     if ctx.source_host:
         extra_args.extend(["--source-host", ctx.source_host])
+    if ctx.source_root is not None:
+        extra_args.extend(["--source-root", str(ctx.source_root)])
+    if ctx.backup_dir != (ctx.home / "Metisary/Enviroment/backups").resolve():
+        extra_args.extend(["--backup-dir", str(ctx.backup_dir)])
+    if ctx.no_config_pull:
+        extra_args.append("--no-config-pull")
 
     if ctx.platform == "darwin":
         log = str(logs / "launchd.log")
