@@ -294,6 +294,60 @@ def test_merged_cleanup_and_safety() -> None:
         payload = json.loads(res_remote_err.stdout)
         assert any("failed to verify remote branch" in b for b in payload["blockers"]), payload
 
+        # 7. Symlink scratch entry: --apply unlinks the symlink without deleting the target dir
+        real_target = scratch_root / "claude" / "real-target"
+        real_target.mkdir(parents=True)
+        (real_target / "keep.txt").write_text("do not delete")
+        link_scratch = scratch_root / "claude" / "link-task"
+        link_scratch.symlink_to(real_target)
+        res_link = run(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo), "--repo", "Artic0din/demo",
+             "--branch", "feat/demo", "--scratch", str(link_scratch),
+             "--pr-json", str(pr_merged), "--no-remote", "--apply", "--json"],
+            env=env,
+        )
+        assert res_link.returncode == 0, res_link.stdout + res_link.stderr
+        assert not link_scratch.is_symlink(), "symlink scratch should be unlinked"
+        assert (real_target / "keep.txt").exists(), "symlink target must NOT be deleted"
+
+        # 8. Invoked from main without --branch: uses PR's headRefName instead of main
+        git(repo, "branch", "feat/from-pr-json", "main")
+        pr_from_main = write_pr_json(tmp / "from-main.json", {
+            "number": 25,
+            "state": "MERGED",
+            "headRefName": "feat/from-pr-json",
+            "headRefOid": git(repo, "rev-parse", "main"),
+            "mergeStateStatus": "UNKNOWN",
+            "reviewThreads": {"nodes": []},
+            "commits": {"nodes": []},
+        })
+        res_from_main = run(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo), "--repo", "Artic0din/demo",
+             "--pr-json", str(pr_from_main), "--no-remote", "--json"],
+            env=env,
+        )
+        assert res_from_main.returncode == 1, res_from_main.stdout + res_from_main.stderr
+        payload_main = json.loads(res_from_main.stdout)
+        assert payload_main["branch"] == "feat/from-pr-json", payload_main
+
+
+def test_select_branch_pr_skips_forks() -> None:
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("pr_closeout_check_test_mod", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    nodes = [
+        {"number": 99, "state": "OPEN", "isCrossRepository": True},
+        {"number": 50, "state": "MERGED", "isCrossRepository": False},
+        {"number": 51, "state": "OPEN", "isCrossRepository": False},
+    ]
+    picked = mod.select_branch_pr(nodes)
+    assert picked is not None and picked["number"] == 51, picked
+    assert mod.select_branch_pr([{"number": 99, "state": "OPEN", "isCrossRepository": True}]) is None
+
 
 def test_unmerged_local_branch_refused() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -326,6 +380,7 @@ def test_unmerged_local_branch_refused() -> None:
 def main() -> int:
     test_open_pr_gates()
     test_merged_cleanup_and_safety()
+    test_select_branch_pr_skips_forks()
     test_unmerged_local_branch_refused()
     print("PASS: pr-closeout-check verified all open-PR, third-party, safety, and post-merge cleanup cases")
     return 0

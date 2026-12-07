@@ -104,13 +104,14 @@ def infer_repo_slug(repo: Path) -> Optional[str]:
 
 
 def select_branch_pr(nodes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Prefer an OPEN PR over recently-updated MERGED/CLOSED PRs on the same branch name."""
-    if not nodes:
+    """Prefer a non-fork OPEN PR over recently-updated MERGED/CLOSED PRs on the same branch name."""
+    same_repo = [n for n in nodes if not n.get("isCrossRepository", False)]
+    if not same_repo:
         return None
-    for node in nodes:
+    for node in same_repo:
         if str(node.get("state") or "").upper() == "OPEN":
             return node
-    return nodes[0]
+    return same_repo[0]
 
 
 def fetch_pr_state_gh(
@@ -186,6 +187,7 @@ def fetch_pr_state_gh(
             headRefOid
             mergeStateStatus
             isDraft
+            isCrossRepository
             reviewThreads(first:100) {
               nodes { isResolved isOutdated }
             }
@@ -345,13 +347,16 @@ def check_and_clean_local(
     pr_head_oid = str((pr or {}).get("headRefOid") or "")
 
     # Validate every scratch path up front so safety refusals always return exit 2.
+    # Keep the un-resolved expanded path for symlink detection so a symlink is unlinked
+    # instead of recursively deleting its target.
     scratch_root = canonical_scratch_root()
-    resolved_scratches: List[Path] = []
+    scratch_entries: List[Tuple[Path, Path]] = []
     for raw_scratch in scratch_paths:
         ok, err = validate_scratch_path(raw_scratch, scratch_root)
         if not ok:
             raise ValueError(err)
-        resolved_scratches.append(raw_scratch.expanduser().resolve())
+        expanded = raw_scratch.expanduser()
+        scratch_entries.append((expanded, expanded.resolve()))
 
     # Never delete scratch, worktrees, or branches unless the PR is confirmed MERGED or CLOSED.
     if pr is None or pr_state not in {"MERGED", "CLOSED"}:
@@ -389,20 +394,22 @@ def check_and_clean_local(
             worktree_dirty = True
 
     # 1. Task scratch paths (only after PR is MERGED or CLOSED and worktree/branch are clean and merged)
-    for resolved in resolved_scratches:
-        if resolved.exists() or resolved.is_symlink():
+    for expanded, resolved in scratch_entries:
+        is_link = expanded.is_symlink()
+        target_path = expanded if is_link else resolved
+        if target_path.exists() or is_link:
             if apply and not has_unmerged_followup and not worktree_dirty:
-                if resolved.is_dir() and not resolved.is_symlink():
-                    shutil.rmtree(resolved)
+                if target_path.is_dir() and not is_link:
+                    shutil.rmtree(target_path)
                 else:
-                    resolved.unlink()
-                actions.append(f"deleted task scratch {resolved}")
+                    target_path.unlink()
+                actions.append(f"deleted task scratch {target_path}")
             elif has_unmerged_followup:
-                blockers.append(f"refusing to delete task scratch {resolved}: branch/worktree has unmerged commits")
+                blockers.append(f"refusing to delete task scratch {target_path}: branch/worktree has unmerged commits")
             elif worktree_dirty:
-                blockers.append(f"refusing to delete task scratch {resolved}: task worktree is dirty")
+                blockers.append(f"refusing to delete task scratch {target_path}: task worktree is dirty")
             else:
-                blockers.append(f"leftover task scratch exists: {resolved}")
+                blockers.append(f"leftover task scratch exists: {target_path}")
 
     # 2. Task worktree
     if worktree is not None and repo is not None:
@@ -434,6 +441,14 @@ def check_and_clean_local(
                             notes.append(
                                 f"worktree {wt_resolved} is the active session cwd; "
                                 "settle via t3_thread_organize or run scripts/agent-sweep --apply after exit"
+                            )
+                        elif any(
+                            Path(p).resolve() == wt_resolved or str(Path(p).resolve()).startswith(str(wt_resolved) + os.sep)
+                            for p in (sweep.process_cwds() or [])
+                        ):
+                            notes.append(
+                                f"worktree {wt_resolved} is in use by a running process; "
+                                "settle via t3_thread_organize or run scripts/agent-sweep --apply once idle"
                             )
                         elif apply:
                             res = run_cmd(["git", "worktree", "remove", str(wt_resolved)], cwd=repo)
@@ -479,7 +494,10 @@ def check_and_clean_local(
         elif ls_res.stdout.strip():
             remote_tip = ls_res.stdout.strip().split()[0]
             if apply and pr_state == "MERGED" and bool(pr_head_oid) and remote_tip == pr_head_oid:
-                del_res = run_cmd(["git", "push", "origin", "--delete", branch], cwd=repo)
+                del_res = run_cmd(
+                    ["git", "push", f"--force-with-lease=refs/heads/{branch}:{pr_head_oid}", "origin", f":refs/heads/{branch}"],
+                    cwd=repo,
+                )
                 if del_res.returncode == 0:
                     actions.append(f"deleted remote branch origin/{branch}")
                 else:
@@ -526,8 +544,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif repo_slug:
         pr_data, lookup_ok = fetch_pr_state_gh(repo_slug, args.pr, branch)
 
-    if pr_data is not None and not branch:
-        branch = pr_data.get("headRefName")
+    if pr_data is not None and not args.branch and pr_data.get("headRefName"):
+        branch = pr_data["headRefName"]
 
     blockers: List[str] = []
     actions: List[str] = []
