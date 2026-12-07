@@ -8,7 +8,15 @@ read_when:
 Run `scripts/fleet-verify /path/to/private-policy.json` before and after syncing.
 Use the approved provider list, expected CLI versions and removal decisions to build the policy.
 Keep actual host names, catalogs and evidence outside this repository.
-The verifier needs Bun and a running T3 Code server on each host, Python 3 on the initiating host and batch-mode SSH for remote hosts.
+The verifier needs Bun or Node 22+ and a running T3 Code server on each host, Python 3 on the initiating host and batch-mode SSH for remote hosts.
+Use `scripts/fleet-native-catalog <claude|codex|antigravity>` as a live `catalogCommand` adapter to query each provider's native initialization/skills RPC without running a model turn.
+Optional policy keys support cross-OS fleets:
+- `checkHygiene`: `true` fails on any broken symlink or wrong-OS absolute home path (`/Users/...` on Linux or `/home/...` on macOS).
+- `configRepo`: `{"path": "~/Metisary/Enviroment/config", "remote": "origin", "branch": "main", "requireOriginMain": true}` verifies matching `HEAD` and clean tracked state across all hosts.
+- `providers.<id>.macosOnly`: lists skills required on `darwin`, forbidden on `linux`, and excluded from cross-OS set comparisons.
+- `providers.<id>.composerHosts`: restricts the browser composer check to desktop hosts that have Chrome installed.
+- `providers.<id>.workspaceSkillsSupported`: set `false` for ACP registry providers that do not publish T3 workspace skill snapshots while still verifying auth and version.
+- `providers.<id>.allowUnauthenticatedHosts`: maps a host alias to an explicit blocker reason; prints `BLOCKED <host> <provider>` evidence instead of hiding an unauthenticated login.
 Run it from a trusted machine and use trusted argument arrays. Each catalog or composer adapter runs as your user inside the selected workspace.
 
 ```json

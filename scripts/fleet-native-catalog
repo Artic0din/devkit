@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Query live native provider skill catalogs for scripts/fleet-verify.
+
+Supported providers:
+  fleet-native-catalog claude [--cwd PATH]
+  fleet-native-catalog codex [--cwd PATH]
+  fleet-native-catalog antigravity [--cwd PATH] [--gemini-dir PATH]
+
+Prints a JSON array of skill names or {name, enabled, errors} records to stdout.
+Never invokes a model turn; queries each provider's native initialization/catalog RPC.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+
+def _terminate(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
+def _readline_timeout(proc: subprocess.Popen[str], deadline: float) -> str | None:
+    if proc.stdout is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    ready, _, _ = select.select([proc.stdout], [], [], remaining)
+    if not ready:
+        return None
+    line = proc.stdout.readline()
+    return line if line else None
+
+
+def _resolve_binary(name: str, extra_paths: list[Path] | None = None) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths or []:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise FileNotFoundError(f"provider binary not found: {name}")
+
+
+def catalog_claude(cwd: Path, timeout: float) -> list[str]:
+    binary = _resolve_binary("claude", [Path.home() / ".local/bin/claude"])
+    proc = subprocess.Popen(
+        [binary, "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(cwd),
+    )
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(
+            json.dumps({
+                "type": "control_request",
+                "request_id": "1",
+                "request": {"subtype": "initialize"},
+            }) + "\n"
+        )
+        proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            line = _readline_timeout(proc, deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for Claude initialize control_response")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("type") != "control_response":
+                continue
+            resp = msg.get("response", {})
+            if resp.get("subtype") == "error":
+                raise RuntimeError(f"Claude initialize error: {resp.get('error')}")
+            payload = resp.get("response", {})
+            commands = payload.get("commands")
+            if not isinstance(commands, list):
+                raise RuntimeError("Claude initialize response missing commands list")
+            names: list[str] = []
+            for item in commands:
+                if isinstance(item, str) and item.strip():
+                    names.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                    names.append(item["name"].strip())
+            return sorted(set(names))
+    finally:
+        _terminate(proc)
+
+
+def catalog_codex(cwd: Path, timeout: float) -> list[dict[str, object]]:
+    binary = _resolve_binary("codex", [Path.home() / ".local/bin/codex"])
+    proc = subprocess.Popen(
+        [binary, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(cwd),
+    )
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "fleet-native-catalog", "version": "1.0"}},
+            }) + "\n"
+        )
+        proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        init_ok = False
+        while not init_ok:
+            line = _readline_timeout(proc, deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for Codex initialize response")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"Codex initialize error: {msg['error']}")
+                init_ok = True
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n")
+        proc.stdin.write(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "skills/list",
+                "params": {"cwds": [str(cwd)], "forceReload": True},
+            }) + "\n"
+        )
+        proc.stdin.flush()
+        while True:
+            line = _readline_timeout(proc, deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for Codex skills/list response")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") != 2:
+                continue
+            if "error" in msg:
+                raise RuntimeError(f"Codex skills/list error: {msg['error']}")
+            data = msg.get("result", {}).get("data")
+            if not isinstance(data, list) or not data:
+                raise RuntimeError("Codex skills/list returned empty data")
+            bucket = data[0]
+            errors = bucket.get("errors") or []
+            skills = bucket.get("skills")
+            if not isinstance(skills, list):
+                raise RuntimeError("Codex skills/list missing skills list")
+            records: list[dict[str, object]] = []
+            for skill in skills:
+                if not isinstance(skill, dict) or not isinstance(skill.get("name"), str):
+                    continue
+                records.append({
+                    "name": skill["name"],
+                    "enabled": skill.get("enabled", True),
+                    "errors": [],
+                })
+            for err in errors:
+                records.append({
+                    "name": str(err.get("path", "error")) if isinstance(err, dict) else "error",
+                    "enabled": False,
+                    "errors": [str(err)],
+                })
+            return records
+    finally:
+        _terminate(proc)
+
+
+def _find_t3_antigravity_dir() -> Path:
+    base = Path.home() / ".t3/userdata/providers/antigravity"
+    if base.is_dir():
+        candidates = sorted(p for p in base.iterdir() if p.is_dir() and (p / "config").is_dir())
+        if candidates:
+            return candidates[0]
+    return Path.home() / ".gemini"
+
+
+def catalog_antigravity(cwd: Path, gemini_dir: Path | None, timeout: float) -> list[str]:
+    binary = _resolve_binary("agy", [Path.home() / ".local/bin/agy"])
+    ag_dir = gemini_dir.expanduser() if gemini_dir else _find_t3_antigravity_dir()
+    app_data = "antigravity-acp" if (ag_dir / "antigravity-acp").is_dir() else "antigravity-cli"
+    proc = subprocess.Popen(
+        [binary, "acp", "--gemini-dir", str(ag_dir), "--app-data-dir", app_data],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(cwd),
+    )
+    try:
+        assert proc.stdin is not None
+        deadline = time.monotonic() + timeout
+        proc.stdin.write(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientInfo": {"name": "fleet-native-catalog", "version": "1.0"}},
+            }) + "\n"
+        )
+        proc.stdin.flush()
+        init_ok = False
+        while not init_ok:
+            line = _readline_timeout(proc, deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for Antigravity ACP initialize")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"Antigravity initialize error: {msg['error']}")
+                init_ok = True
+        proc.stdin.write(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": str(cwd), "mcpServers": []},
+            }) + "\n"
+        )
+        proc.stdin.flush()
+        while True:
+            line = _readline_timeout(proc, deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for Antigravity availableCommands update")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 2 and "error" in msg:
+                raise RuntimeError(f"Antigravity session/new error: {msg['error']}")
+            if msg.get("method") == "session/update":
+                upd = msg.get("params", {}).get("update", {})
+                cmds = upd.get("availableCommands")
+                if isinstance(cmds, list):
+                    names = [
+                        c["name"].strip()
+                        for c in cmds
+                        if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].strip()
+                    ]
+                    return sorted(set(names))
+    finally:
+        _terminate(proc)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("provider", choices=("claude", "codex", "antigravity"))
+    parser.add_argument("--cwd", type=Path, default=Path.cwd())
+    parser.add_argument("--gemini-dir", type=Path, default=None)
+    parser.add_argument("--timeout", type=float, default=25.0)
+    args = parser.parse_args(argv)
+    cwd = args.cwd.expanduser().resolve()
+    try:
+        if args.provider == "claude":
+            result: object = catalog_claude(cwd, args.timeout)
+        elif args.provider == "codex":
+            result = catalog_codex(cwd, args.timeout)
+        else:
+            result = catalog_antigravity(cwd, args.gemini_dir, args.timeout)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"fleet-native-catalog failed ({args.provider}): {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
