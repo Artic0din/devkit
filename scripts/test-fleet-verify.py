@@ -284,6 +284,12 @@ class FourHostCrossOsFleetVerifier(unittest.TestCase):
         self.assertNotIn("BLOCKED docker-box acpRegistry_devin", res.stdout)
         self.assertIn("UNVERIFIED docker-box acpRegistry_devin T3 ready and authenticated", res.stdout)
 
+    def test_missing_platform_fails_when_macos_only_configured(self) -> None:
+        del self.data["docker-box"]["platform"]
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("platform for macosOnly skills", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -439,6 +439,8 @@ class FleetSyncSyntheticTests(unittest.TestCase):
             # Gate 2: Provider links are relative & provider-preserved synced folder untouched
             self.assertEqual(os.readlink(home / ".claude/CLAUDE.md"), "../Metisary/Enviroment/config/AGENTS.MD")
             self.assertEqual(os.readlink(home / ".claude/skills/babysit-pr"), "../../.agents/skills/babysit-pr")
+            lock = json.loads((home / ".agents/.skill-lock.json").read_text())
+            self.assertEqual(set(lock["skills"]), {"babysit-pr"})
             self.assertTrue((home / ".claude/skills/synced/bucket/docx.txt").is_file())
             self.assertFalse((home / ".agents/skills/synced").exists())
             self.assertFalse((home / ".agents/skills/chief-of-staff").exists())

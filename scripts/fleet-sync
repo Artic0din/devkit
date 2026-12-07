@@ -80,7 +80,7 @@ SUPERPOWERS_AG_HOOKS_JSON = (
 
 # Remote Python snippet run on source_host over SSH to hash canonical trees in one round-trip.
 REMOTE_DIGEST_PY = r"""
-import hashlib, json, os, pathlib, stat, sys
+import hashlib, json, os, pathlib, re, stat, sys
 
 HOME = pathlib.Path.home()
 
@@ -166,13 +166,16 @@ if ag_plugins_dir:
                 out["t3_direct_plugins"][name] = {"digest": d, "relpath": str(p.relative_to(HOME))}
 
 cbase = HOME / ".codex/plugins/cache"
+def ver_key(v):
+    nums = [int(p) for p in re.findall(r"\d+", v)]
+    return (nums, v)
 for spec in req.get("codex_plugins", []):
     if "@" not in spec:
         continue
     pl, mp = spec.split("@", 1)
     pdir = cbase / mp / pl
     if pdir.is_dir():
-        vers = sorted(v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith("."))
+        vers = sorted((v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith(".")), key=ver_key)
         if vers:
             ver = vers[-1]
             d = tree_digest(pdir / ver)
@@ -386,7 +389,10 @@ def _local_catalog(root: Path, req: dict) -> dict:
         pl, mp = spec.split("@", 1)
         pdir = cbase / mp / pl
         if pdir.is_dir():
-            vers = sorted(v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith("."))
+            vers = sorted(
+                (v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith(".")),
+                key=lambda v: ([int(x) for x in re.findall(r"\d+", v)], v),
+            )
             if vers:
                 ver = vers[-1]
                 d = tree_digest(pdir / ver)
@@ -449,6 +455,12 @@ def _copy_tree_from_source(ctx: HostContext, manifest: dict, src_rel: str, dest:
                     elif member.issym():
                         if os.path.isabs(member.linkname):
                             raise ValueError(f"unsafe absolute tar symlink target: {member.name} -> {member.linkname}")
+                        # Bound relative symlinks to the destination parent container
+                        # (allows sibling plugin links like ../../i-have-adhd/... while blocking escapes).
+                        final_parent = dest.parent.resolve()
+                        final_target = (final_parent / dest.name / Path(member.name).parent / member.linkname).resolve()
+                        if not final_target.is_relative_to(final_parent):
+                            raise ValueError(f"unsafe escaping tar symlink target: {member.name} -> {member.linkname}")
                         symlink_paths.add(member_path)
                     safe_members.append(member)
                 for member in safe_members:
@@ -832,6 +844,7 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
     ag_cfg = plugins_cfg.get("antigravity", {})
     gplug_dir = expand_in_home(ag_cfg.get("geminiPluginsDir", "~/.gemini/config/plugins"), home)
     src_gplugs = source_catalog.get("gemini_plugins", {})
+    synced_gplugs: set[str] = set()
     for pspec in ag_cfg.get("geminiPlugins", []):
         pname = pspec["name"]
         dest = gplug_dir / pname
@@ -848,6 +861,7 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
                 backup_paths=[rel] if is_replace else [],
                 meta={"src_rel": f".gemini/config/plugins/{pname}", "dest": str(dest)},
             ))
+            synced_gplugs.add(pname)
         if pspec.get("antigravitySessionStartHook") and (dest.is_dir() or (not self_source and src_digest)):
             hook_sh = dest / "hooks/session-start-antigravity.sh"
             hooks_json = dest / "hooks.json"
@@ -881,6 +895,8 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
         t3_pdir = ag_cfg_dir / "plugins"
         for pspec in ag_cfg.get("geminiPlugins", []):
             pname = pspec["name"]
+            if not (gplug_dir / pname).exists() and pname not in synced_gplugs:
+                continue
             link_path = t3_pdir / pname
             want_target = os.path.relpath(gplug_dir / pname, t3_pdir)
             _plan_symlink(actions, home, link_path, want_target, f"link T3 Antigravity plugin {pname}")
@@ -1193,10 +1209,11 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
     return archive
 
 
-def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction]) -> list[str]:
+def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction]) -> tuple[list[SyncAction], list[str]]:
+    applied: list[SyncAction] = []
     errors: list[str] = []
     if not actions:
-        return errors
+        return applied, errors
 
     run_preflight_backup(ctx, actions)
 
@@ -1265,9 +1282,10 @@ def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction])
                     capture_output=True, text=True, check=True, timeout=60,
                     env={**os.environ, "HOME": str(ctx.home)},
                 )
+            applied.append(act)
         except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, ValueError) as exc:
             errors.append(f"ERROR {act.kind} {act.target}: {exc}")
-    return errors
+    return applied, errors
 
 
 # --- Cross-OS Scheduler (LaunchAgent on macOS, systemd --user on Linux) ---
@@ -1500,19 +1518,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{tag}\t{a.kind}\t{a.target}\t{a.detail}")
             return 0
 
-        errors = execute_actions(ctx, manifest, actions)
+        applied, errors = execute_actions(ctx, manifest, actions)
         if ctx.json_output:
             print(json.dumps({
                 "mode": "apply",
                 "warnings": warnings,
-                "applied": [{"kind": a.kind, "target": a.target, "detail": a.detail} for a in actions],
+                "applied": [{"kind": a.kind, "target": a.target, "detail": a.detail} for a in applied],
                 "errors": errors,
             }, indent=2))
         else:
             for w in warnings:
                 print(w)
-            if actions or errors:
-                for a in actions:
+            if applied or errors:
+                for a in applied:
                     print(f"APPLIED\t{a.kind}\t{a.target}\t{a.detail}")
                 for e in errors:
                     print(e, file=sys.stderr)
