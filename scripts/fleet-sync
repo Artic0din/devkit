@@ -1,0 +1,1406 @@
+#!/usr/bin/env python3
+"""fleet-sync: declarative, cross-OS, idempotent fleet sync for DevKit.
+
+  fleet-sync [OPTIONS]            dry-run (default): print planned actions, write nothing
+  fleet-sync --apply [OPTIONS]    reconcile skills, links, plugins, AGENTS.MD, workflows, config repo
+  fleet-sync install [OPTIONS]    install LaunchAgent (macOS) or systemd --user timer (Linux)
+  fleet-sync uninstall [OPTIONS]  remove scheduled LaunchAgent or systemd --user units
+  fleet-sync status [OPTIONS]     show scheduler status and recent log lines
+
+Hard invariants:
+  - Dry-run by default; --apply required to write.
+  - Pre-change verified backup via scripts/provider-cleanup-check preflight before any deletion.
+  - macOS-only skills are scoped to darwin and kept absent on linux.
+  - ~/Metisary/Enviroment/config uses git pull --ff-only origin main and skips dirty checkouts;
+    no other folder under ~/Metisary/Enviroment is ever touched.
+  - Second --apply run is strictly idempotent (0 diffs, 0 writes).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MANIFEST = REPO_ROOT / "config" / "fleet-manifest.json"
+DEFAULT_CLEANUP_CHECK = REPO_ROOT / "scripts" / "provider-cleanup-check"
+LABEL = "com.metisary.fleet-sync"
+SYSTEMD_UNIT = "fleet-sync"
+INTERVAL_SECONDS = 1800
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+
+SUPERPOWERS_AG_HOOK_SH = """#!/bin/sh
+set -eu
+ROOT="${PLUGIN_ROOT:-.}"
+SKILL_MD="$ROOT/skills/using-superpowers/SKILL.md"
+[ -r "$SKILL_MD" ] || { echo '{}'; exit 0; }
+awk 'BEGIN {
+  printf "{\\"injectSteps\\":[{\\"systemMessage\\":{\\"systemMessage\\":\\"<EXTREMELY_IMPORTANT>\\\\nYou have superpowers.\\\\n\\\\n**Below is the full content of your \\x27superpowers:using-superpowers\\x27 skill - your introduction to using skills:**\\\\n\\\\n"
+}
+{
+  gsub(/\\\\/, "\\\\\\\\"); gsub(/"/, "\\\\\\""); gsub(/\\t/, "\\\\t"); gsub(/\\r/, "\\\\r");
+  printf "%s\\\\n", $0
+}
+END {
+  print "</EXTREMELY_IMPORTANT>\\"}}]}"
+}' "$SKILL_MD"
+"""
+
+SUPERPOWERS_AG_HOOKS_JSON = (
+    json.dumps(
+        {
+            "superpowers": {
+                "SessionStart": [
+                    {"type": "command", "command": "sh ./hooks/session-start-antigravity.sh"}
+                ]
+            }
+        },
+        indent=2,
+    )
+    + "\n"
+)
+
+
+# Remote Python snippet run on source_host over SSH to hash canonical trees in one round-trip.
+REMOTE_DIGEST_PY = r"""
+import hashlib, json, os, pathlib, stat, sys
+
+HOME = pathlib.Path.home()
+
+def tree_digest(root: pathlib.Path, skip_rel=()):
+    if not root.is_dir():
+        return None
+    skip = set(skip_rel)
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        filenames = sorted(f for f in filenames if f != ".DS_Store")
+        base = pathlib.Path(dirpath)
+        rel_dir = str(base.relative_to(root))
+        if rel_dir in skip:
+            continue
+        kept_files = [fn for fn in filenames if str((base / fn).relative_to(root)) not in skip]
+        if rel_dir != "." and not kept_files and not dirnames:
+            continue
+        h.update(f"D:{rel_dir}\n".encode())
+        for fn in kept_files:
+            p = base / fn
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                h.update(f"L:{rel}->{os.readlink(p)}\n".encode())
+            elif p.is_file():
+                mode = p.stat().st_mode & 0o111
+                h.update(f"F:{rel}:{mode}\n".encode())
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+    return h.hexdigest()
+
+req = json.loads(sys.stdin.read())
+out = {"skills": {}, "gemini_plugins": {}, "t3_direct_plugins": {}, "codex_cache": {}, "skill_lock": None}
+sdir = HOME / ".agents/skills"
+for name in req.get("skills", []):
+    d = tree_digest(sdir / name)
+    if d:
+        out["skills"][name] = d
+
+lock_p = HOME / ".agents/.skill-lock.json"
+if lock_p.is_file():
+    try:
+        out["skill_lock"] = json.loads(lock_p.read_text(encoding="utf-8"))
+    except ValueError:
+        pass
+
+gdir = HOME / ".gemini/config/plugins"
+hook_plugins = set(req.get("hook_managed_plugins", []))
+for name in req.get("gemini_plugins", []):
+    skip = ("hooks.json", "hooks/session-start-antigravity.sh") if name in hook_plugins else ()
+    d = tree_digest(gdir / name, skip)
+    if d:
+        out["gemini_plugins"][name] = d
+
+ag_base = HOME / ".t3/userdata/providers/antigravity"
+ag_plugins_dir = None
+if ag_base.is_dir():
+    for cand in sorted(ag_base.iterdir()):
+        if cand.is_dir() and (cand / "config/plugins").is_dir():
+            ag_plugins_dir = cand / "config/plugins"
+            break
+if ag_plugins_dir:
+    for name in req.get("t3_direct_plugins", []):
+        p = ag_plugins_dir / name
+        if p.is_dir() and not p.is_symlink():
+            d = tree_digest(p)
+            if d:
+                out["t3_direct_plugins"][name] = {"digest": d, "relpath": str(p.relative_to(HOME))}
+
+cbase = HOME / ".codex/plugins/cache"
+for spec in req.get("codex_plugins", []):
+    if "@" not in spec:
+        continue
+    pl, mp = spec.split("@", 1)
+    pdir = cbase / mp / pl
+    if pdir.is_dir():
+        vers = sorted(v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith("."))
+        if vers:
+            ver = vers[-1]
+            d = tree_digest(pdir / ver)
+            if d:
+                out["codex_cache"][spec] = {"version": ver, "digest": d, "relpath": f".codex/plugins/cache/{mp}/{pl}/{ver}"}
+
+print(json.dumps(out))
+"""
+
+
+@dataclass
+class HostContext:
+    home: Path
+    platform: str
+    manifest_path: Path
+    local_manifest_path: Path | None
+    source_host: str | None
+    source_root: Path | None
+    backup_dir: Path
+    cleanup_check: Path
+    apply: bool
+    no_config_pull: bool
+    json_output: bool
+
+
+@dataclass
+class SyncAction:
+    kind: str
+    target: str
+    detail: str
+    destructive: bool = False
+    backup_paths: list[str] = field(default_factory=list)
+    meta: dict[str, object] = field(default_factory=dict)
+
+
+def expand_in_home(raw: str, home: Path) -> Path:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home / raw[2:]
+    return Path(raw)
+
+
+def local_host_alias() -> str:
+    return socket.gethostname().split(".")[0].lower()
+
+
+def tree_digest(root: Path, skip_rel: tuple[str, ...] = ()) -> str | None:
+    if not root.is_dir() or root.is_symlink():
+        return None
+    skip = set(skip_rel)
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        filenames = sorted(f for f in filenames if f != ".DS_Store")
+        base = Path(dirpath)
+        rel_dir = str(base.relative_to(root))
+        if rel_dir in skip:
+            continue
+        kept_files = [fn for fn in filenames if str((base / fn).relative_to(root)) not in skip]
+        if rel_dir != "." and not kept_files and not dirnames:
+            continue
+        h.update(f"D:{rel_dir}\n".encode())
+        for fn in kept_files:
+            p = base / fn
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                h.update(f"L:{rel}->{os.readlink(p)}\n".encode())
+            elif p.is_file():
+                mode = p.stat().st_mode & 0o111
+                h.update(f"F:{rel}:{mode}\n".encode())
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+    return h.hexdigest()
+
+
+def load_manifest(manifest_path: Path, local_override: Path | None, home: Path) -> dict:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if data.get("schemaVersion") != 1:
+        raise ValueError(f"unsupported manifest schemaVersion: {data.get('schemaVersion')}")
+    overlay_path = local_override
+    if overlay_path is None and isinstance(data.get("localOverlay"), str):
+        candidate = expand_in_home(data["localOverlay"], home)
+        if candidate.is_file():
+            overlay_path = candidate
+    if overlay_path and overlay_path.is_file():
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+        o_skills = overlay.get("skills", {})
+        for key in ("crossOs", "macosOnly", "removed"):
+            extra = o_skills.get(key) or []
+            if extra:
+                merged = sorted(set(data["skills"].get(key, [])) | set(extra))
+                data["skills"][key] = merged
+        if isinstance(overlay.get("sourceHost"), str) and overlay["sourceHost"].strip():
+            data["sourceHost"] = overlay["sourceHost"].strip()
+    return data
+
+
+def active_and_absent_skills(manifest: dict, platform: str) -> tuple[list[str], set[str]]:
+    skills = manifest["skills"]
+    cross_os = list(skills.get("crossOs", []))
+    macos_only = list(skills.get("macosOnly", []))
+    removed = set(skills.get("removed", []))
+    if platform == "darwin":
+        active = sorted(set(cross_os) | set(macos_only))
+        absent = removed
+    else:
+        active = sorted(set(cross_os))
+        absent = removed | set(macos_only)
+    overlap = set(active) & absent
+    if overlap:
+        raise ValueError(f"manifest overlap between active and absent skills: {sorted(overlap)}")
+    return active, absent
+
+
+def is_self_source(ctx: HostContext, manifest: dict) -> bool:
+    if ctx.source_root is not None:
+        return False
+    source_host = ctx.source_host or manifest.get("sourceHost")
+    if not source_host:
+        return True
+    return source_host.casefold() == local_host_alias().casefold()
+
+
+def fetch_source_catalog(ctx: HostContext, manifest: dict, active_skills: list[str]) -> dict:
+    ag_cfg = manifest.get("plugins", {}).get("antigravity", {})
+    codex_cfg = manifest.get("plugins", {}).get("codex", {})
+    req = {
+        "skills": active_skills,
+        "gemini_plugins": [p["name"] for p in ag_cfg.get("geminiPlugins", [])],
+        "hook_managed_plugins": [p["name"] for p in ag_cfg.get("geminiPlugins", []) if p.get("antigravitySessionStartHook")],
+        "t3_direct_plugins": [p["name"] for p in ag_cfg.get("t3DirectPlugins", [])],
+        "codex_plugins": list(codex_cfg.get("installed", [])),
+    }
+    if ctx.source_root is not None:
+        return _local_catalog(ctx.source_root, req)
+    if is_self_source(ctx, manifest):
+        return _local_catalog(ctx.home, req)
+    source_host = ctx.source_host or manifest.get("sourceHost")
+    proc = subprocess.run(
+        [*SSH, source_host, "python3 -"],
+        input=f"import sys\n_REQ = {json.dumps(req)!r}\n" + REMOTE_DIGEST_PY.replace("sys.stdin.read()", "_REQ"),
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to read source catalog from {source_host}: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def _local_catalog(root: Path, req: dict) -> dict:
+    out: dict[str, object] = {
+        "skills": {},
+        "gemini_plugins": {},
+        "t3_direct_plugins": {},
+        "codex_cache": {},
+        "skill_lock": None,
+    }
+    sdir = root / ".agents/skills"
+    for name in req.get("skills", []):
+        d = tree_digest(sdir / name)
+        if d:
+            out["skills"][name] = d
+    lock_p = root / ".agents/.skill-lock.json"
+    if lock_p.is_file():
+        try:
+            out["skill_lock"] = json.loads(lock_p.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+    gdir = root / ".gemini/config/plugins"
+    hook_plugins = set(req.get("hook_managed_plugins", []))
+    for name in req.get("gemini_plugins", []):
+        skip = ("hooks.json", "hooks/session-start-antigravity.sh") if name in hook_plugins else ()
+        d = tree_digest(gdir / name, skip)
+        if d:
+            out["gemini_plugins"][name] = d
+    ag_base = root / ".t3/userdata/providers/antigravity"
+    ag_plugins_dir = None
+    if ag_base.is_dir():
+        for cand in sorted(ag_base.iterdir()):
+            if cand.is_dir() and (cand / "config/plugins").is_dir():
+                ag_plugins_dir = cand / "config/plugins"
+                break
+    if ag_plugins_dir:
+        for name in req.get("t3_direct_plugins", []):
+            p = ag_plugins_dir / name
+            if p.is_dir() and not p.is_symlink():
+                d = tree_digest(p)
+                if d:
+                    out["t3_direct_plugins"][name] = {"digest": d, "relpath": str(p.relative_to(root))}
+    cbase = root / ".codex/plugins/cache"
+    for spec in req.get("codex_plugins", []):
+        if "@" not in spec:
+            continue
+        pl, mp = spec.split("@", 1)
+        pdir = cbase / mp / pl
+        if pdir.is_dir():
+            vers = sorted(v.name for v in pdir.iterdir() if v.is_dir() and not v.name.startswith("."))
+            if vers:
+                ver = vers[-1]
+                d = tree_digest(pdir / ver)
+                if d:
+                    out["codex_cache"][spec] = {
+                        "version": ver,
+                        "digest": d,
+                        "relpath": f".codex/plugins/cache/{mp}/{pl}/{ver}",
+                    }
+    return out
+
+
+def _copy_tree_from_source(ctx: HostContext, manifest: dict, src_rel: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_parent = Path(tempfile.mkdtemp(prefix=".fleet-sync-stage-", dir=str(dest.parent)))
+    try:
+        staged = tmp_parent / dest.name
+        if ctx.source_root is not None:
+            src_dir = ctx.source_root / src_rel
+            if not src_dir.is_dir():
+                raise FileNotFoundError(f"missing source dir: {src_dir}")
+            shutil.copytree(
+                src_dir,
+                staged,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".git", ".DS_Store", "__pycache__"),
+            )
+        else:
+            source_host = ctx.source_host or manifest.get("sourceHost")
+            remote_script = (
+                "COPYFILE_DISABLE=1 tar --exclude=.git --exclude=.DS_Store "
+                "--exclude=__pycache__ --exclude='._*' "
+                f"-C {shlex.quote(src_rel)} -cf - ."
+            )
+            proc = subprocess.run(
+                [*SSH, source_host, remote_script],
+                capture_output=True,
+                timeout=90,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to stream {src_rel} from {source_host}: {proc.stderr.decode(errors='replace').strip()}")
+            staged.mkdir(parents=True, exist_ok=True)
+            staged_resolved = staged.resolve()
+            with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+                safe_members = []
+                symlink_paths: set[Path] = set()
+                for member in tf.getmembers():
+                    base = Path(member.name).name
+                    if base.startswith("._") or base == ".DS_Store":
+                        continue
+                    member_path = (staged_resolved / member.name).resolve()
+                    if not member_path.is_relative_to(staged_resolved):
+                        raise ValueError(f"unsafe tar member path: {member.name}")
+                    if member.isdev() or member.isfifo():
+                        raise ValueError(f"unsafe tar special member: {member.name}")
+                    if member.islnk():
+                        link_target = (staged_resolved / member.linkname).resolve()
+                        if not link_target.is_relative_to(staged_resolved):
+                            raise ValueError(f"unsafe tar hardlink target: {member.name} -> {member.linkname}")
+                    elif member.issym():
+                        if os.path.isabs(member.linkname):
+                            raise ValueError(f"unsafe absolute tar symlink target: {member.name} -> {member.linkname}")
+                        symlink_paths.add(member_path)
+                    safe_members.append(member)
+                for member in safe_members:
+                    mp = (staged_resolved / member.name).resolve()
+                    if any(parent in symlink_paths for parent in mp.parents):
+                        raise ValueError(f"unsafe tar member under symlink ancestor: {member.name}")
+                # Explicit member validation above allows relative sibling-plugin symlinks
+                # (e.g. i-have-adhd-always/rules/AGENTS.md -> ../../i-have-adhd/...) that
+                # Python 3.14+'s default data filter would reject.
+                if sys.version_info >= (3, 12):
+                    tf.extractall(path=staged, members=safe_members, filter="fully_trusted")
+                else:
+                    tf.extractall(path=staged, members=safe_members)
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        elif dest.is_dir():
+            shutil.rmtree(dest)
+        staged.rename(dest)
+    finally:
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+
+
+def _antigravity_plugin_skill_names(home: Path) -> set[str]:
+    names: set[str] = set()
+    for base in [
+        home / ".gemini/config/plugins",
+        *sorted(home.glob(".t3/userdata/providers/antigravity/*/config/plugins")),
+    ]:
+        if not base.is_dir():
+            continue
+        for plug in base.iterdir():
+            if plug.name.startswith("."):
+                continue
+            sdir = plug / "skills"
+            if sdir.is_dir():
+                for child in sdir.iterdir():
+                    if child.is_dir() and not child.name.startswith("."):
+                        names.add(child.name)
+    return names
+
+
+def _update_codex_toml(current_text: str, marketplaces: dict, installed: list[str], removed: list[str]) -> str:
+    """Idempotently ensure Codex marketplace and plugin sections without clobbering unrelated config."""
+    lines = current_text.splitlines()
+    # Parse into sections: list of (header_or_none, body_lines)
+    sections: list[tuple[str | None, list[str]]] = []
+    cur_header: str | None = None
+    cur_body: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+            sections.append((cur_header, cur_body))
+            cur_header = stripped
+            cur_body = []
+        else:
+            cur_body.append(line)
+    sections.append((cur_header, cur_body))
+
+    def norm_plugin_key(header: str) -> str | None:
+        m = re.fullmatch(r'\[\s*(?:"plugins"|plugins)\s*\.\s*"([^"]+)"\s*\]', header)
+        return m.group(1) if m else None
+
+    def norm_market_key(header: str) -> str | None:
+        m = re.fullmatch(r'\[\s*(?:"marketplaces"|marketplaces)\s*\.\s*(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*\]', header)
+        return (m.group(1) or m.group(2)) if m else None
+
+    removed_set = set(removed)
+    installed_set = set(installed)
+    seen_plugins: set[str] = set()
+    seen_markets: set[str] = set()
+    new_sections: list[tuple[str | None, list[str]]] = []
+
+    for header, body in sections:
+        if header is not None:
+            pkey = norm_plugin_key(header)
+            if pkey is not None:
+                if pkey in removed_set:
+                    continue
+                if pkey in installed_set:
+                    seen_plugins.add(pkey)
+                    has_enabled = any(re.match(r"^\s*enabled\s*=", b) for b in body)
+                    if has_enabled:
+                        body = [
+                            re.sub(r"^(\s*enabled\s*=\s*).*$", r"\1true", b) if re.match(r"^\s*enabled\s*=", b) else b
+                            for b in body
+                        ]
+                    else:
+                        body = ["enabled = true", *body]
+                    new_sections.append((header, body))
+                    continue
+            mkey = norm_market_key(header)
+            if mkey is not None and mkey in marketplaces:
+                seen_markets.add(mkey)
+                spec = marketplaces[mkey]
+                new_body = [
+                    f'source_type = "{spec["source_type"]}"',
+                    f'source = "{spec["source"]}"',
+                ]
+                new_sections.append((header, new_body))
+                continue
+        new_sections.append((header, body))
+
+    for mkey in sorted(marketplaces):
+        if mkey not in seen_markets:
+            spec = marketplaces[mkey]
+            new_sections.append((
+                f"[marketplaces.{mkey}]",
+                [f'source_type = "{spec["source_type"]}"', f'source = "{spec["source"]}"'],
+            ))
+    for pkey in sorted(installed_set):
+        if pkey not in seen_plugins:
+            new_sections.append((f'[plugins."{pkey}"]', ["enabled = true"]))
+
+    rendered: list[str] = []
+    for idx, (header, body) in enumerate(new_sections):
+        if header is None:
+            rendered.extend(body)
+        else:
+            if rendered and rendered[-1].strip() != "":
+                rendered.append("")
+            rendered.append(header)
+            rendered.extend(body)
+    text = "\n".join(rendered).rstrip() + "\n"
+    return text
+
+
+def _compute_expected_lock(source_lock: dict | None, active_skills: list[str], absent_skills: set[str], existing_skill_names: set[str]) -> dict | None:
+    if not isinstance(source_lock, dict) or not isinstance(source_lock.get("skills"), dict):
+        return None
+    kept = {}
+    for name, entry in sorted(source_lock["skills"].items()):
+        if name in absent_skills:
+            continue
+        if name in active_skills or name in existing_skill_names:
+            kept[name] = entry
+    result = dict(source_lock)
+    result["skills"] = kept
+    return result
+
+
+def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[list[SyncAction], list[str]]:
+    actions: list[SyncAction] = []
+    warnings: list[str] = []
+    home = ctx.home
+    active_skills, absent_skills = active_and_absent_skills(manifest, ctx.platform)
+    stray_agents = set(manifest["skills"].get("agentsDirStray", []))
+    preserved = manifest["skills"].get("providerPreserved", {})
+    self_source = is_self_source(ctx, manifest)
+
+    # 1. ~/Metisary/Enviroment/config fast-forward (never touches sibling folders)
+    repo_cfg = manifest.get("configRepo")
+    if repo_cfg and not ctx.no_config_pull:
+        repo_path = expand_in_home(repo_cfg["path"], home)
+        remote = repo_cfg.get("remote", "origin")
+        branch = repo_cfg.get("branch", "main")
+        if (repo_path / ".git").exists():
+            cur_branch = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            tracked_dirty = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo_path), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            if cur_branch != branch:
+                warnings.append(f"WARN configRepo skipped: branch is {cur_branch!r}, expected {branch!r}")
+            elif tracked_dirty:
+                warnings.append(f"WARN configRepo skipped: dirty checkout at {repo_path}")
+            else:
+                local_head = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse", "HEAD"],
+                    capture_output=True, text=True,
+                ).stdout.strip()
+                ls_res = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(repo_path), "ls-remote", remote, f"refs/heads/{branch}"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                remote_head = ls_res.stdout.strip().split()[0] if ls_res.returncode == 0 and ls_res.stdout.strip() else ""
+                if remote_head and local_head and remote_head != local_head:
+                    actions.append(SyncAction(
+                        kind="config_ff_only",
+                        target=str(repo_path),
+                        detail=f"ff-only pull {remote}/{branch} ({local_head[:7]} -> {remote_head[:7]})",
+                        meta={"repo_path": str(repo_path), "remote": remote, "branch": branch},
+                    ))
+                elif not remote_head:
+                    warnings.append(f"WARN configRepo skipped: could not resolve {remote}/{branch}")
+
+    # 2. ~/.agents/skills removals & sync
+    agents_skills = home / ".agents/skills"
+    existing_agents = {p.name for p in agents_skills.iterdir() if not p.name.startswith(".")} if agents_skills.is_dir() else set()
+    to_remove_agents = sorted((absent_skills | stray_agents) & existing_agents)
+    for name in to_remove_agents:
+        p = agents_skills / name
+        rel = str(p.relative_to(home))
+        actions.append(SyncAction(
+            kind="remove_path",
+            target=rel,
+            detail=f"remove retired/stray skill {rel}",
+            destructive=not p.is_symlink(),
+            backup_paths=[] if p.is_symlink() else [rel],
+            meta={"path": str(p)},
+        ))
+
+    src_skills = source_catalog.get("skills", {})
+    will_exist_in_agents = set(existing_agents) - set(to_remove_agents)
+    for name in active_skills:
+        local_dir = agents_skills / name
+        if self_source:
+            if local_dir.is_dir():
+                will_exist_in_agents.add(name)
+            continue
+        src_digest = src_skills.get(name)
+        if not src_digest:
+            continue
+        local_digest = tree_digest(local_dir)
+        if local_digest != src_digest:
+            rel = str(local_dir.relative_to(home))
+            is_replace = local_dir.exists() and not local_dir.is_symlink()
+            actions.append(SyncAction(
+                kind="sync_tree",
+                target=rel,
+                detail=f"sync skill {name}",
+                destructive=is_replace,
+                backup_paths=[rel] if is_replace else [],
+                meta={"src_rel": f".agents/skills/{name}", "dest": str(local_dir)},
+            ))
+            will_exist_in_agents.add(name)
+
+    # Reconcile ~/.agents/.skill-lock.json
+    lock_path = home / ".agents/.skill-lock.json"
+    source_lock = source_catalog.get("skill_lock")
+    if source_lock is None and lock_path.is_file():
+        try:
+            source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        except ValueError:
+            source_lock = None
+    expected_lock = _compute_expected_lock(source_lock, active_skills, absent_skills, will_exist_in_agents)
+    if expected_lock is not None:
+        rendered_lock = json.dumps(expected_lock, indent=2, sort_keys=True) + "\n"
+        current_lock = None
+        if lock_path.is_file():
+            try:
+                current_lock = json.dumps(json.loads(lock_path.read_text(encoding="utf-8")), indent=2, sort_keys=True) + "\n"
+            except ValueError:
+                current_lock = None
+        if current_lock != rendered_lock:
+            actions.append(SyncAction(
+                kind="write_file",
+                target=".agents/.skill-lock.json",
+                detail="reconcile ~/.agents/.skill-lock.json",
+                meta={"path": str(lock_path), "content": rendered_lock},
+            ))
+
+    # 3. Core plugins: Claude, Codex, Antigravity
+    plugins_cfg = manifest.get("plugins", {})
+
+    # 3a. Claude plugins
+    claude_cfg = plugins_cfg.get("claude", {})
+    km_path = home / ".claude/plugins/known_marketplaces.json"
+    ip_path = home / ".claude/plugins/installed_plugins.json"
+    cs_path = home / ".claude/settings.json"
+    km = json.loads(km_path.read_text()) if km_path.is_file() else {}
+    ip = json.loads(ip_path.read_text()).get("plugins", {}) if ip_path.is_file() else {}
+    cs_enabled = (json.loads(cs_path.read_text()) if cs_path.is_file() else {}).get("enabledPlugins", {})
+    for mp, repo in sorted(claude_cfg.get("marketplaces", {}).items()):
+        if mp not in km:
+            actions.append(SyncAction(
+                kind="claude_marketplace_add",
+                target=f"claude:marketplace:{mp}",
+                detail=f"add Claude marketplace {mp} ({repo})",
+                meta={"marketplace": mp, "repo": repo},
+            ))
+    for pid in claude_cfg.get("installed", []):
+        if pid not in ip:
+            actions.append(SyncAction(
+                kind="claude_plugin_install",
+                target=f"claude:plugin:{pid}",
+                detail=f"install Claude plugin {pid}",
+                meta={"plugin": pid},
+            ))
+        elif cs_enabled.get(pid) is not True:
+            actions.append(SyncAction(
+                kind="claude_plugin_enable",
+                target=f"claude:plugin:{pid}",
+                detail=f"enable Claude plugin {pid}",
+                meta={"plugin": pid},
+            ))
+
+    # 3b. Codex plugins
+    codex_cfg = plugins_cfg.get("codex", {})
+    src_codex_cache = source_catalog.get("codex_cache", {})
+    for spec in codex_cfg.get("installed", []):
+        info = src_codex_cache.get(spec)
+        if not info or self_source:
+            continue
+        pl, mp = spec.split("@", 1)
+        dest = home / ".codex/plugins/cache" / mp / pl / info["version"]
+        if tree_digest(dest) != info["digest"]:
+            rel = str(dest.relative_to(home))
+            is_replace = dest.exists() and not dest.is_symlink()
+            actions.append(SyncAction(
+                kind="sync_tree",
+                target=rel,
+                detail=f"sync Codex plugin cache {spec}@{info['version']}",
+                destructive=is_replace,
+                backup_paths=[rel] if is_replace else [],
+                meta={"src_rel": info["relpath"], "dest": str(dest)},
+            ))
+    for spec in codex_cfg.get("removed", []):
+        if "@" not in spec:
+            continue
+        pl, mp = spec.split("@", 1)
+        cdir = home / ".codex/plugins/cache" / mp / pl
+        if cdir.exists() or cdir.is_symlink():
+            rel = str(cdir.relative_to(home))
+            actions.append(SyncAction(
+                kind="remove_path",
+                target=rel,
+                detail=f"remove duplicate Codex plugin cache {spec}",
+                destructive=not cdir.is_symlink(),
+                backup_paths=[] if cdir.is_symlink() else [rel],
+                meta={"path": str(cdir)},
+            ))
+    codex_toml_path = home / ".codex/config.toml"
+    current_toml = codex_toml_path.read_text(encoding="utf-8") if codex_toml_path.is_file() else ""
+    desired_toml = _update_codex_toml(
+        current_toml,
+        codex_cfg.get("marketplaces", {}),
+        codex_cfg.get("installed", []),
+        codex_cfg.get("removed", []),
+    )
+    if desired_toml != current_toml:
+        actions.append(SyncAction(
+            kind="write_file",
+            target=".codex/config.toml",
+            detail="reconcile Codex marketplaces & plugins in config.toml",
+            meta={"path": str(codex_toml_path), "content": desired_toml},
+        ))
+
+    # 3c. Antigravity plugins (~/.gemini/config/plugins & T3 antigravity config/plugins)
+    ag_cfg = plugins_cfg.get("antigravity", {})
+    gplug_dir = expand_in_home(ag_cfg.get("geminiPluginsDir", "~/.gemini/config/plugins"), home)
+    src_gplugs = source_catalog.get("gemini_plugins", {})
+    for pspec in ag_cfg.get("geminiPlugins", []):
+        pname = pspec["name"]
+        dest = gplug_dir / pname
+        src_digest = src_gplugs.get(pname)
+        skip = ("hooks.json", "hooks/session-start-antigravity.sh") if pspec.get("antigravitySessionStartHook") else ()
+        if not self_source and src_digest and tree_digest(dest, skip) != src_digest:
+            rel = str(dest.relative_to(home))
+            is_replace = dest.exists() and not dest.is_symlink()
+            actions.append(SyncAction(
+                kind="sync_tree",
+                target=rel,
+                detail=f"sync Antigravity plugin {pname}",
+                destructive=is_replace,
+                backup_paths=[rel] if is_replace else [],
+                meta={"src_rel": f".gemini/config/plugins/{pname}", "dest": str(dest)},
+            ))
+        if pspec.get("antigravitySessionStartHook") and (dest.is_dir() or (not self_source and src_digest)):
+            hook_sh = dest / "hooks/session-start-antigravity.sh"
+            hooks_json = dest / "hooks.json"
+            cur_sh = hook_sh.read_text(encoding="utf-8") if hook_sh.is_file() else None
+            cur_hj = hooks_json.read_text(encoding="utf-8") if hooks_json.is_file() else None
+            if cur_sh != SUPERPOWERS_AG_HOOK_SH or cur_hj != SUPERPOWERS_AG_HOOKS_JSON:
+                actions.append(SyncAction(
+                    kind="write_superpowers_ag_hook",
+                    target=str(dest.relative_to(home)),
+                    detail="ensure superpowers Antigravity SessionStart hook",
+                    meta={"plugin_dir": str(dest)},
+                ))
+    for rname in ag_cfg.get("removed", []):
+        rp = gplug_dir / rname
+        if rp.exists() or rp.is_symlink():
+            rel = str(rp.relative_to(home))
+            actions.append(SyncAction(
+                kind="remove_path",
+                target=rel,
+                detail=f"remove duplicate Antigravity plugin {rname}",
+                destructive=not rp.is_symlink(),
+                backup_paths=[] if rp.is_symlink() else [rel],
+                meta={"path": str(rp)},
+            ))
+
+    t3_plug_glob = ag_cfg.get("t3PluginsGlob", ".t3/userdata/providers/antigravity/*/config/plugins")
+    src_t3_direct = source_catalog.get("t3_direct_plugins", {})
+    for ag_cfg_dir in sorted(home.glob(".t3/userdata/providers/antigravity/*/config")):
+        if not ag_cfg_dir.is_dir():
+            continue
+        t3_pdir = ag_cfg_dir / "plugins"
+        for pspec in ag_cfg.get("geminiPlugins", []):
+            pname = pspec["name"]
+            link_path = t3_pdir / pname
+            want_target = os.path.relpath(gplug_dir / pname, t3_pdir)
+            _plan_symlink(actions, home, link_path, want_target, f"link T3 Antigravity plugin {pname}")
+        for dspec in ag_cfg.get("t3DirectPlugins", []):
+            dname = dspec["name"]
+            dest = t3_pdir / dname
+            info = src_t3_direct.get(dname)
+            if not self_source and info and tree_digest(dest) != info["digest"]:
+                rel = str(dest.relative_to(home))
+                is_replace = dest.exists() and not dest.is_symlink()
+                actions.append(SyncAction(
+                    kind="sync_tree",
+                    target=rel,
+                    detail=f"sync T3 Antigravity direct plugin {dname}",
+                    destructive=is_replace,
+                    backup_paths=[rel] if is_replace else [],
+                    meta={"src_rel": info["relpath"], "dest": str(dest)},
+                ))
+        for rname in ag_cfg.get("removed", []):
+            rp = t3_pdir / rname
+            if rp.exists() or rp.is_symlink():
+                rel = str(rp.relative_to(home))
+                actions.append(SyncAction(
+                    kind="remove_path",
+                    target=rel,
+                    detail=f"remove duplicate T3 Antigravity plugin {rname}",
+                    destructive=not rp.is_symlink(),
+                    backup_paths=[] if rp.is_symlink() else [rel],
+                    meta={"path": str(rp)},
+                ))
+
+    # 4. Provider relative skill links
+    plugin_skill_names = _antigravity_plugin_skill_names(home)
+    if ctx.source_root is not None:
+        plugin_skill_names |= _antigravity_plugin_skill_names(ctx.source_root)
+    links_cfg = manifest.get("providerSkillLinks", {})
+    for prov_name, lcfg in links_cfg.items():
+        if prov_name == "antigravityT3SkillsLink":
+            for ag_cfg_dir in sorted(home.glob(".t3/userdata/providers/antigravity/*/config")):
+                if not ag_cfg_dir.is_dir():
+                    continue
+                _plan_symlink(
+                    actions,
+                    home,
+                    ag_cfg_dir / "skills",
+                    lcfg["relativeTarget"],
+                    "link T3 Antigravity config/skills -> ~/.gemini/config/skills",
+                )
+            continue
+
+        target_dir = expand_in_home(lcfg["dir"], home)
+        if lcfg.get("onlyIfParentExists") and not target_dir.parent.is_dir():
+            continue
+        preserved_set = set(preserved.get(prov_name, []))
+
+        if lcfg.get("convertAbsoluteHomeLinks"):
+            if target_dir.is_dir():
+                for entry in sorted(target_dir.iterdir()):
+                    if entry.name.startswith(".") or entry.name in preserved_set:
+                        continue
+                    if entry.is_symlink():
+                        raw_t = os.readlink(entry)
+                        if not entry.exists() or entry.name in absent_skills:
+                            actions.append(SyncAction(
+                                kind="remove_path",
+                                target=str(entry.relative_to(home)),
+                                detail=f"remove broken/retired {prov_name} skill link {entry.name}",
+                                meta={"path": str(entry)},
+                            ))
+                        elif os.path.isabs(raw_t):
+                            try:
+                                resolved = Path(raw_t)
+                                if str(resolved).startswith(str(home) + os.sep):
+                                    rel_t = os.path.relpath(resolved, target_dir)
+                                    _plan_symlink(actions, home, entry, rel_t, f"relativize {prov_name} link {entry.name}")
+                            except ValueError:
+                                pass
+            continue
+
+        rel_prefix = lcfg["relativePrefix"]
+        exclude_plugins = bool(lcfg.get("excludePluginSkills"))
+        desired_for_prov = [
+            s for s in active_skills
+            if s in will_exist_in_agents and (not exclude_plugins or s not in plugin_skill_names)
+        ]
+        desired_set = set(desired_for_prov)
+
+        if target_dir.is_dir():
+            for entry in sorted(target_dir.iterdir()):
+                if entry.name.startswith(".") or entry.name in preserved_set:
+                    continue
+                if entry.is_symlink() and not entry.exists():
+                    actions.append(SyncAction(
+                        kind="remove_path",
+                        target=str(entry.relative_to(home)),
+                        detail=f"remove broken {prov_name} skill link {entry.name}",
+                        meta={"path": str(entry)},
+                    ))
+                elif entry.name in absent_skills or (exclude_plugins and entry.name in plugin_skill_names and entry.name not in desired_set):
+                    rel = str(entry.relative_to(home))
+                    actions.append(SyncAction(
+                        kind="remove_path",
+                        target=rel,
+                        detail=f"remove retired/duplicate {prov_name} skill {entry.name}",
+                        destructive=not entry.is_symlink(),
+                        backup_paths=[] if entry.is_symlink() else [rel],
+                        meta={"path": str(entry)},
+                    ))
+        for sname in desired_for_prov:
+            link_path = target_dir / sname
+            want_target = f"{rel_prefix}/{sname}"
+            _plan_symlink(actions, home, link_path, want_target, f"link {prov_name} skill {sname}")
+
+    # 5. Relative AGENTS.MD instruction symlinks
+    for icfg in manifest.get("instructionLinks", []):
+        if "glob" in icfg:
+            pattern = icfg["glob"]
+            parent_glob, leaf = pattern.rsplit("/", 1)
+            for parent_dir in sorted(home.glob(parent_glob)):
+                if parent_dir.is_dir():
+                    _plan_symlink(actions, home, parent_dir / leaf, icfg["target"], f"link instruction {parent_dir.name}/{leaf}")
+        else:
+            link_path = expand_in_home(icfg["link"], home)
+            if icfg.get("alwaysCreate") or link_path.parent.is_dir():
+                _plan_symlink(actions, home, link_path, icfg["target"], f"link instruction {link_path.relative_to(home)}")
+
+    # 6. T3 Workflows (relative symlinks into ~/Metisary/Enviroment/config/workflows/t3/*.ts)
+    if manifest.get("t3Workflows", {}).get("enabled"):
+        wf_src_dir = home / "Metisary/Enviroment/config/workflows/t3"
+        wf_dest_dir = home / ".t3/workflows"
+        if wf_src_dir.is_dir():
+            for src in sorted(p for p in wf_src_dir.iterdir() if p.is_file() and p.suffix == ".ts" and not p.name.startswith(".")):
+                dest = wf_dest_dir / src.name
+                want_rel = f"../../Metisary/Enviroment/config/workflows/t3/{src.name}"
+                _plan_symlink(actions, home, dest, want_rel, f"link T3 workflow {src.name}")
+
+    return actions, warnings
+
+
+def _plan_symlink(actions: list[SyncAction], home: Path, link_path: Path, want_target: str, detail: str) -> None:
+    if link_path.is_symlink() and os.readlink(link_path) == want_target:
+        return
+    rel = str(link_path.relative_to(home))
+    is_real_existing = (not link_path.is_symlink()) and link_path.exists()
+    actions.append(SyncAction(
+        kind="ensure_symlink",
+        target=rel,
+        detail=detail,
+        destructive=is_real_existing,
+        backup_paths=[rel] if is_real_existing else [],
+        meta={"path": str(link_path), "target": want_target},
+    ))
+
+
+def _has_symlinks_inside(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if path.is_dir():
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in dirnames + filenames:
+                if (Path(dirpath) / name).is_symlink():
+                    return True
+    return False
+
+
+def _has_regular_files(path: Path) -> bool:
+    if path.is_file() and not path.is_symlink():
+        return True
+    if path.is_dir() and not path.is_symlink():
+        for _, _, filenames in os.walk(path):
+            for fn in filenames:
+                return True
+    return False
+
+
+def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | None:
+    payload_rels: list[str] = []
+    for act in actions:
+        if act.destructive:
+            for rel in act.backup_paths:
+                if rel not in payload_rels:
+                    payload_rels.append(rel)
+    if not payload_rels:
+        return None
+
+    ctx.backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    host_tag = local_host_alias()
+    receipt = ctx.backup_dir / f"fleet-sync-{ts}-{host_tag}-manifest.json"
+    archive = ctx.backup_dir / f"fleet-sync-{ts}-{host_tag}.tar.gz"
+    receipt.write_text(
+        json.dumps({"timestamp": ts, "host": host_tag, "payloads": payload_rels}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    registrations: list[str] = []
+    if receipt.resolve().is_relative_to(ctx.home.resolve()):
+        registrations.append(str(receipt.relative_to(ctx.home)))
+    for cand in (".agents/.skill-lock.json", ".claude/plugins/installed_plugins.json"):
+        cp = ctx.home / cand
+        if cp.is_file() and not cp.is_symlink() and cp.stat().st_size > 0 and cand not in payload_rels:
+            registrations.append(cand)
+
+    verifiable_payloads: list[str] = []
+    added: set[str] = set()
+
+    def add_parents(tf: tarfile.TarFile, rel: Path) -> None:
+        for parent in reversed(rel.parents):
+            if parent == Path("."):
+                continue
+            key = str(parent)
+            if key not in added:
+                tf.add(ctx.home / parent, arcname=key, recursive=False)
+                added.add(key)
+
+    with tarfile.open(archive, "w:gz") as tf:
+        for reg in registrations:
+            rel = Path(reg)
+            add_parents(tf, rel)
+            if reg not in added:
+                tf.add(ctx.home / rel, arcname=reg, recursive=False)
+                added.add(reg)
+        for p_rel in payload_rels:
+            live = ctx.home / p_rel
+            if not live.exists() or live.is_symlink():
+                continue
+            rel = Path(p_rel)
+            add_parents(tf, rel)
+            if live.is_dir():
+                for dirpath, dirnames, filenames in os.walk(live):
+                    dirnames.sort()
+                    filenames.sort()
+                    cur_dir = Path(dirpath)
+                    k_dir = str(cur_dir.relative_to(ctx.home))
+                    if k_dir not in added:
+                        tf.add(cur_dir, arcname=k_dir, recursive=False)
+                        added.add(k_dir)
+                    for fn in filenames:
+                        fp = cur_dir / fn
+                        k_f = str(fp.relative_to(ctx.home))
+                        if k_f not in added:
+                            tf.add(fp, arcname=k_f, recursive=False)
+                            added.add(k_f)
+            else:
+                if p_rel not in added:
+                    tf.add(live, arcname=p_rel, recursive=False)
+                    added.add(p_rel)
+            if not _has_symlinks_inside(live) and _has_regular_files(live):
+                verifiable_payloads.append(p_rel)
+            elif live.is_dir():
+                for dirpath, _, filenames in os.walk(live):
+                    for fn in sorted(filenames):
+                        fp = Path(dirpath) / fn
+                        if fp.is_file() and not fp.is_symlink():
+                            verifiable_payloads.append(str(fp.relative_to(ctx.home)))
+
+    if verifiable_payloads and registrations:
+        cmd = [
+            sys.executable,
+            str(ctx.cleanup_check),
+            "preflight",
+            "--archive", str(archive),
+            "--root", str(ctx.home),
+        ]
+        for reg in registrations:
+            cmd.extend(["--registration", reg])
+        for p_rel in verifiable_payloads:
+            cmd.extend(["--payload", p_rel])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"preflight backup check failed: {(res.stderr or res.stdout).strip()}")
+    return archive
+
+
+def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction]) -> list[str]:
+    errors: list[str] = []
+    if not actions:
+        return errors
+
+    run_preflight_backup(ctx, actions)
+
+    for act in actions:
+        try:
+            if act.kind == "config_ff_only":
+                rp = str(act.meta["repo_path"])
+                remote = str(act.meta["remote"])
+                branch = str(act.meta["branch"])
+                subprocess.run(["git", "-C", rp, "fetch", remote, branch], capture_output=True, text=True, check=True, timeout=30)
+                subprocess.run(["git", "-C", rp, "pull", "--ff-only", remote, branch], capture_output=True, text=True, check=True, timeout=30)
+            elif act.kind == "remove_path":
+                p = Path(str(act.meta["path"]))
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+            elif act.kind == "sync_tree":
+                _copy_tree_from_source(ctx, manifest, str(act.meta["src_rel"]), Path(str(act.meta["dest"])))
+            elif act.kind == "write_file":
+                p = Path(str(act.meta["path"]))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(p.name + ".fleet-sync.tmp")
+                tmp.write_text(str(act.meta["content"]), encoding="utf-8")
+                os.replace(tmp, p)
+            elif act.kind == "write_superpowers_ag_hook":
+                pdir = Path(str(act.meta["plugin_dir"]))
+                hdir = pdir / "hooks"
+                hdir.mkdir(parents=True, exist_ok=True)
+                sh_path = hdir / "session-start-antigravity.sh"
+                sh_path.write_text(SUPERPOWERS_AG_HOOK_SH, encoding="utf-8")
+                sh_path.chmod(0o755)
+                (pdir / "hooks.json").write_text(SUPERPOWERS_AG_HOOKS_JSON, encoding="utf-8")
+            elif act.kind == "ensure_symlink":
+                lp = Path(str(act.meta["path"]))
+                target = str(act.meta["target"])
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                if lp.is_symlink() or lp.is_file():
+                    lp.unlink()
+                elif lp.is_dir():
+                    shutil.rmtree(lp)
+                os.symlink(target, lp)
+            elif act.kind == "claude_marketplace_add":
+                claude_bin = shutil.which("claude") or str(ctx.home / ".local/bin/claude")
+                subprocess.run(
+                    [claude_bin, "plugin", "marketplace", "add", str(act.meta["repo"])],
+                    capture_output=True, text=True, check=True, timeout=60,
+                    env={**os.environ, "HOME": str(ctx.home)},
+                )
+            elif act.kind == "claude_plugin_install":
+                claude_bin = shutil.which("claude") or str(ctx.home / ".local/bin/claude")
+                subprocess.run(
+                    [claude_bin, "plugin", "install", str(act.meta["plugin"])],
+                    capture_output=True, text=True, check=True, timeout=60,
+                    env={**os.environ, "HOME": str(ctx.home)},
+                )
+            elif act.kind == "claude_plugin_enable":
+                claude_bin = shutil.which("claude") or str(ctx.home / ".local/bin/claude")
+                subprocess.run(
+                    [claude_bin, "plugin", "enable", str(act.meta["plugin"])],
+                    capture_output=True, text=True, check=True, timeout=60,
+                    env={**os.environ, "HOME": str(ctx.home)},
+                )
+        except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, ValueError) as exc:
+            errors.append(f"ERROR {act.kind} {act.target}: {exc}")
+    return errors
+
+
+# --- Cross-OS Scheduler (LaunchAgent on macOS, systemd --user on Linux) ---
+
+def default_logs_dir(home: Path, platform: str) -> Path:
+    override = os.environ.get("FLEET_SYNC_LOG_DIR")
+    if override:
+        return Path(override).expanduser()
+    if platform == "darwin":
+        return home / "Library/Logs/fleet-sync"
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg_state).expanduser() if xdg_state else home / ".local/state"
+    return base / "fleet-sync"
+
+
+def plist_path(home: Path) -> Path:
+    override = os.environ.get("FLEET_SYNC_LAUNCH_AGENTS")
+    base = Path(override).expanduser() if override else home / "Library/LaunchAgents"
+    return base / f"{LABEL}.plist"
+
+
+def systemd_dir(home: Path) -> Path:
+    override = os.environ.get("FLEET_SYNC_SYSTEMD_DIR")
+    return Path(override).expanduser() if override else home / ".config/systemd/user"
+
+
+def _systemd_quote(arg: str) -> str:
+    escaped = arg.replace("%", "%%")
+    if any(ch.isspace() or ch in '"\\' for ch in escaped):
+        return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return escaped
+
+
+def _ensure_main_checkout_for_install() -> None:
+    if os.environ.get("FLEET_SYNC_NO_SERVICE"):
+        return
+    script_dir = Path(__file__).resolve().parent
+    common = subprocess.run(
+        ["git", "-C", str(script_dir), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    gitdir = subprocess.run(
+        ["git", "-C", str(script_dir), "rev-parse", "--absolute-git-dir"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if common and gitdir and gitdir != common:
+        raise RuntimeError(f"run install from the main config checkout, not a worktree: {script_dir}")
+
+
+def cmd_install(ctx: HostContext) -> int:
+    _ensure_main_checkout_for_install()
+    script = Path(__file__).resolve()
+    logs = default_logs_dir(ctx.home, ctx.platform)
+    logs.mkdir(parents=True, exist_ok=True)
+    extra_args: list[str] = ["--apply"]
+    if ctx.source_host:
+        extra_args.extend(["--source-host", ctx.source_host])
+
+    if ctx.platform == "darwin":
+        log = str(logs / "launchd.log")
+        plist = plist_path(ctx.home)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        path_env = f"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{ctx.home}/.local/bin"
+        doc = {
+            "Label": LABEL,
+            "ProgramArguments": ["/usr/bin/python3", "-I", str(script), *extra_args],
+            "EnvironmentVariables": {"PATH": path_env},
+            "StartInterval": INTERVAL_SECONDS,
+            "RunAtLoad": True,
+            "LowPriorityIO": True,
+            "Nice": 10,
+            "StandardOutPath": log,
+            "StandardErrorPath": log,
+        }
+        with plist.open("wb") as fh:
+            plistlib.dump(doc, fh)
+        if os.environ.get("FLEET_SYNC_NO_SERVICE"):
+            print(f"wrote {plist}")
+            return 0
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+        print(f"installed {LABEL}: syncs every {INTERVAL_SECONDS // 60} min, log {log}")
+        return 0
+
+    log = str(logs / "sync.log")
+    udir = systemd_dir(ctx.home)
+    udir.mkdir(parents=True, exist_ok=True)
+    path_env = f"{ctx.home}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    exec_start = " ".join(_systemd_quote(a) for a in ("/usr/bin/python3", "-I", str(script), *extra_args))
+    svc = udir / f"{SYSTEMD_UNIT}.service"
+    tmr = udir / f"{SYSTEMD_UNIT}.timer"
+    svc.write_text(
+        "[Unit]\n"
+        "Description=Declarative DevKit fleet sync\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "Nice=10\n"
+        "IOSchedulingClass=idle\n"
+        f"Environment={_systemd_quote('PATH=' + path_env)}\n"
+        f"ExecStart={exec_start}\n"
+        f"StandardOutput=append:{log.replace('%', '%%')}\n"
+        f"StandardError=append:{log.replace('%', '%%')}\n",
+        encoding="utf-8",
+    )
+    tmr.write_text(
+        "[Unit]\n"
+        "Description=Periodic DevKit fleet sync\n\n"
+        "[Timer]\n"
+        "OnBootSec=2m\n"
+        f"OnUnitActiveSec={INTERVAL_SECONDS}s\n"
+        f"Unit={SYSTEMD_UNIT}.service\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    if os.environ.get("FLEET_SYNC_NO_SERVICE"):
+        print(f"wrote {svc} {tmr}")
+        return 0
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", f"{SYSTEMD_UNIT}.timer"], check=True)
+    print(f"installed {SYSTEMD_UNIT}: syncs every {INTERVAL_SECONDS // 60} min, log {log}")
+    return 0
+
+
+def cmd_uninstall(ctx: HostContext) -> int:
+    if ctx.platform == "darwin":
+        if not os.environ.get("FLEET_SYNC_NO_SERVICE"):
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+        plist_path(ctx.home).unlink(missing_ok=True)
+        print(f"removed {LABEL}")
+        return 0
+    if not os.environ.get("FLEET_SYNC_NO_SERVICE"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{SYSTEMD_UNIT}.timer"], capture_output=True)
+    udir = systemd_dir(ctx.home)
+    for suf in ("service", "timer"):
+        (udir / f"{SYSTEMD_UNIT}.{suf}").unlink(missing_ok=True)
+    if not os.environ.get("FLEET_SYNC_NO_SERVICE"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    print(f"removed {SYSTEMD_UNIT}")
+    return 0
+
+
+def cmd_status(ctx: HostContext) -> int:
+    logs = default_logs_dir(ctx.home, ctx.platform)
+    if ctx.platform == "darwin":
+        loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
+        print(f"{'loaded' if loaded else 'not loaded'}: {LABEL}")
+        log = logs / "launchd.log"
+    else:
+        active = subprocess.run(["systemctl", "--user", "is-active", f"{SYSTEMD_UNIT}.timer"], capture_output=True).returncode == 0
+        print(f"{'loaded' if active else 'not loaded'}: {SYSTEMD_UNIT}")
+        log = logs / "sync.log"
+    if log.is_file():
+        print(f"last log lines ({datetime.fromtimestamp(log.stat().st_mtime):%F %T}):")
+        print("".join(log.read_text(encoding="utf-8").splitlines(keepends=True)[-6:]), end="")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="fleet-sync", description=__doc__)
+    parser.add_argument("action", nargs="?", choices=("sync", "install", "uninstall", "status"), default="sync")
+    parser.add_argument("--apply", action="store_true", help="Apply planned changes (default is dry-run)")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--local-manifest", type=Path, default=None)
+    parser.add_argument("--source-host", default=None)
+    parser.add_argument("--source-root", type=Path, default=None)
+    parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--platform", choices=("darwin", "linux"), default="darwin" if sys.platform == "darwin" else "linux")
+    parser.add_argument("--backup-dir", type=Path, default=None)
+    parser.add_argument("--no-config-pull", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="json_output")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    home = args.home.expanduser().resolve()
+    backup_dir = args.backup_dir.expanduser().resolve() if args.backup_dir else (home / "Metisary/Enviroment/backups")
+    cleanup_env = os.environ.get("FLEET_SYNC_CLEANUP_CHECK")
+    cleanup_check = Path(cleanup_env).expanduser() if cleanup_env else DEFAULT_CLEANUP_CHECK
+    ctx = HostContext(
+        home=home,
+        platform=args.platform,
+        manifest_path=args.manifest.expanduser().resolve(),
+        local_manifest_path=args.local_manifest.expanduser().resolve() if args.local_manifest else None,
+        source_host=args.source_host,
+        source_root=args.source_root.expanduser().resolve() if args.source_root else None,
+        backup_dir=backup_dir,
+        cleanup_check=cleanup_check,
+        apply=args.apply,
+        no_config_pull=args.no_config_pull,
+        json_output=args.json_output,
+    )
+    try:
+        if args.action == "install":
+            return cmd_install(ctx)
+        if args.action == "uninstall":
+            return cmd_uninstall(ctx)
+        if args.action == "status":
+            return cmd_status(ctx)
+
+        manifest = load_manifest(ctx.manifest_path, ctx.local_manifest_path, ctx.home)
+        active_skills, _ = active_and_absent_skills(manifest, ctx.platform)
+        source_catalog = fetch_source_catalog(ctx, manifest, active_skills)
+        actions, warnings = plan_sync(ctx, manifest, source_catalog)
+
+        if not ctx.apply:
+            if ctx.json_output:
+                print(json.dumps({
+                    "mode": "dry-run",
+                    "warnings": warnings,
+                    "actions": [{"kind": a.kind, "target": a.target, "detail": a.detail, "destructive": a.destructive} for a in actions],
+                }, indent=2))
+            else:
+                for w in warnings:
+                    print(w)
+                for a in actions:
+                    tag = "DRY-RUN[destructive]" if a.destructive else "DRY-RUN"
+                    print(f"{tag}\t{a.kind}\t{a.target}\t{a.detail}")
+            return 0
+
+        errors = execute_actions(ctx, manifest, actions)
+        if ctx.json_output:
+            print(json.dumps({
+                "mode": "apply",
+                "warnings": warnings,
+                "applied": [{"kind": a.kind, "target": a.target, "detail": a.detail} for a in actions],
+                "errors": errors,
+            }, indent=2))
+        else:
+            for w in warnings:
+                print(w)
+            if actions or errors:
+                for a in actions:
+                    print(f"APPLIED\t{a.kind}\t{a.target}\t{a.detail}")
+                for e in errors:
+                    print(e, file=sys.stderr)
+        return 1 if errors else 0
+    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, ValueError) as exc:
+        print(f"fleet-sync error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
