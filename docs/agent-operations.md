@@ -151,9 +151,11 @@ Spread every thread you start across the fleet by load, so the home host keeps h
 
 ### Autoreview
 
+- Autoreview is required before every commit and landing; no single provider is required (Claude stands in when Codex is unavailable). Verify findings before accepting them, record rejections, and if no provider is reachable, commit with the gap stated and review before landing.
 - Where Kodus is configured, run `kodus review --prompt-only`; for a task-backed change, also `kodus pr business-validation` with the task ID or URL ([Kodus AI Agents guide](https://docs.kodus.io/en/how_to_use/cli/ai_agents)).
 - Reference the task so Kody can check the PR against it ([Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation), [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning)).
-- If `kodus` is still at "Checking authentication" after two minutes, stop it, use another reviewer, and record the gap.
+- If `kodus` is still at "Checking authentication" after 15 seconds, stop it, use another reviewer, and record the gap.
+- When dispatching a read-only review subagent against a linked git worktree, export `git diff HEAD` (covering both staged and unstaged changes) plus non-secret untracked task files—excluding credentials, `.env`/key files, and redacting any secrets—to a unique per-review file under `/Users/ryanfoyle/Metisary/Enviroment/scratch/<tool>/<review-id>.diff` and pass that path; sandboxed subagents cannot follow a linked worktree's `.git` pointer outside the workspace.
 
 ## GitHub Actions quota fallback
 
