@@ -330,6 +330,25 @@ def test_merged_cleanup_and_safety() -> None:
         payload_main = json.loads(res_from_main.stdout)
         assert payload_main["branch"] == "feat/from-pr-json", payload_main
 
+        # 9. Cross-repo fork PR invoked from main: MUST NOT infer fork headRefName as a base-repo branch
+        pr_fork_main = write_pr_json(tmp / "fork-main.json", {
+            "number": 26,
+            "state": "MERGED",
+            "isCrossRepository": True,
+            "headRefName": "feat/from-pr-json",
+            "headRefOid": git(repo, "rev-parse", "main"),
+            "mergeStateStatus": "UNKNOWN",
+            "reviewThreads": {"nodes": []},
+            "commits": {"nodes": []},
+        })
+        res_fork_main = run(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo), "--repo", "Artic0din/demo",
+             "--pr-json", str(pr_fork_main), "--no-remote", "--apply", "--json"],
+            env=env,
+        )
+        assert res_fork_main.returncode == 0, res_fork_main.stdout + res_fork_main.stderr
+        assert run(["git", "show-ref", "--verify", "--quiet", "refs/heads/feat/from-pr-json"], cwd=repo).returncode == 0
+
 
 def test_select_branch_pr_skips_forks() -> None:
     import importlib.machinery, importlib.util

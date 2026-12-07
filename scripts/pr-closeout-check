@@ -131,6 +131,7 @@ def fetch_pr_state_gh(
               headRefOid
               mergeStateStatus
               isDraft
+              isCrossRepository
               reviewThreads(first:100) {
                 nodes { isResolved isOutdated }
               }
@@ -544,7 +545,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif repo_slug:
         pr_data, lookup_ok = fetch_pr_state_gh(repo_slug, args.pr, branch)
 
-    if pr_data is not None and not args.branch and pr_data.get("headRefName"):
+    if pr_data is not None and not args.branch and pr_data.get("headRefName") and not pr_data.get("isCrossRepository", False):
         branch = pr_data["headRefName"]
 
     blockers: List[str] = []
