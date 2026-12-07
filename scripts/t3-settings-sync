@@ -441,7 +441,7 @@ def restore_redacted_flags(synced: object, existing: object) -> object:
             if not (isinstance(v, bool) and k.endswith("Redacted")):
                 continue
             if k == "valueRedacted":
-                if out.get("sensitive") is True and out.get("value", "") == "":
+                if out.get("sensitive") is not False and out.get("value") in (None, ""):
                     out[k] = v
             else:
                 base = k[:-len("Redacted")]

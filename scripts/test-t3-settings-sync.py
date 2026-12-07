@@ -321,6 +321,7 @@ class ConvergenceTest(FleetTestCase):
 
     def test_provider_instance_home_paths_translate_across_hosts_without_churn(self):
         self.seed_in_sync()
+        max_home = str(self.fleet.home("max"))
         max_opencode = str(self.fleet.home("max") / ".t3/tools/opencode/node_modules/.bin/opencode")
         self.fleet.edit("max", "settings.json", T0 + 100, providerInstances={
             "airouter": {
@@ -328,15 +329,17 @@ class ConvergenceTest(FleetTestCase):
                 "config": {"binaryPath": max_opencode},
                 "environment": [{"name": "OPENCODE_CONFIG_CONTENT", "value": "{}"}],
             },
-            "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": "claude", "homePath": ""}},
+            "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": "claude", "homePath": max_home}},
         })
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(rc, 0, out)
         for host in sync.FLEET:
+            expected_home = str(self.fleet.home(host))
             expected_bin = str(self.fleet.home(host) / ".t3/tools/opencode/node_modules/.bin/opencode")
             doc = self.fleet.get(host, "settings.json")
             self.assertEqual(doc["providerInstances"]["airouter"]["config"]["binaryPath"], expected_bin)
             self.assertEqual(doc["providerInstances"]["claudeAgent"]["config"]["binaryPath"], "claude")
+            self.assertEqual(doc["providerInstances"]["claudeAgent"]["config"]["homePath"], expected_home)
         self.fleet.write_calls.clear()
         for local in sync.FLEET:
             rc, out = self.fleet.sync(local=local)
@@ -348,10 +351,14 @@ class ConvergenceTest(FleetTestCase):
         kodus_stored = {
             "kodus": {
                 "enabled": True,
+                "oauth": {"clientId": "cid", "clientSecret": "", "clientSecretRedacted": True},
                 "transport": {
                     "type": "http",
                     "url": "https://kodus.example/mcp",
-                    "headers": [{"name": "x-team-key", "value": "", "sensitive": True, "valueRedacted": True}],
+                    "headers": [
+                        {"name": "x-team-key", "value": "", "sensitive": True, "valueRedacted": True},
+                        {"name": "x-null-key", "value": None, "valueRedacted": True},
+                    ],
                 },
             }
         }
@@ -364,9 +371,13 @@ class ConvergenceTest(FleetTestCase):
         self.fleet.edit("max", "settings.json", T0 + 100, mcpServers=kodus_stored, providerInstances=airouter_stored)
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(rc, 0, out)
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["oauth"]["clientSecretRedacted"])
         self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1]["valueRedacted"])
         self.assertTrue(self.fleet.get("max", "settings.json")["providerInstances"]["airouter"]["environment"][0]["valueRedacted"])
+        self.assertNotIn("clientSecretRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["oauth"])
         self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1])
         self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["providerInstances"]["airouter"]["environment"][0])
 
         kodus_plus = {
@@ -376,7 +387,9 @@ class ConvergenceTest(FleetTestCase):
         self.fleet.edit("rex", "settings.json", T0 + 200, mcpServers=kodus_plus)
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(rc, 0, out)
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["oauth"]["clientSecretRedacted"])
         self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1]["valueRedacted"])
         self.assertIn("sosumi", self.fleet.get("max", "settings.json")["mcpServers"])
         self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
 
