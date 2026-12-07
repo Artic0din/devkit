@@ -418,6 +418,53 @@ class ConvergenceTest(FleetTestCase):
         restored = sync.restore_redacted_flags(stripped, existing)
         self.assertEqual(restored, existing)
 
+    def test_removing_first_duplicate_header_keeps_surviving_headers_secret_flag(self):
+        existing = {
+            "srv": {
+                "headers": [
+                    {"name": "x-token", "value": "plain"},
+                    {"name": "x-token", "value": "", "sensitive": True, "valueRedacted": True},
+                ]
+            }
+        }
+        synced = {
+            "srv": {
+                "headers": [
+                    {"name": "x-token", "value": "", "sensitive": True},
+                ]
+            }
+        }
+        restored = sync.restore_redacted_flags(synced, existing)
+        self.assertEqual(
+            restored["srv"]["headers"],
+            [{"name": "x-token", "value": "", "sensitive": True, "valueRedacted": True}],
+        )
+
+    def test_legacy_shared_provider_path_from_later_fleet_host_migrates_to_portable_home(self):
+        ace_opencode = str(self.fleet.home("ace") / ".t3/tools/opencode/node_modules/.bin/opencode")
+        legacy_providers = {
+            "airouter": {
+                "driver": "opencode",
+                "config": {"binaryPath": ace_opencode},
+                "environment": [{"name": "AIROUTER_API_KEY", "value": "", "sensitive": True, "valueRedacted": True}],
+            }
+        }
+        legacy_hash = sync.digest(legacy_providers)
+        for host in sync.FLEET:
+            self.fleet.put(host, "settings.json", {"providerInstances": legacy_providers}, T0)
+            self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+            self.fleet.put(host, "fleet-sync-state.json", {
+                "settings.json": {"providerInstances": {"hash": legacy_hash, "v": 1, "at": float(T0)}},
+                "client-settings.json": {"fontSizeCode": {"hash": sync.digest(13), "v": 1, "at": float(T0)}},
+            }, T0)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        for host in sync.FLEET:
+            expected = str(self.fleet.home(host) / ".t3/tools/opencode/node_modules/.bin/opencode")
+            doc = self.fleet.get(host, "settings.json")
+            self.assertEqual(doc["providerInstances"]["airouter"]["config"]["binaryPath"], expected)
+            self.assertTrue(doc["providerInstances"]["airouter"]["environment"][0]["valueRedacted"])
+
     def test_upgrade_from_pre_normalization_state_hashes_does_not_overwrite_newer_peer_edit(self):
         kodus_old = {
             "kodus": {

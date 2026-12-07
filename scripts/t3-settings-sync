@@ -419,6 +419,16 @@ def expand_home_paths(value: object, home: str) -> object:
     return value
 
 
+def has_portable_home_path(value: object) -> bool:
+    if isinstance(value, str):
+        return value == "~" or value.startswith("~/")
+    if isinstance(value, list):
+        return any(has_portable_home_path(item) for item in value)
+    if isinstance(value, dict):
+        return any(has_portable_home_path(v) for v in value.values())
+    return False
+
+
 def strip_redacted_flags(value: object) -> object:
     if isinstance(value, list):
         return [strip_redacted_flags(item) for item in value]
@@ -450,24 +460,34 @@ def restore_redacted_flags(synced: object, existing: object) -> object:
         return out
     if isinstance(synced, list):
         old_list = existing if isinstance(existing, list) else []
-        old_by_name: dict[str, list[dict]] = {}
-        for item in old_list:
+        used: set[int] = set()
+        matched: list[object | None] = [None] * len(synced)
+        old_by_exact: dict[str, list[int]] = {}
+        for idx, old_item in enumerate(old_list):
+            old_by_exact.setdefault(digest(strip_redacted_flags(old_item)), []).append(idx)
+        for s_idx, item in enumerate(synced):
+            for o_idx in old_by_exact.get(digest(item), ()):
+                if o_idx not in used:
+                    used.add(o_idx)
+                    matched[s_idx] = old_list[o_idx]
+                    break
+        old_by_name: dict[str, list[int]] = {}
+        for idx, old_item in enumerate(old_list):
+            if idx not in used and isinstance(old_item, dict) and isinstance(old_item.get("name"), str):
+                old_by_name.setdefault(old_item["name"], []).append(idx)
+        for s_idx, item in enumerate(synced):
+            if matched[s_idx] is not None:
+                continue
             if isinstance(item, dict) and isinstance(item.get("name"), str):
-                old_by_name.setdefault(item["name"], []).append(item)
-        seen_names: dict[str, int] = {}
-        out_list = []
-        for idx, item in enumerate(synced):
-            if isinstance(item, dict) and isinstance(item.get("name"), str):
-                name = item["name"]
-                occ = seen_names.get(name, 0)
-                seen_names[name] = occ + 1
-                matches = old_by_name.get(name, ())
-                old_item = matches[occ] if occ < len(matches) else None
-                out_list.append(restore_redacted_flags(item, old_item))
-            else:
-                old_item = old_list[idx] if idx < len(old_list) else None
-                out_list.append(restore_redacted_flags(item, old_item))
-        return out_list
+                for o_idx in old_by_name.get(item["name"], ()):
+                    if o_idx not in used:
+                        used.add(o_idx)
+                        matched[s_idx] = old_list[o_idx]
+                        break
+            elif s_idx < len(old_list) and s_idx not in used:
+                used.add(s_idx)
+                matched[s_idx] = old_list[s_idx]
+        return [restore_redacted_flags(item, old_item) for item, old_item in zip(synced, matched)]
     return synced
 
 
@@ -647,7 +667,11 @@ def rank(host: Host, file: str, key: str, top: str | None, made: dict) -> tuple:
     """
     entry = host.entry(file, key)
     if host.holds(file, key):
-        return (1, -made[entry["hash"]], fleet_rank(host.name))
+        prefer_portable = (
+            key in HOME_PATH_KEYS.get(file, frozenset())
+            and not has_portable_home_path(host.value(file, key))
+        )
+        return (1, -made[entry["hash"]], prefer_portable, fleet_rank(host.name))
     if host.demoted(file, key):
         return (3, host.value(file, key) is MISSING, fleet_rank(host.name))
     current = entry["hash"] == top or host.edited_at(file) > made.get(top, float("-inf"))
@@ -703,8 +727,13 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
         value = winner.value(file, key)
         synced = digest(value)
         if winner.holds(file, key):  # Hosts holding this value may have saved it apart: keep the latest
-            version = max(h.entry(file, key)["v"] for h in parts if h.holds(file, key) and digest(h.value(file, key)) == synced)
-            at = max(h.at(file, key) for h in parts if h.holds(file, key) and digest(h.value(file, key)) == synced)
+            winner_hash = winner.entry(file, key)["hash"]
+            holders = [
+                h for h in parts
+                if h.holds(file, key) and (digest(h.value(file, key)) == synced or h.entry(file, key)["hash"] == winner_hash)
+            ]
+            version = max(h.entry(file, key)["v"] for h in holders)
+            at = max(h.at(file, key) for h in holders)
         else:
             version, at = max(h.entry(file, key)["v"] for h in parts) + 1, winner.edited_at(file)
         for host in parts:
