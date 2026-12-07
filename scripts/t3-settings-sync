@@ -194,10 +194,11 @@ def file_state(state, name):
 def read_host():
     """Files and state as one snapshot, plus this Mac's clock when the call started and as it returns."""
     start = time.time()
+    platform = os.environ.get("T3_SETTINGS_SYNC_PLATFORM", sys.platform)
     with host_lock():
         files = {}
         for name in FILES:
-            if name == "client-settings.json" and sys.platform != "darwin":
+            if name == "client-settings.json" and platform != "darwin":
                 files[name] = {"text": None, "rawHash": "missing", "mtime": start}
                 continue
             path = path_of(name)
@@ -209,7 +210,7 @@ def read_host():
         "state": state,
         "projects": project_rows(),
         "runtime": read_runtime(),
-        "platform": sys.platform,
+        "platform": platform,
         "start": start,
     }
     result["now"] = time.time()

@@ -156,13 +156,13 @@ class Fleet:
             src = src.replace("\nprint(json.dumps(", f"\n{self.inject[host, kind]}\nprint(json.dumps(", 1)
         home = self.home(host)
         home.mkdir(parents=True, exist_ok=True)
-        env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": os.environ.get("PATH", "")}
-        proc = subprocess.run([sys.executable, "-I", "-"], input=src, env=env, capture_output=True, text=True)
-        if kind == "read" and proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
-            data["platform"] = self.platforms.get(host, "darwin")
-            proc = subprocess.CompletedProcess(proc.args, proc.returncode, json.dumps(data) + "\n", proc.stderr)
-        return proc
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "PATH": os.environ.get("PATH", ""),
+            "T3_SETTINGS_SYNC_PLATFORM": self.platforms.get(host, "darwin"),
+        }
+        return subprocess.run([sys.executable, "-I", "-"], input=src, env=env, capture_output=True, text=True)
 
     def sync(self, local: str = "rex", apply: bool = True, peers=None) -> tuple[int, str]:
         peers = peers or [h for h in sync.FLEET if h != local]
