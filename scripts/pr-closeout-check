@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Verify (and optionally apply safe) post-merge PR closeout.
+
+Reuses scripts/agent-sweep's worktree safety checks so dirty worktrees,
+unmerged local commits, locked worktrees, secret ignored files, and paths
+outside the canonical scratch root are never deleted.
+
+Exit codes:
+  0  Closeout verified clean (or third-party PR ready with no blockers).
+  1  Closeout incomplete (open own-repo PR, unresolved threads, BEHIND/DIRTY,
+     failing checks, or leftover branch/worktree/scratch).
+  2  Invalid input or safety refusal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+DEFAULT_OWN_OWNERS = {"artic0din", "metisary"}
+_SWEEP_MOD = None
+
+
+def load_agent_sweep():
+    global _SWEEP_MOD
+    if _SWEEP_MOD is not None:
+        return _SWEEP_MOD
+    sweep_path = Path(__file__).resolve().with_name("agent-sweep")
+    loader = importlib.machinery.SourceFileLoader("agent_sweep_mod", str(sweep_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    _SWEEP_MOD = mod
+    return mod
+
+
+def canonical_scratch_root() -> Path:
+    env_root = os.environ.get("CANONICAL_SCRATCH_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    return (Path.home() / "Metisary" / "Enviroment" / "scratch").resolve()
+
+
+def parse_own_owners(raw: Optional[str]) -> Set[str]:
+    source = raw if raw is not None else os.environ.get("PR_CLOSEOUT_OWN_OWNERS", "")
+    if not source.strip():
+        return set(DEFAULT_OWN_OWNERS)
+    return {part.strip().lower() for part in source.split(",") if part.strip()}
+
+
+def parse_github_repo(remote_url: str) -> Optional[str]:
+    text = remote_url.strip()
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", text)
+    return m.group(1) if m else None
+
+
+def is_own_repo(repo_slug: str, own_owners: Set[str]) -> bool:
+    if "/" not in repo_slug:
+        return False
+    owner = repo_slug.split("/", 1)[0].strip().lower()
+    return owner in own_owners
+
+
+def run_cmd(args: List[str], cwd: Optional[Path] = None, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def git_root(cwd: Path) -> Optional[Path]:
+    res = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=cwd)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    return Path(res.stdout.strip()).resolve()
+
+
+def current_branch(repo: Path) -> Optional[str]:
+    res = run_cmd(["git", "branch", "--show-current"], cwd=repo)
+    if res.returncode != 0:
+        return None
+    branch = res.stdout.strip()
+    return branch or None
+
+
+def infer_repo_slug(repo: Path) -> Optional[str]:
+    res = run_cmd(["git", "remote", "get-url", "origin"], cwd=repo)
+    if res.returncode != 0:
+        return None
+    return parse_github_repo(res.stdout)
+
+
+def select_branch_pr(nodes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Prefer an OPEN PR over recently-updated MERGED/CLOSED PRs on the same branch name."""
+    if not nodes:
+        return None
+    for node in nodes:
+        if str(node.get("state") or "").upper() == "OPEN":
+            return node
+    return nodes[0]
+
+
+def fetch_pr_state_gh(
+    repo_slug: str, pr_number: Optional[int], branch: Optional[str]
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return (pr_data, lookup_ok). lookup_ok is False when gh fails or is rate-limited."""
+    owner, name = repo_slug.split("/", 1)
+    if pr_number is not None:
+        query = """
+        query($owner:String!,$name:String!,$number:Int!) {
+          repository(owner:$owner,name:$name) {
+            pullRequest(number:$number) {
+              number
+              url
+              state
+              headRefName
+              headRefOid
+              mergeStateStatus
+              isDraft
+              reviewThreads(first:100) {
+                nodes { isResolved isOutdated }
+              }
+              commits(last:1) {
+                nodes {
+                  commit {
+                    statusCheckRollup {
+                      contexts(first:100) {
+                        nodes {
+                          __typename
+                          ... on CheckRun { name status conclusion }
+                          ... on StatusContext { context state }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        cmd = [
+            "gh", "api", "graphql",
+            "-f", f"query={query}",
+            "-f", f"owner={owner}",
+            "-f", f"name={name}",
+            "-F", f"number={pr_number}",
+        ]
+        try:
+            res = run_cmd(cmd)
+        except (OSError, subprocess.TimeoutExpired):
+            return None, False
+        if res.returncode != 0:
+            return None, False
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            return None, False
+        return data.get("data", {}).get("repository", {}).get("pullRequest"), True
+
+    if not branch:
+        return None, True
+
+    query = """
+    query($owner:String!,$name:String!,$branch:String!) {
+      repository(owner:$owner,name:$name) {
+        pullRequests(headRefName:$branch, first:10, orderBy:{field:UPDATED_AT, direction:DESC}) {
+          nodes {
+            number
+            url
+            state
+            headRefName
+            headRefOid
+            mergeStateStatus
+            isDraft
+            reviewThreads(first:100) {
+              nodes { isResolved isOutdated }
+            }
+            commits(last:1) {
+              nodes {
+                commit {
+                  statusCheckRollup {
+                    contexts(first:100) {
+                      nodes {
+                        __typename
+                        ... on CheckRun { name status conclusion }
+                        ... on StatusContext { context state }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    cmd = [
+        "gh", "api", "graphql",
+        "-f", f"query={query}",
+        "-f", f"owner={owner}",
+        "-f", f"name={name}",
+        "-f", f"branch={branch}",
+    ]
+    try:
+        res = run_cmd(cmd)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, False
+    if res.returncode != 0:
+        return None, False
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return None, False
+    nodes = data.get("data", {}).get("repository", {}).get("pullRequests", {}).get("nodes") or []
+    return select_branch_pr(nodes), True
+
+
+def summarize_checks(pr: Dict[str, Any]) -> Tuple[int, int]:
+    failed = 0
+    pending = 0
+    commits = pr.get("commits", {}).get("nodes") or []
+    if commits:
+        rollup = (commits[0].get("commit") or {}).get("statusCheckRollup") or {}
+        contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    else:
+        contexts = pr.get("statusCheckRollup") or []
+    for ctx in contexts:
+        typename = ctx.get("__typename", "")
+        if typename == "CheckRun" or "conclusion" in ctx or "status" in ctx:
+            status = str(ctx.get("status") or "").upper()
+            conclusion = str(ctx.get("conclusion") or "").upper()
+            if status and status != "COMPLETED":
+                pending += 1
+            elif conclusion in {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
+                failed += 1
+        elif typename == "StatusContext" or "state" in ctx:
+            state = str(ctx.get("state") or "").upper()
+            if state in {"PENDING", "EXPECTED"}:
+                pending += 1
+            elif state in {"FAILURE", "ERROR"}:
+                failed += 1
+    return failed, pending
+
+
+def count_unresolved_threads(pr: Dict[str, Any]) -> int:
+    threads = pr.get("reviewThreads")
+    if isinstance(threads, dict):
+        nodes = threads.get("nodes") or []
+    elif isinstance(threads, list):
+        nodes = threads
+    else:
+        return 0
+    return sum(1 for t in nodes if not t.get("isResolved", False))
+
+
+def validate_scratch_path(path: Path, scratch_root: Path) -> Tuple[bool, str]:
+    resolved = path.expanduser().resolve()
+    try:
+        rel = resolved.relative_to(scratch_root)
+    except ValueError:
+        return False, f"scratch path {resolved} is outside canonical scratch root {scratch_root}"
+    if len(rel.parts) < 2:
+        return False, f"scratch path {resolved} must be a task entry inside <scratch>/<tool>/, not the root or tool directory"
+    return True, ""
+
+
+def evaluate_pr_gate(pr: Dict[str, Any], own_repo: bool, quota_fallback: bool = False) -> Tuple[List[str], List[str]]:
+    """Return (blockers, notes) for the PR state."""
+    blockers: List[str] = []
+    notes: List[str] = []
+    state = str(pr.get("state") or "").upper()
+    number = pr.get("number", "?")
+    unresolved = count_unresolved_threads(pr)
+    merge_state = str(pr.get("mergeStateStatus") or "").upper()
+    failed_checks, pending_checks = summarize_checks(pr)
+
+    if state == "MERGED":
+        notes.append(f"PR #{number} is MERGED")
+        return blockers, notes
+
+    if state == "CLOSED":
+        notes.append(f"PR #{number} is CLOSED")
+        return blockers, notes
+
+    if pr.get("isDraft"):
+        blockers.append(f"PR #{number} is a draft; mark ready for review before merging")
+    if unresolved > 0:
+        blockers.append(
+            f"PR #{number} has {unresolved} unresolved review thread(s); "
+            "address real in-scope defects, decline speculative/out-of-scope items with a written reason "
+            "(opening a follow-up issue automatically for real defects), and resolve every thread"
+        )
+    if merge_state in {"BEHIND", "DIRTY"}:
+        blockers.append(f"PR #{number} mergeStateStatus is {merge_state}; update/rebase and re-verify CI")
+    elif merge_state in {"BLOCKED", "UNSTABLE"} and not quota_fallback:
+        blockers.append(f"PR #{number} mergeStateStatus is {merge_state}; resolve merge gate before merging")
+    if failed_checks > 0 and not quota_fallback:
+        blockers.append(f"PR #{number} has {failed_checks} failing check(s)")
+    if pending_checks > 0 and not quota_fallback:
+        blockers.append(f"PR #{number} has {pending_checks} pending check(s); wait via babysit-pr")
+
+    if own_repo:
+        if not blockers:
+            blockers.append(f"own-repo PR #{number} is OPEN and ready; squash-merge and run closeout before reporting done")
+        else:
+            blockers.append(f"own-repo PR #{number} is still OPEN; finish babysit-pr and squash-merge")
+    else:
+        if not blockers:
+            notes.append(f"third-party PR #{number} is ready (auto-merge skipped by rule)")
+
+    return blockers, notes
+
+
+def check_and_clean_local(
+    repo: Optional[Path],
+    branch: Optional[str],
+    pr: Optional[Dict[str, Any]],
+    worktree: Optional[Path],
+    scratch_paths: List[Path],
+    apply: bool,
+    check_remote: bool,
+    cwd: Path,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Return (blockers, actions_taken, notes)."""
+    blockers: List[str] = []
+    actions: List[str] = []
+    notes: List[str] = []
+    sweep = load_agent_sweep()
+    pr_state = str((pr or {}).get("state") or "").upper()
+    pr_head_oid = str((pr or {}).get("headRefOid") or "")
+
+    # Validate every scratch path up front so safety refusals always return exit 2.
+    scratch_root = canonical_scratch_root()
+    resolved_scratches: List[Path] = []
+    for raw_scratch in scratch_paths:
+        ok, err = validate_scratch_path(raw_scratch, scratch_root)
+        if not ok:
+            raise ValueError(err)
+        resolved_scratches.append(raw_scratch.expanduser().resolve())
+
+    # Never delete scratch, worktrees, or branches unless the PR is confirmed MERGED or CLOSED.
+    if pr is None or pr_state not in {"MERGED", "CLOSED"}:
+        if apply and pr is None:
+            blockers.append("cannot apply cleanup without a verified MERGED or CLOSED PR state")
+        return blockers, actions, notes
+
+    default_r = sweep.default_ref(repo) if repo is not None else None
+
+    def oid_is_merged(oid: str) -> bool:
+        if not oid:
+            return False
+        if pr_state == "MERGED" and bool(pr_head_oid) and oid == pr_head_oid:
+            return True
+        if repo is not None and default_r:
+            return run_cmd(["git", "merge-base", "--is-ancestor", oid, default_r], cwd=repo).returncode == 0
+        return False
+
+    # Pre-check whether local branch or worktree has unmerged follow-up commits beyond the merged PR.
+    has_unmerged_followup = False
+    if branch and repo is not None and branch not in {"main", "master"}:
+        ref = f"refs/heads/{branch}"
+        if run_cmd(["git", "show-ref", "--verify", "--quiet", ref], cwd=repo).returncode == 0:
+            tip = run_cmd(["git", "rev-parse", ref], cwd=repo).stdout.strip()
+            if not oid_is_merged(tip):
+                has_unmerged_followup = True
+    if worktree is not None and worktree.expanduser().resolve().exists():
+        wt_head = run_cmd(["git", "-C", str(worktree.expanduser().resolve()), "rev-parse", "HEAD"]).stdout.strip()
+        if wt_head and not oid_is_merged(wt_head):
+            has_unmerged_followup = True
+
+    # 1. Task scratch paths (only after PR is MERGED or CLOSED and no unmerged follow-up commits exist)
+    for resolved in resolved_scratches:
+        if resolved.exists() or resolved.is_symlink():
+            if apply and not has_unmerged_followup:
+                if resolved.is_dir() and not resolved.is_symlink():
+                    shutil.rmtree(resolved)
+                else:
+                    resolved.unlink()
+                actions.append(f"deleted task scratch {resolved}")
+            elif has_unmerged_followup:
+                blockers.append(f"refusing to delete task scratch {resolved}: branch/worktree has unmerged commits")
+            else:
+                blockers.append(f"leftover task scratch exists: {resolved}")
+
+    # 2. Task worktree
+    if worktree is not None and repo is not None:
+        wt_resolved = worktree.expanduser().resolve()
+        if wt_resolved.exists():
+            wt_list = sweep.worktrees(repo)
+            wt_entry = next(
+                (w for w in wt_list if "worktree" in w and Path(w["worktree"]).resolve() == wt_resolved),
+                None,
+            )
+            if wt_entry is not None:
+                if wt_entry.get("locked"):
+                    notes.append(f"worktree {wt_resolved} is locked; skipped")
+                else:
+                    wt_head = run_cmd(["git", "-C", str(wt_resolved), "rev-parse", "HEAD"]).stdout.strip()
+                    state = sweep.worktree_state(wt_resolved)
+                    if state is None:
+                        blockers.append(f"could not inspect worktree state for {wt_resolved}")
+                    else:
+                        dirty, blocker_reason = state
+                        if dirty or blocker_reason:
+                            detail = blocker_reason or "uncommitted changes"
+                            blockers.append(f"worktree {wt_resolved} is NOT clean ({detail}); refusing deletion")
+                        elif not oid_is_merged(wt_head):
+                            blockers.append(
+                                f"worktree {wt_resolved} HEAD ({wt_head[:8]}) is not merged into PR/default; refusing deletion"
+                            )
+                        elif wt_resolved == cwd.resolve() or str(cwd.resolve()).startswith(str(wt_resolved) + os.sep):
+                            notes.append(
+                                f"worktree {wt_resolved} is the active session cwd; "
+                                "settle via t3_thread_organize or run scripts/agent-sweep --apply after exit"
+                            )
+                        elif apply:
+                            res = run_cmd(["git", "worktree", "remove", str(wt_resolved)], cwd=repo)
+                            if res.returncode == 0:
+                                actions.append(f"removed task worktree {wt_resolved}")
+                            else:
+                                blockers.append(f"failed to remove worktree {wt_resolved}: {res.stderr.strip()}")
+                        else:
+                            blockers.append(f"leftover clean task worktree exists: {wt_resolved}")
+
+    # 3. Local branch
+    if branch and repo is not None and branch not in {"main", "master"}:
+        ref = f"refs/heads/{branch}"
+        has_local = run_cmd(["git", "show-ref", "--verify", "--quiet", ref], cwd=repo).returncode == 0
+        if has_local:
+            tip = run_cmd(["git", "rev-parse", ref], cwd=repo).stdout.strip()
+            default_r = sweep.default_ref(repo)
+            is_ancestor = bool(default_r) and run_cmd(
+                ["git", "merge-base", "--is-ancestor", ref, default_r], cwd=repo
+            ).returncode == 0
+            matches_merged_pr = (pr_state == "MERGED" and bool(pr_head_oid) and tip == pr_head_oid)
+            checked_out = current_branch(repo) == branch
+            if checked_out:
+                notes.append(f"local branch {branch} is currently checked out in {repo}; switch to main before deleting")
+                blockers.append(f"local branch {branch} still exists (currently checked out)")
+            elif not (is_ancestor or matches_merged_pr):
+                blockers.append(f"local branch {branch} has unmerged commits (tip {tip[:8]}); refusing deletion")
+            elif apply:
+                flag = "-d" if is_ancestor else "-D"
+                res = run_cmd(["git", "branch", flag, branch], cwd=repo)
+                if res.returncode == 0:
+                    actions.append(f"deleted local branch {branch}")
+                else:
+                    blockers.append(f"failed to delete local branch {branch}: {res.stderr.strip()}")
+            else:
+                blockers.append(f"leftover merged local branch exists: {branch}")
+
+    # 4. Remote branch
+    if check_remote and branch and repo is not None and branch not in {"main", "master"}:
+        ls_res = run_cmd(["git", "ls-remote", "--heads", "origin", branch], cwd=repo)
+        if ls_res.returncode == 0 and ls_res.stdout.strip():
+            remote_tip = ls_res.stdout.strip().split()[0]
+            if apply and pr_state == "MERGED" and bool(pr_head_oid) and remote_tip == pr_head_oid:
+                del_res = run_cmd(["git", "push", "origin", "--delete", branch], cwd=repo)
+                if del_res.returncode == 0:
+                    actions.append(f"deleted remote branch origin/{branch}")
+                else:
+                    blockers.append(f"failed to delete remote branch origin/{branch}: {del_res.stderr.strip()}")
+            else:
+                blockers.append(f"leftover remote branch exists: origin/{branch}")
+
+    return blockers, actions, notes
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Verify (or apply safe) PR closeout.")
+    p.add_argument("--cwd", default=".", help="Working directory inside the git repo")
+    p.add_argument("--repo", help="GitHub repo slug owner/name (inferred from origin if omitted)")
+    p.add_argument("--pr", type=int, help="Pull request number (inferred from branch if omitted)")
+    p.add_argument("--branch", help="Task branch name (inferred from cwd if omitted)")
+    p.add_argument("--worktree", help="Task worktree path to verify/remove")
+    p.add_argument("--scratch", action="append", default=[], help="Task scratch path inside canonical scratch root")
+    p.add_argument("--own-owners", help="Comma-separated GitHub owners treated as own repos")
+    p.add_argument("--pr-json", help="Path to JSON file with PR state (offline/testing)")
+    p.add_argument("--quota-fallback", action="store_true", help="Treat hosted CI failures/pending as covered by local quota fallback")
+    p.add_argument("--no-remote", action="store_true", help="Skip remote branch check via git ls-remote")
+    p.add_argument("--apply", action="store_true", help="Safely remove verified merged leftovers")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cwd = Path(args.cwd).expanduser().resolve()
+    repo = git_root(cwd)
+    branch = args.branch or (current_branch(repo) if repo else None)
+    repo_slug = args.repo or (infer_repo_slug(repo) if repo else None)
+    own_owners = parse_own_owners(args.own_owners)
+
+    pr_data: Optional[Dict[str, Any]] = None
+    lookup_ok = True
+    if args.pr_json:
+        try:
+            pr_data = json.loads(Path(args.pr_json).read_text())
+        except (OSError, ValueError) as exc:
+            print(f"error reading --pr-json: {exc}", file=sys.stderr)
+            return 2
+    elif repo_slug:
+        pr_data, lookup_ok = fetch_pr_state_gh(repo_slug, args.pr, branch)
+
+    if pr_data is not None and not branch:
+        branch = pr_data.get("headRefName")
+
+    blockers: List[str] = []
+    actions: List[str] = []
+    notes: List[str] = []
+    own = is_own_repo(repo_slug or "", own_owners)
+
+    if pr_data is not None:
+        pr_blockers, pr_notes = evaluate_pr_gate(pr_data, own_repo=own, quota_fallback=args.quota_fallback)
+        blockers.extend(pr_blockers)
+        notes.extend(pr_notes)
+    elif not lookup_ok:
+        blockers.append("failed to query PR state from GitHub (gh unavailable or rate-limited)")
+    else:
+        notes.append("no PR found for target; skipping destructive cleanup")
+
+    try:
+        local_blockers, local_actions, local_notes = check_and_clean_local(
+            repo=repo,
+            branch=branch,
+            pr=pr_data,
+            worktree=Path(args.worktree) if args.worktree else None,
+            scratch_paths=[Path(s) for s in args.scratch],
+            apply=args.apply,
+            check_remote=not args.no_remote,
+            cwd=cwd,
+        )
+    except ValueError as exc:
+        print(f"safety refusal: {exc}", file=sys.stderr)
+        return 2
+
+    blockers.extend(local_blockers)
+    actions.extend(local_actions)
+    notes.extend(local_notes)
+
+    payload = {
+        "ok": len(blockers) == 0,
+        "repo": repo_slug,
+        "ownRepo": own,
+        "branch": branch,
+        "prNumber": (pr_data or {}).get("number"),
+        "prState": (pr_data or {}).get("state"),
+        "blockers": blockers,
+        "actions": actions,
+        "notes": notes,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for a in actions:
+            print(f"CLEANED: {a}")
+        for n in notes:
+            print(f"NOTE: {n}")
+        for b in blockers:
+            print(f"BLOCKER: {b}", file=sys.stderr)
+        if not blockers:
+            print("OK: PR closeout verified clean")
+    return 0 if not blockers else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

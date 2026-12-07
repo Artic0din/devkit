@@ -34,11 +34,12 @@ AGENTS.md carries the short rules; this doc is the detail behind them.
 
 ## Receiving review
 
-Every review finding, from a person, a bot or autoreview, gets a verdict before any code changes: wrong, out of scope, or in scope.
-A finding is **in scope** only when this PR introduced or changed the behaviour it describes, or exposed it on a new path. Code the diff only moved, renamed or reformatted keeps its old behaviour, so its findings stay out of scope.
+Every review finding, from a person, a bot or autoreview, gets a verdict before any code changes: wrong, out of scope, low-value niche edge case, or in scope.
+A finding is **in scope** only when this PR introduced or changed the behaviour it describes, or exposed it on a new path, and it represents a real bug or risk in the intended flow. Code the diff only moved, renamed or reformatted keeps its old behaviour, so its findings stay out of scope.
 
 - Wrong: leave the code as it is and reply with the evidence that disproves it.
-- Out of scope: leave the code as it is. Reply with the evidence, such as `base=$(git merge-base "$remote/$pr_base" HEAD) && git show "$base:$file"` (with `$remote/$pr_base` set to the PR's fetched base branch) or `git blame`, showing the same behaviour before this branch. When the finding is a real defect, file a GitHub issue and link it in the reply. A vulnerability goes through the repository's private security reporting instead, or to Ryan privately when the repository has none; the public reply says only that it was reported privately, once that report has gone through.
+- Out of scope: leave the code as it is. Reply with the evidence, such as `base=$(git merge-base "$remote/$pr_base" HEAD) && git show "$base:$file"` (with `$remote/$pr_base` set to the PR's fetched base branch) or `git blame`, showing the same behaviour before this branch. When the finding is a real defect, automatically open a follow-up GitHub issue without asking Ryan and link it in the reply. A vulnerability goes through the repository's private security reporting instead, or to Ryan privately when the repository has none; the public reply says only that it was reported privately, once that report has gone through.
+- Low-value niche or speculative edge case: leave the code as it is so review loops do not bloat the PR or stall merge. Reply with a short written reason explaining why the edge case is speculative or out of proportion to the PR's goal, react thumbs-down when noisy, automatically open a follow-up GitHub issue without asking Ryan if it is a real defect worth tracking later and link it in the reply, and resolve the thread.
 - In scope: fix that finding alone with the smallest change that resolves it. A bug fix starts with the failing test.
 - Reply once per finding. A rebuttal to that reply goes on the hand-off list instead of a second reply. Deliver the hand-off list to Ryan at the round cap or at handback, whichever comes first.
 - Resolve each thread once its reply or fix has posted, whatever the verdict. In third-party repos, leave maintainers' threads for them to resolve. Resolve with the thread's own `PRRT_` ID from GraphQL `pullRequest.reviewThreads`, not a comment ID:
@@ -111,13 +112,19 @@ The [quota fallback](agent-operations.md#github-actions-quota-fallback) covers l
 - After regenerating lockfiles/requirements, verify the diff contains only the intended manifest + generated files.
 - Run tests for everything that consumes the bumped package, not just the build.
 
-## Merging
+## Merging and closeout
 
-- Native GitHub squash merge is the normal merge path after required CI passes and every review thread is resolved.
+- Own-repo changes are hands-off from code to merge and cleanup: once local checks and autoreview pass on an own-repo feature branch, automatically commit, push, and open the PR without asking Ryan whether to push or create it, immediately run `babysit-pr`, address and resolve every reviewer and bot comment (within the 3-round cap), and squash-merge automatically via GitHub's native squash merge once required CI (or verified [quota fallback](agent-operations.md#github-actions-quota-fallback)) is green, every review thread is resolved, and the branch is not `BEHIND` or `DIRTY`.
+- Never auto-push or auto-merge upstream/third-party repositories or tasks the user explicitly marked local-only / review-only / do-not-merge; report those as ready once the gate is green.
+- Agents never bypass branch protection.
 - When GitHub refuses jobs because of Actions billing, spending limits or exhausted minutes, automatically run equivalent validation under the [quota fallback](agent-operations.md#github-actions-quota-fallback).
   Do not ask Ryan to fix billing or approve local checks; use the recorded local evidence for already-authorized delivery where repository protections permit, without calling hosted checks green or bypassing protections.
-- Agents never invoke a direct merge or bypass protection.
-  An explicit user request may authorize a specific manual merge.
+- Immediately after merge (before reporting done), complete full closeout and verify with `scripts/pr-closeout-check`:
+  1. Unwatch the PR if a watch is still active.
+  2. Delete the remote and local task branch.
+  3. Remove the task worktree (when T3 Code owns the active worktree and removing it in-place would break the live session's cwd, settle via `t3_thread_organize` or let `scripts/agent-sweep --apply` clean it once idle).
+  4. Delete any task scratch folder under `~/Metisary/Enviroment/scratch/<tool>/`.
+  5. Fast-forward the main checkout's default branch (`git pull --ff-only`).
 - When a current pull request conflicts with its base, the scoped repair automation merges the base into the existing branch without rebasing or force-pushing.
   The detector revalidates the exact head and base revisions, posts the `cursor-merge-conflict-repair` marker comment, and Cursor acts only on that marker in the configured repositories.
   Close the pull request only when it is superseded, unsafe to repair mechanically, or explicitly abandoned.

@@ -9,7 +9,7 @@ wt="$HOME/Metisary/Enviroment/worktrees" scratch="$HOME/Metisary/Enviroment/scra
 mkdir -p "$HOME/.cursor/worktrees/repo/a" "$HOME/.codex" "$HOME/.t3/scratch/job" "$HOME/.claude" "$HOME/Metisary/Enviroment/config/hooks"
 echo x > "$HOME/.cursor/worktrees/repo/a/file"
 echo x > "$HOME/.t3/scratch/job/out"
-touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py"
+touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py" "$HOME/Metisary/Enviroment/config/hooks/pr-closeout-guard.py"
 echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "pre-mine"}]}, {"matcher": "old", "hooks": [{"type": "command", "command": "python3 /old/t3-fleet-host.py"}, {"type": "command", "command": "audit-mine"}]}]}}' > "$HOME/.claude/settings.json"
 
 ! "$here/agent-locations" status >/dev/null || fail "status passed before install"
@@ -35,6 +35,9 @@ fleet = pre[2]
 assert fleet["hooks"][0]["command"].endswith("Enviroment/config/hooks/t3-fleet-host.py"), d
 assert re.search(fleet["matcher"], "mcp__t3-code__delegate_task") and re.search(fleet["matcher"], "mcp__t3-code__t3_thread_launch"), d
 assert not re.search(fleet["matcher"], "mcp__t3-code__create_threads") and not re.search(fleet["matcher"], "mcp__t3-code__t3_thread_read"), d
+stops = d["hooks"]["Stop"]
+assert len(stops) == 2 and stops[0] == {"hooks": []}, d
+assert stops[1]["hooks"][0]["command"].endswith("Enviroment/config/hooks/pr-closeout-guard.py"), d
 PY
 "$here/agent-locations" status >/dev/null || fail "status drift after install"
 rm "$HOME/.codex/worktrees"; ln -s "$tmp/external" "$HOME/.codex/worktrees"
