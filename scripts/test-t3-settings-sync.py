@@ -388,6 +388,54 @@ class ConvergenceTest(FleetTestCase):
         self.assertEqual((rc, changes(out)), (0, []))
         self.assertEqual(self.fleet.write_calls, [])
 
+    def test_redacted_flags_restore_in_unnamed_and_duplicate_named_lists(self):
+        existing = {
+            "srv": {
+                "items": [
+                    {"value": "", "sensitive": True, "valueRedacted": True},
+                    {"value": "", "sensitive": True, "valueRedacted": False},
+                ],
+                "headers": [
+                    {"name": "x-key", "value": "", "sensitive": True, "valueRedacted": True},
+                    {"name": "x-key", "value": "", "sensitive": True, "valueRedacted": False},
+                ],
+            }
+        }
+        stripped = sync.strip_redacted_flags(existing)
+        restored = sync.restore_redacted_flags(stripped, existing)
+        self.assertEqual(restored, existing)
+
+    def test_upgrade_from_pre_normalization_state_hashes_does_not_overwrite_newer_peer_edit(self):
+        kodus_old = {
+            "kodus": {
+                "enabled": True,
+                "transport": {
+                    "type": "http",
+                    "url": "https://kodus.example/mcp",
+                    "headers": [{"name": "x-team-key", "value": "", "sensitive": True, "valueRedacted": True}],
+                },
+            }
+        }
+        kodus_new = {
+            **kodus_old,
+            "sosumi": {"enabled": True, "transport": {"type": "http", "url": "https://sosumi.ai/mcp", "headers": []}},
+        }
+        self.seed_in_sync({"mcpServers": kodus_old})
+        legacy_hash = sync.digest(kodus_old)
+        for host in sync.FLEET:
+            state_path = self.fleet.path(host, "fleet-sync-state.json")
+            state = json.loads(state_path.read_text())
+            state["settings.json"]["mcpServers"]["hash"] = legacy_hash
+            state_path.write_text(json.dumps(state))
+        # rex edits mcpServers earlier, while max's file mtime was bumped later without changing mcpServers.
+        self.fleet.edit("rex", "settings.json", T0 + 100, mcpServers=kodus_new)
+        self.fleet.edit("max", "settings.json", T0 + 200, environmentName="Metis")
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        for host in sync.FLEET:
+            self.assertIn("sosumi", self.fleet.get(host, "settings.json")["mcpServers"])
+            self.assertTrue(self.fleet.get(host, "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+
     def test_legacy_environment_name_in_sync_state_is_ignored_and_does_not_block_writes(self):
         self.seed_in_sync({"chatWidth": 900})
         names = {"max": "Max", "rex": "Rex", "ace": "Ace"}

@@ -449,17 +449,25 @@ def restore_redacted_flags(synced: object, existing: object) -> object:
                     out[k] = v
         return out
     if isinstance(synced, list):
-        old_by_name = {
-            item["name"]: item
-            for item in (existing if isinstance(existing, list) else ())
-            if isinstance(item, dict) and isinstance(item.get("name"), str)
-        }
-        return [
-            restore_redacted_flags(item, old_by_name.get(item["name"]))
-            if isinstance(item, dict) and isinstance(item.get("name"), str)
-            else item
-            for item in synced
-        ]
+        old_list = existing if isinstance(existing, list) else []
+        old_by_name: dict[str, list[dict]] = {}
+        for item in old_list:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                old_by_name.setdefault(item["name"], []).append(item)
+        seen_names: dict[str, int] = {}
+        out_list = []
+        for idx, item in enumerate(synced):
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                name = item["name"]
+                occ = seen_names.get(name, 0)
+                seen_names[name] = occ + 1
+                matches = old_by_name.get(name, ())
+                old_item = matches[occ] if occ < len(matches) else None
+                out_list.append(restore_redacted_flags(item, old_item))
+            else:
+                old_item = old_list[idx] if idx < len(old_list) else None
+                out_list.append(restore_redacted_flags(item, old_item))
+        return out_list
     return synced
 
 
@@ -504,9 +512,17 @@ class Host:
     version: str | None
     platform: str = "darwin"
     home: str = ""
+    raw_flat: dict[tuple[str, str], object] = None  # pre-normalization values for legacy state hashes
+
+    def __post_init__(self) -> None:
+        if self.raw_flat is None:
+            self.raw_flat = {}
 
     def value(self, file: str, key: str) -> object:
         return self.flat.get((file, key), MISSING)
+
+    def raw_value(self, file: str, key: str) -> object:
+        return self.raw_flat.get((file, key), MISSING)
 
     def addressable(self, file: str, key: str) -> bool:
         if file in DESKTOP_FILES and self.platform != "darwin":
@@ -526,8 +542,14 @@ class Host:
         return self.state.get(file, {}).get(key) or NEVER
 
     def holds(self, file: str, key: str) -> bool:
-        """Unchanged since sync: this Mac holds the version its entry records."""
-        return not self.joining(file, key) and digest(self.value(file, key)) == self.entry(file, key)["hash"]
+        """Unchanged since sync: this host holds the version its entry records."""
+        if self.joining(file, key):
+            return False
+        recorded = self.entry(file, key)["hash"]
+        if digest(self.value(file, key)) == recorded:
+            return True
+        raw_val = self.raw_value(file, key)
+        return raw_val is not MISSING and digest(raw_val) == recorded
 
     def demoted(self, file: str, key: str) -> bool:
         """A joining Mac, or a value sync replaced here coming back from T3's stale in-memory copy."""
@@ -560,6 +582,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
     projects = resolve_project_keys(raw["projects"])
     reverse = {pid: canonical for canonical, pid in projects.items()}
     flat: dict[tuple[str, str], object] = {}
+    raw_flat: dict[tuple[str, str], object] = {}
     unmapped: list[str] = []
     home = str(raw.get("home") or "")
     for file, doc in docs.items():
@@ -579,12 +602,15 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
                 if key in redacted_keys:
                     normalized = strip_redacted_flags(normalized)
                 flat[(file, key)] = normalized
+                if normalized != value:
+                    raw_flat[(file, key)] = value
                 continue
             for pid, entry in defined(doc, key).items():
                 if pid in reverse:
-                    flat[(file, f"{key}/{reverse[pid]}")] = (
-                        strip_redacted_flags(entry) if key == "projectSettingsOverrides" else entry
-                    )
+                    normalized = strip_redacted_flags(entry) if key == "projectSettingsOverrides" else entry
+                    flat[(file, f"{key}/{reverse[pid]}")] = normalized
+                    if normalized != entry:
+                        raw_flat[(file, f"{key}/{reverse[pid]}")] = entry
                 else:
                     unmapped.append(f"{key}/{pid}")
     try:
@@ -600,7 +626,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
         state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
         wrote=raw["state"].get("_wrote") or {},
-        offset=offset, now=after, projects=projects, version=version, platform=platform, home=home,
+        offset=offset, now=after, projects=projects, version=version, platform=platform, home=home, raw_flat=raw_flat,
     )
 
 
@@ -676,9 +702,9 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
             continue
         value = winner.value(file, key)
         synced = digest(value)
-        if winner.holds(file, key):  # Macs holding this value may have saved it apart: keep the latest
-            version = max(h.entry(file, key)["v"] for h in parts if h.holds(file, key) and h.entry(file, key)["hash"] == synced)
-            at = made[synced]
+        if winner.holds(file, key):  # Hosts holding this value may have saved it apart: keep the latest
+            version = max(h.entry(file, key)["v"] for h in parts if h.holds(file, key) and digest(h.value(file, key)) == synced)
+            at = max(h.at(file, key) for h in parts if h.holds(file, key) and digest(h.value(file, key)) == synced)
         else:
             version, at = max(h.entry(file, key)["v"] for h in parts) + 1, winner.edited_at(file)
         for host in parts:
