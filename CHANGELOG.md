@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.26.0] - 2026-12-07
+
+### Features
+
+- **Pull Requests**: Enforce hands-off babysit-pr merge and closeout ([#159](https://github.com/Artic0din/devkit/pull/159), [`aba72e53`](https://github.com/Artic0din/devkit/commit/aba72e53))
+
+### Documentation
+
+- **Autoreview**: Tighten kodus auth timeout and note worktree diff export ([#157](https://github.com/Artic0din/devkit/pull/157), [`ad4b62d8`](https://github.com/Artic0din/devkit/commit/ad4b62d8))
+- **Agents**: Prune rationale prose and disclose branch-only rules ([#158](https://github.com/Artic0din/devkit/pull/158), [`04e4c867`](https://github.com/Artic0din/devkit/commit/04e4c867))
+
 ## [0.25.0] - 2026-12-06
 
 ### Features
