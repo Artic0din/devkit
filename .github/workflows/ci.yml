@@ -32,6 +32,12 @@ jobs:
       - name: Test published PR head checks
         run: python3 scripts/test-pr-head-check.py
 
+      - name: Test PR closeout check (offline, synthetic)
+        run: python3 scripts/test-pr-closeout-check.py
+
+      - name: Test PR closeout Stop hook (offline, synthetic)
+        run: python3 hooks/test-pr-closeout-guard.py
+
       - name: Test issue triage (offline, synthetic)
         run: python3 scripts/test-issue-triage.py
 
