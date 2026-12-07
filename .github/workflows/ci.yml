@@ -65,6 +65,9 @@ jobs:
       - name: Test fleet verification (offline, synthetic)
         run: python3 scripts/test-fleet-verify.py
 
+      - name: Test declarative cross-OS fleet sync (offline, synthetic)
+        run: python3 scripts/test-fleet-sync.py
+
       - name: Test agent locations installer (offline, synthetic HOME)
         run: scripts/test-agent-locations
 

@@ -1,0 +1,374 @@
+{
+  "schemaVersion": 1,
+  "fleet": [
+    "max",
+    "rex",
+    "ace",
+    "docker-box"
+  ],
+  "sourceHost": "max",
+  "localOverlay": "~/.config/devkit/fleet-manifest.local.json",
+  "skills": {
+    "crossOs": [
+      "afk",
+      "appllama-app-design-skill",
+      "appllama-usage",
+      "ask-matt",
+      "babysit-pr",
+      "be-ambitious",
+      "be-delusional",
+      "be-superintelligent",
+      "beautify-github-readme",
+      "better-accessibility",
+      "better-colors",
+      "better-interface",
+      "better-layout",
+      "better-motion",
+      "better-typography",
+      "better-ui",
+      "better-writing",
+      "break",
+      "build-design",
+      "claude-handoff",
+      "code-review",
+      "codebase-design",
+      "codex-dynamic-workflows",
+      "codex-relay",
+      "council",
+      "diagnosing-bugs",
+      "domain-modeling",
+      "explain-interface",
+      "explain-this",
+      "fable-5-2-prompt-audit",
+      "file-pr",
+      "firecrawl",
+      "firecrawl-agent",
+      "firecrawl-alexandria",
+      "firecrawl-business-contacts",
+      "firecrawl-company-directories",
+      "firecrawl-competitive-intel",
+      "firecrawl-crawl",
+      "firecrawl-dashboard-reporting",
+      "firecrawl-deep-research",
+      "firecrawl-demo-walkthrough",
+      "firecrawl-developer-index",
+      "firecrawl-download",
+      "firecrawl-fantasy-sports",
+      "firecrawl-interact",
+      "firecrawl-job-postings",
+      "firecrawl-knowledge-base",
+      "firecrawl-knowledge-ingest",
+      "firecrawl-lead-gen",
+      "firecrawl-lead-research",
+      "firecrawl-map",
+      "firecrawl-market-research",
+      "firecrawl-monitor",
+      "firecrawl-parse",
+      "firecrawl-qa",
+      "firecrawl-research-index",
+      "firecrawl-research-papers",
+      "firecrawl-scrape",
+      "firecrawl-search",
+      "firecrawl-seo-audit",
+      "firecrawl-shop",
+      "firecrawl-website-design-clone",
+      "firecrawl-workflows",
+      "full-send",
+      "full-stop",
+      "git-guardrails-claude-code",
+      "grill-me",
+      "grill-with-docs",
+      "grilling",
+      "handoff",
+      "impeccable",
+      "implement",
+      "implement-spec",
+      "improve-codebase-architecture",
+      "interface-review",
+      "kodus-business-rules-validation",
+      "kodus-centralized-config",
+      "kodus-cockpit-usage",
+      "kodus-custom-agents",
+      "kodus-kody-rules",
+      "kodus-pr-suggestions-resolver",
+      "kodus-review",
+      "kodus-review-settings",
+      "kodus-trace",
+      "leaving-pr-comments",
+      "loop-me",
+      "make-interfaces-feel-better",
+      "migrate-to-shoehorn",
+      "modernize",
+      "modsmith",
+      "move-37",
+      "oklch-skill",
+      "pr",
+      "prototype",
+      "prune-agent-docs",
+      "research",
+      "retro",
+      "scaffold-exercises",
+      "setup-matt-pocock-skills",
+      "setup-pre-commit",
+      "setup-ts-deep-modules",
+      "software-factory",
+      "sol-loop",
+      "state-machine",
+      "takeover",
+      "tdd",
+      "teach",
+      "to-questionnaire",
+      "to-spec",
+      "to-tickets",
+      "triage",
+      "upskill",
+      "variant",
+      "wait-what",
+      "wayfinder",
+      "wizard",
+      "worldview-eval",
+      "writing-beats",
+      "writing-for-agents",
+      "writing-fragments",
+      "writing-shape"
+    ],
+    "macosOnly": [
+      "adopt-c-bounds-safety",
+      "app-intents-specialist",
+      "app-intents-whats-new-27",
+      "app-resizability",
+      "audit-xcode-security-settings",
+      "building-document-based-swiftui-applications",
+      "device-interaction",
+      "modernize-tests",
+      "swiftui-specialist",
+      "swiftui-whats-new-27",
+      "xctrace"
+    ],
+    "removed": [
+      "agent-sdk-create-agent",
+      "automate",
+      "autopilot",
+      "canvas",
+      "chief-of-staff",
+      "create-hook",
+      "create-rule",
+      "create-skill",
+      "create-subagent",
+      "deploy-with-vercel",
+      "firecrawl-build",
+      "firecrawl-build-interact",
+      "firecrawl-build-onboarding",
+      "firecrawl-build-scrape",
+      "firecrawl-build-search",
+      "goal",
+      "loop",
+      "migrate-to-skills",
+      "new-repo",
+      "onboard",
+      "origin",
+      "rename-chat",
+      "review",
+      "review-bugbot",
+      "review-security",
+      "sdk",
+      "share",
+      "shell",
+      "source-command-audit-setup",
+      "source-command-create-issue",
+      "source-command-kodus-business-rules-validation",
+      "source-command-kodus-centralized-config",
+      "source-command-kodus-cockpit-usage",
+      "source-command-kodus-kody-rules",
+      "source-command-kodus-pr-suggestions-resolver",
+      "source-command-kodus-review",
+      "source-command-kodus-review-settings",
+      "source-command-kodus-trace",
+      "source-command-review-ideas",
+      "source-command-seed-checklists-planning-quality",
+      "source-command-seed-data-application-config",
+      "source-command-seed-data-application-guide",
+      "source-command-seed-data-application-skill-loadout",
+      "source-command-seed-data-campaign-config",
+      "source-command-seed-data-campaign-guide",
+      "source-command-seed-data-campaign-skill-loadout",
+      "source-command-seed-data-client-config",
+      "source-command-seed-data-client-guide",
+      "source-command-seed-data-client-skill-loadout",
+      "source-command-seed-data-utility-config",
+      "source-command-seed-data-utility-guide",
+      "source-command-seed-data-utility-skill-loadout",
+      "source-command-seed-data-workflow-config",
+      "source-command-seed-data-workflow-guide",
+      "source-command-seed-data-workflow-skill-loadout",
+      "source-command-seed-tasks-status",
+      "source-command-seed-templates-planning-application",
+      "source-command-seed-templates-planning-campaign",
+      "source-command-seed-templates-planning-client",
+      "source-command-seed-templates-planning-utility",
+      "source-command-seed-templates-planning-workflow",
+      "source-command-solve-issue",
+      "split-to-prs",
+      "statusline",
+      "update-cli-config",
+      "update-cursor-settings",
+      "visualize"
+    ],
+    "agentsDirStray": [
+      "synced"
+    ],
+    "providerPreserved": {
+      "claude": [
+        "synced"
+      ],
+      "codex": [
+        ".system"
+      ]
+    }
+  },
+  "providerSkillLinks": {
+    "claude": {
+      "dir": "~/.claude/skills",
+      "relativePrefix": "../../.agents/skills",
+      "alwaysCreate": true
+    },
+    "gemini": {
+      "dir": "~/.gemini/config/skills",
+      "relativePrefix": "../../../.agents/skills",
+      "excludePluginSkills": true,
+      "alwaysCreate": true
+    },
+    "antigravityT3SkillsLink": {
+      "glob": ".t3/userdata/providers/antigravity/*/config/skills",
+      "relativeTarget": "../../../../../../.gemini/config/skills"
+    },
+    "copilot": {
+      "dir": "~/.copilot/skills",
+      "relativePrefix": "../../.agents/skills",
+      "onlyIfParentExists": true
+    },
+    "devin": {
+      "dir": "~/.devin/skills",
+      "relativePrefix": "../../.agents/skills",
+      "onlyIfParentExists": true
+    },
+    "cursor": {
+      "dir": "~/.cursor/skills",
+      "convertAbsoluteHomeLinks": true,
+      "onlyIfParentExists": true
+    }
+  },
+  "plugins": {
+    "claude": {
+      "marketplaces": {
+        "t3-pstack": "chhoumann/t3-pstack",
+        "ponytail": "DietrichGebert/ponytail",
+        "claude-plugins-official": "anthropics/claude-plugins-official",
+        "i-have-adhd": "ayghri/i-have-adhd"
+      },
+      "installed": [
+        "i-have-adhd@i-have-adhd",
+        "ponytail@ponytail",
+        "superpowers@claude-plugins-official",
+        "t3-pstack@t3-pstack"
+      ]
+    },
+    "codex": {
+      "marketplaces": {
+        "t3-pstack": {
+          "source_type": "git",
+          "source": "https://github.com/chhoumann/t3-pstack.git"
+        },
+        "ponytail": {
+          "source_type": "git",
+          "source": "https://github.com/DietrichGebert/ponytail.git"
+        },
+        "claude-plugins-official": {
+          "source_type": "git",
+          "source": "https://github.com/anthropics/claude-plugins-official.git"
+        },
+        "i-have-adhd": {
+          "source_type": "git",
+          "source": "https://github.com/ayghri/i-have-adhd.git"
+        }
+      },
+      "installed": [
+        "i-have-adhd@i-have-adhd",
+        "ponytail@ponytail",
+        "superpowers@claude-plugins-official",
+        "t3-pstack@t3-pstack"
+      ],
+      "removed": [
+        "mattpocock-skills@mattpocock"
+      ]
+    },
+    "antigravity": {
+      "geminiPluginsDir": "~/.gemini/config/plugins",
+      "geminiPlugins": [
+        {
+          "name": "i-have-adhd",
+          "repo": "ayghri/i-have-adhd"
+        },
+        {
+          "name": "i-have-adhd-always",
+          "syncFromSource": true
+        },
+        {
+          "name": "ponytail",
+          "repo": "DietrichGebert/ponytail"
+        },
+        {
+          "name": "superpowers",
+          "repo": "obra/superpowers",
+          "antigravitySessionStartHook": true
+        }
+      ],
+      "t3PluginsGlob": ".t3/userdata/providers/antigravity/*/config/plugins",
+      "t3DirectPlugins": [
+        {
+          "name": "t3-pstack",
+          "repo": "chhoumann/t3-pstack",
+          "subpath": "plugins/pstack"
+        }
+      ],
+      "removed": [
+        "mattpocock-skills"
+      ]
+    }
+  },
+  "instructionLinks": [
+    {
+      "link": "~/.claude/CLAUDE.md",
+      "target": "../Metisary/Enviroment/config/AGENTS.MD",
+      "alwaysCreate": true
+    },
+    {
+      "link": "~/.codex/AGENTS.md",
+      "target": "../Metisary/Enviroment/config/AGENTS.MD",
+      "alwaysCreate": true
+    },
+    {
+      "link": "~/.gemini/GEMINI.md",
+      "target": "../Metisary/Enviroment/config/AGENTS.MD",
+      "alwaysCreate": true
+    },
+    {
+      "link": "~/.copilot/copilot-instructions.md",
+      "target": "../Metisary/Enviroment/config/AGENTS.MD",
+      "alwaysCreate": true
+    },
+    {
+      "glob": ".t3/userdata/providers/antigravity/*/GEMINI.md",
+      "target": "../../../../../.gemini/GEMINI.md"
+    }
+  ],
+  "t3Workflows": {
+    "enabled": true
+  },
+  "configRepo": {
+    "path": "~/Metisary/Enviroment/config",
+    "remote": "origin",
+    "branch": "main",
+    "mode": "ff-only"
+  }
+}

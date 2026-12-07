@@ -1,19 +1,29 @@
-// Invoked with Bun on the host being measured. Only catalog identifiers leave the host.
-import { execFileSync } from "node:child_process";
+// Invoked with Bun or Node 22+ on the host being measured. Only catalog identifiers leave the host.
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const policy = JSON.parse(Buffer.from(process.argv.at(-1), "base64").toString());
 const home = homedir();
-const requested = policy.workspace.replace(/^~(?=\/)/, () => home);
+const expandHome = value => value.replace(/^~(?=\/|$)/, () => home);
+const requested = expandHome(policy.workspace);
 const cwd = execFileSync("realpath", [requested], { encoding: "utf8" }).replace(/\n$/, "");
-const env = { ...process.env, PATH: [join(home, ".local/bin"), "/opt/homebrew/bin", process.env.PATH].join(":") };
-const t3 = join(home, ".t3/bin/t3");
+const env = { ...process.env, PATH: [join(home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", process.env.PATH].join(":") };
 
-function run(args, timeout = 20000) {
-  const r = Bun.spawnSync(args, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout });
-  if (r.exitCode !== 0) throw Error("command failed");
-  return r.stdout.toString().trim();
+function resolveT3() {
+  for (const candidate of [join(home, ".t3/bin/t3"), join(home, ".local/bin/t3")]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "t3";
+}
+
+const t3 = resolveT3();
+
+function run(args, timeout = 20000, workdir = cwd) {
+  const r = spawnSync(args[0], args.slice(1), { cwd: workdir, env, stdio: ["ignore", "pipe", "pipe"], timeout, encoding: "utf8" });
+  if (r.error || r.status !== 0) throw Error("command failed");
+  return (r.stdout ?? "").trim();
 }
 
 function names(entries) {
@@ -25,8 +35,117 @@ function names(entries) {
   }).sort();
 }
 
+function wrongOsPrefix(platform) {
+  if (platform === "linux") return "/Users/";
+  if (platform === "darwin") return "/home/";
+  return null;
+}
+
+function inspectHygiene() {
+  const wrong = wrongOsPrefix(process.platform);
+  const brokenSymlinks = [];
+  const wrongOsHomePaths = [];
+
+  const checkLink = (fullPath, label) => {
+    let st;
+    try { st = lstatSync(fullPath); } catch { return; }
+    if (!st.isSymbolicLink()) return;
+    const target = readlinkSync(fullPath);
+    if (!existsSync(fullPath)) brokenSymlinks.push(`${label} -> ${target}`);
+    if (wrong && target.includes(wrong)) wrongOsHomePaths.push(`${label} -> ${target}`);
+  };
+
+  const scanDirLinks = (relDir) => {
+    const fullDir = join(home, relDir);
+    let rootSt;
+    try { rootSt = lstatSync(fullDir); } catch { return; }
+    if (rootSt.isSymbolicLink()) {
+      checkLink(fullDir, relDir);
+      return;
+    }
+    if (!rootSt.isDirectory()) return;
+    let entries;
+    try { entries = readdirSync(fullDir); } catch { return; }
+    for (const entry of entries.sort()) {
+      if (entry === ".DS_Store" || entry === ".git" || entry === "node_modules" || entry === "__pycache__") continue;
+      const childFull = join(fullDir, entry);
+      const childRel = `${relDir}/${entry}`;
+      let st;
+      try { st = lstatSync(childFull); } catch { continue; }
+      if (st.isSymbolicLink()) {
+        checkLink(childFull, childRel);
+      } else if (st.isDirectory()) {
+        scanDirLinks(childRel);
+      }
+    }
+  };
+
+  const defaultDirs = [
+    ".agents/skills",
+    ".claude/skills",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".gemini/config/plugins",
+    ".cursor/skills",
+    ".copilot/skills",
+    ".devin/skills",
+    ".t3/workflows",
+  ];
+  const dirs = Array.isArray(policy.hygienePaths) ? policy.hygienePaths : defaultDirs;
+  for (const rel of dirs) scanDirLinks(rel);
+
+  const agBase = join(home, ".t3/userdata/providers/antigravity");
+  if (existsSync(agBase)) {
+    try {
+      for (const id of readdirSync(agBase).sort()) {
+        if (id.startsWith(".")) continue;
+        checkLink(join(agBase, id, "GEMINI.md"), `.t3/userdata/providers/antigravity/${id}/GEMINI.md`);
+        checkLink(join(agBase, id, "config/skills"), `.t3/userdata/providers/antigravity/${id}/config/skills`);
+        scanDirLinks(`.t3/userdata/providers/antigravity/${id}/config/plugins`);
+      }
+    } catch { /* ignore unreadable dirs */ }
+  }
+
+  for (const relFile of [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".copilot/copilot-instructions.md"]) {
+    checkLink(join(home, relFile), relFile);
+  }
+
+  if (wrong) {
+    const textFiles = [
+      ".claude/plugins/installed_plugins.json",
+      ".claude/plugins/known_marketplaces.json",
+      ".codex/config.toml",
+    ];
+    for (const rel of textFiles) {
+      const full = join(home, rel);
+      if (!existsSync(full)) continue;
+      try {
+        const text = readFileSync(full, "utf8");
+        if (text.includes(wrong)) wrongOsHomePaths.push(`${rel} contains ${wrong}`);
+      } catch { /* ignore unreadable */ }
+    }
+  }
+
+  return { brokenSymlinks: brokenSymlinks.sort(), wrongOsHomePaths: wrongOsHomePaths.sort() };
+}
+
+function inspectConfigRepo(spec) {
+  const repoPath = expandHome(spec.path);
+  const remote = spec.remote || "origin";
+  const branch = spec.branch || "main";
+  const head = run(["git", "--no-optional-locks", "-C", repoPath, "rev-parse", "HEAD"], 10000, repoPath);
+  const currentBranch = run(["git", "--no-optional-locks", "-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], 10000, repoPath);
+  const trackedStatus = run(["git", "--no-optional-locks", "-C", repoPath, "status", "--porcelain", "--untracked-files=no"], 10000, repoPath);
+  let originHead = null;
+  try {
+    const ls = run(["git", "--no-optional-locks", "-C", repoPath, "ls-remote", remote, `refs/heads/${branch}`], 15000, repoPath);
+    if (ls) originHead = ls.split(/\s+/)[0];
+  } catch { originHead = null; }
+  return { head, branch: currentBranch, dirty: trackedStatus.length > 0, originHead };
+}
+
 async function workspaceCatalogs() {
-  const address = new URL((await Bun.file(join(home, ".t3/userdata/server-runtime.json")).json()).origin);
+  const address = new URL(JSON.parse(readFileSync(join(home, ".t3/userdata/server-runtime.json"), "utf8")).origin);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(address.hostname)) throw Error("expected loopback");
   const auth = JSON.parse(run([t3, "auth", "session", "issue", "--ttl", "5m", "--scope", "orchestration:read", "--label", "Fleet verification", "--json"]));
   let socket;
@@ -83,14 +202,30 @@ async function workspaceCatalogs() {
   }
 }
 
-const snapshot = { workspace: cwd, hostname: run(["hostname"]).split(".")[0], cli: {}, native: {}, composer: {} };
+const snapshot = {
+  platform: process.platform,
+  home,
+  workspace: cwd,
+  hostname: run(["hostname"]).split(".")[0],
+  cli: {},
+  native: {},
+  composer: {},
+};
 
 for (const [id, spec] of Object.entries(policy.providers)) {
   try { snapshot.cli[id] = run(spec.versionCommand).split("\n")[0]; } catch { snapshot.cli[id] = null; }
-  try { snapshot.native[id] = names(JSON.parse(run(spec.catalogCommand, 45000))); } catch { snapshot.native[id] = null; }
+  if (spec.catalogCommand) {
+    try { snapshot.native[id] = names(JSON.parse(run(spec.catalogCommand, 45000))); } catch { snapshot.native[id] = null; }
+  }
   if (spec.composerCommand) {
     try { snapshot.composer[id] = JSON.parse(run(spec.composerCommand, 60000)); } catch { snapshot.composer[id] = null; }
   }
+}
+if (policy.checkHygiene) {
+  try { snapshot.hygiene = inspectHygiene(); } catch { snapshot.hygiene = null; }
+}
+if (policy.configRepo) {
+  try { snapshot.configRepo = inspectConfigRepo(policy.configRepo); } catch { snapshot.configRepo = null; }
 }
 try { snapshot.t3 = await workspaceCatalogs(); } catch { snapshot.t3 = null; }
 console.log(JSON.stringify(snapshot));

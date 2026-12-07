@@ -80,7 +80,26 @@ esac\n`, { mode: 0o755 });
     composerCommand: [Bun.which("node"), adapter, "example/project", instance, name, display] };
   const env = { ...process.env, HOME: home, FLEET_CHROME: process.env.FLEET_CHROME || Bun.which("google-chrome")
       || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" };
-  const policy = Buffer.from(JSON.stringify({ providers: { [instance]: provider }, workspace: home + "/alias/../" })).toString("base64");
+  // Seed a nested broken symlink + wrong-OS path and a real git repo to exercise inspectHygiene & inspectConfigRepo
+  const wrongPrefix = process.platform === "linux" ? "/Users/other" : "/home/other";
+  await mkdir(join(home, ".agents/skills/nested-pkg/sub"), { recursive: true });
+  await symlink(join(wrongPrefix, "missing-target"), join(home, ".agents/skills/nested-pkg/sub/broken"));
+  const repoDir = join(home, "config-repo");
+  await mkdir(repoDir, { recursive: true });
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com" };
+  Bun.spawnSync(["git", "init", "-b", "main", repoDir], { env: gitEnv });
+  await writeFile(join(repoDir, "README.md"), "ok\n");
+  Bun.spawnSync(["git", "-C", repoDir, "add", "README.md"], { env: gitEnv });
+  Bun.spawnSync(["git", "-C", repoDir, "commit", "-m", "init"], { env: gitEnv });
+  const headSha = Bun.spawnSync(["git", "-C", repoDir, "rev-parse", "HEAD"], { env: gitEnv }).stdout.toString().trim();
+
+  const policy = Buffer.from(JSON.stringify({
+    providers: { [instance]: provider },
+    workspace: home + "/alias/../",
+    checkHygiene: true,
+    configRepo: { path: "~/config-repo", remote: "origin", branch: "main" },
+  })).toString("base64");
   const task = Bun.spawn([process.execPath, join(import.meta.dir, "fleet-probe.mjs"), policy],
     { env, stdout: "pipe", stderr: "pipe" });
   const snapshot = JSON.parse(await new Response(task.stdout).text());
@@ -92,6 +111,12 @@ esac\n`, { mode: 0o755 });
   assert.deepEqual(snapshot.t3.catalogs[instance].skills, [name]);
   assert.deepEqual(snapshot.composer[instance], { cold: true, selected: name, selectedLabel: "/skill:" + display,
     inserted: name, insertedLabel: display, provider: instance, workspace });
+  assert.equal(snapshot.hygiene.brokenSymlinks.length, 1);
+  assert.equal(snapshot.hygiene.wrongOsHomePaths.length, 1);
+  assert.equal(snapshot.configRepo.head, headSha);
+  assert.equal(snapshot.configRepo.branch, "main");
+  assert.equal(snapshot.configRepo.dirty, false);
+  assert.equal(snapshot.configRepo.originHead, null);
   assert.equal((await Bun.file(revoked).text()).trim(), "revoked\nrevoked");
   console.log("Verified a fresh workspace RPC and an inserted skill in Chrome.");
 } finally {
