@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -850,6 +851,432 @@ class AgentSweepTest(unittest.TestCase):
         report, _ = self.run_sweep(apply=True, days=10)
         self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
         self.assertTrue(risky.exists())
+
+    def test_dirty_worktree_with_recent_uncommitted_edit_is_kept(self) -> None:
+        wt = self.worktree("old-branch-fresh-edit")
+        self.commit("old-work", wt)
+        self.age(wt, days=15)
+        (wt / "init.txt").write_text("edited just now")
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("active in the last 10 days", self.line(report, f"{wt}\t"))
+        self.assertTrue(wt.exists())
+        self.assertEqual((wt / "init.txt").read_text(), "edited just now")
+
+    def test_dirty_worktree_with_recent_tracked_deletion_is_kept(self) -> None:
+        wt = self.worktree("old-branch-fresh-delete")
+        (wt / "nested").mkdir()
+        (wt / "nested" / "gone.txt").write_text("bye")
+        sh(wt, "git", "add", "-A")
+        sh(wt, "git", "commit", "-q", "-m", "add nested")
+        self.age(wt, days=15)
+        old = time.time() - 15 * 86400
+        for p in (wt / "nested" / "gone.txt", wt / "nested", wt):
+            os.utime(p, (old, old))
+        (wt / "nested" / "gone.txt").unlink()
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("active in the last 10 days", self.line(report, f"{wt}\t"))
+        self.assertTrue(wt.exists())
+
+    def test_symlinked_cwd_and_prefix_collision_protection(self) -> None:
+        real_dir = self.tmp / "real-wts"
+        real_dir.mkdir()
+        link_dir = self.tmp / "link-wts"
+        link_dir.mkdir()
+        wt_foo = link_dir / "foo"
+        wt_foobar = link_dir / "foo-bar"
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "foo", str(wt_foo), "main")
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "foo-bar", str(wt_foobar), "main")
+        self.age(wt_foo, days=15)
+        self.age(wt_foobar, days=15)
+        # Move into real_dir and replace link_dir with a symlink so git records link-wts/* while lsof sees real-wts/*.
+        shutil.move(str(wt_foo), str(real_dir / "foo"))
+        shutil.move(str(wt_foobar), str(real_dir / "foo-bar"))
+        link_dir.rmdir()
+        link_dir.symlink_to(real_dir)
+
+        orig_cwds = sweep_mod.process_cwds
+        sweep_mod.process_cwds = lambda: frozenset({str((real_dir / "foo").resolve())})
+        self.addCleanup(setattr, sweep_mod, "process_cwds", orig_cwds)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.tmp / "projects", real_dir], True, 10, False, out=buf)
+        self.assertIn("a process may be working in it", self.line(buf.getvalue(), f"{wt_foo}\t"))
+        self.assertTrue((real_dir / "foo").exists())
+        self.assertFalse((real_dir / "foo-bar").exists())
+
+        # Case 2: current process cwd is foo-bar2; must NOT falsely protect sibling prefix foo2.
+        wt_p1 = self.worktree("prefix")
+        wt_p2 = self.worktree("prefix-sibling")
+        self.age(wt_p1, days=15)
+        self.age(wt_p2, days=15)
+        sweep_mod.process_cwds = lambda: frozenset({str(wt_p2.resolve())})
+        prev_cwd = os.getcwd()
+        os.chdir(wt_p2)
+        self.addCleanup(os.chdir, prev_cwd)
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("\tremove\t", self.line(report, f"{wt_p1}\t"))
+        self.assertIn("a process may be working in it", self.line(report, f"{wt_p2}\t"))
+        self.assertFalse(wt_p1.exists())
+        self.assertTrue(wt_p2.exists())
+
+    def test_predelete_recheck_catches_new_process_on_worktree_and_node_modules(self) -> None:
+        wt_rm = self.worktree("race-proc-rm")
+        self.commit("old-rm", wt_rm)
+        self.age(wt_rm, days=15)
+        wt_nm = self.worktree("race-proc-nm")
+        (wt_nm / ".gitignore").write_text("*.env\nnode_modules/\n")
+        sh(wt_nm, "git", "add", ".gitignore")
+        sh(wt_nm, "git", "commit", "-q", "-m", "ignore")
+        self.age(wt_nm, days=15)
+        (wt_nm / "local.env").write_text("SECRET=1")
+        (wt_nm / "node_modules" / "pkg").mkdir(parents=True)
+
+        active_cwds: set[str] = {str(self.tmp)}
+        orig_cwds, orig_size = sweep_mod.process_cwds, sweep_mod.size_kb
+        sweep_mod.process_cwds = lambda: frozenset(active_cwds)
+        self.addCleanup(setattr, sweep_mod, "process_cwds", orig_cwds)
+
+        def spawn_proc_during_size(p: Path) -> int:
+            res = orig_size(p)
+            if p == wt_rm:
+                active_cwds.add(str(wt_rm.resolve()))
+            elif p == wt_nm / "node_modules":
+                active_cwds.add(str(wt_nm.resolve()))
+            return res
+
+        sweep_mod.size_kb = spawn_proc_during_size
+        self.addCleanup(setattr, sweep_mod, "size_kb", orig_size)
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("a process may be working in it", self.line(report, f"{wt_rm}\t"))
+        self.assertTrue(wt_rm.exists())
+        self.assertTrue((wt_nm / "node_modules").exists())
+
+    def test_t3_v1_transitive_lineage_malformed_visited_and_multihop_companions(self) -> None:
+        v1_child = self.worktree("v1-child")
+        hop_a = self.worktree("hop-a")
+        hop_b = self.worktree("hop-b")
+        hop_c = self.worktree("hop-c")
+        for wt in (v1_child, hop_a, hop_b, hop_c):
+            self.commit(f"work-{wt.name}", wt)
+            self.age(wt, days=15)
+        stale_iso = datetime.fromtimestamp(time.time() - 15 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        recent_iso = datetime.fromtimestamp(time.time() - 1 * 86400, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        db = Path(os.environ["AGENT_SWEEP_T3_DB"])
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE projection_threads (thread_id TEXT, parent_thread_id TEXT, worktree_path TEXT, updated_at TEXT, last_visited_at TEXT, deleted_at TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT)")
+        con.execute("CREATE TABLE task_folders (root TEXT, real_root TEXT, project_path TEXT, repositories_json TEXT)")
+        con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('v2-root', 'running')")
+        con.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('v2-mid', ?, NULL, ?)",
+                    (stale_iso, json.dumps({"id": "v2-mid", "parentThreadId": "v2-root", "worktreePath": str(self.repo), "updatedAt": stale_iso})))
+        con.execute("INSERT INTO projection_threads VALUES ('v1-leaf', 'v2-mid', ?, ?, NULL, NULL)", (str(v1_child), stale_iso))
+        con.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-hop-c', ?, NULL, ?)",
+                    (recent_iso, json.dumps({"id": "t-hop-c", "worktreePath": str(hop_c), "updatedAt": recent_iso})))
+        # Multi-hop companion chain in reverse order: (A, B) before (B, C).
+        con.execute("INSERT INTO task_folders VALUES (?, NULL, NULL, ?)", (str(hop_a), json.dumps([str(hop_b)])))
+        con.execute("INSERT INTO task_folders VALUES (?, NULL, NULL, ?)", (str(hop_b), json.dumps([str(hop_c)])))
+        con.commit()
+        con.close()
+
+        report, _ = self.run_sweep(apply=True, days=10)
+        for wt in (v1_child, hop_a, hop_b, hop_c):
+            self.assertIn("active in the last 10 days", self.line(report, f"{wt}\t"))
+            self.assertTrue(wt.exists(), wt)
+
+        # Malformed v1 last_visited_at must fail closed and keep the worktree.
+        con = sqlite3.connect(str(db))
+        con.execute("UPDATE projection_threads SET last_visited_at = 'not-a-date' WHERE thread_id = 'v1-leaf'")
+        con.commit()
+        con.close()
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
+        self.assertIn("T3 thread activity could not be checked", self.line(report, f"{v1_child}\t"))
+        self.assertTrue(v1_child.exists())
+
+    def test_untracked_dir_ignored_cache_does_not_reset_idle_and_tag_scan_timeout_fails_closed(self) -> None:
+        wt = self.worktree("old-untracked-fresh-nm")
+        self.age(wt, days=15)
+        draft = wt / "draft"
+        (draft / "node_modules" / "pkg").mkdir(parents=True)
+        (draft / "note.txt").write_text("old note")
+        (draft / "node_modules" / "pkg" / "index.js").write_text("fresh dep")
+        old = time.time() - 15 * 86400
+        os.utime(draft / "note.txt", (old, old))
+        os.utime(draft, (old, old))
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("\tremove\t", self.line(report, f"{wt}\t"))
+        self.assertFalse(wt.exists())
+
+        # Moving an old file into a fresh untracked directory updates the dir mtime and keeps the worktree.
+        moved_wt = self.worktree("old-file-moved-into-fresh-dir")
+        self.age(moved_wt, days=15)
+        fresh_dir = moved_wt / "reorg"
+        fresh_dir.mkdir()
+        (fresh_dir / "old-note.txt").write_text("moved today")
+        os.utime(fresh_dir / "old-note.txt", (old, old))
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("active in the last 10 days", self.line(report, f"{moved_wt}\t"))
+        self.assertTrue((fresh_dir / "old-note.txt").exists())
+
+        # Local tag enumeration timeout must fail closed (tags_on_remote -> False).
+        landed = self.landed_clone()
+        real_run = sweep_mod.run
+
+        def timeout_tags(args, *rest, **kw):
+            if "refs/tags" in args:
+                raise subprocess.TimeoutExpired(args, kw.get("timeout", 0))
+            return real_run(args, *rest, **kw)
+
+        sweep_mod.run = timeout_tags
+        self.addCleanup(setattr, sweep_mod, "run", real_run)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\tkeep\t", self.line(buf.getvalue(), f"{landed}\t"))
+        self.assertTrue(landed.exists())
+
+    def test_untracked_glob_dirname_with_ignored_secret_is_kept(self) -> None:
+        wt = self.worktree("glob-secret")
+        self.age(wt, days=15)
+        weird = wt / "[draft]*"
+        weird.mkdir()
+        (weird / "note.txt").write_text("hi")
+        (weird / ".gitignore").write_text(".env.local\n")
+        (weird / ".env.local").write_text("SECRET=1")
+        old = time.time() - 15 * 86400
+        for p in (weird / "note.txt", weird / ".gitignore", weird / ".env.local", weird):
+            os.utime(p, (old, old))
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("could be secrets", self.line(report, f"{wt}\t"))
+        self.assertTrue((weird / ".env.local").exists())
+
+    def test_gh_pr_list_truncation_emits_warning(self) -> None:
+        sh(self.repo, "git", "checkout", "-q", "-b", "squash-trunc")
+        tip = self.commit("squash-trunc-work")
+        sh(self.repo, "git", "push", "-q", "origin", "squash-trunc")
+        sh(self.repo, "git", "checkout", "-q", "main")
+        fake = self.tmp / "fake-gh-1000"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json\n"
+            f"items = [{{'headRefOid': {tip!r}, 'headRefName': 'squash-trunc', 'headRepository': {{'name': 'app'}}, 'headRepositoryOwner': {{'login': 'o'}}}}]\n"
+            "items += [{'headRefOid': f'{i:040x}', 'headRefName': f'b{i}', 'headRepository': {'name': 'app'}, 'headRepositoryOwner': {'login': 'o'}} for i in range(999)]\n"
+            "print(json.dumps(items))\n"
+        )
+        fake.chmod(0o755)
+        os.environ["AGENT_SWEEP_GH"] = str(fake)
+        report, _ = self.run_sweep(apply=False)
+        self.assertIn("merged-PR lookup failed", self.line(report, "github\twarning"))
+        self.assertIn("\tremove\t", self.line(report, "app:squash-trunc"))
+
+
+class AgentSweepPropertyTest(unittest.TestCase):
+    """Fast (<1s) pure-core property, fault-injection, and TOCTOU invariant tests."""
+
+    def _base_snap(self, kind: str = "worktree", **overrides) -> object:
+        now = 1_800_000_000.0
+        defaults = dict(
+            kind=kind, path="/wt/a", inside=True, locked=False, prunable_missing=False,
+            hosted_worktrees=0, busy=False, status_ok=True, dirty=False, blocker="",
+            raw_status="", branch="feat/x", sha="a" * 40, is_default_branch=False,
+            finished=False, last_activity=now - 20 * 86400, t3_verified=True,
+            t3_project=False, t3_held=False, t3_stamp=0.0, lost=(), stashes=0, tips=(),
+        )
+        defaults.update(overrides)
+        return sweep_mod.CheckoutSnapshot(**defaults)
+
+    def test_checkout_decision_safety_invariants_400_randomized_states(self) -> None:
+        rng = random.Random(20261207)
+        now = 1_800_000_000.0
+        for _ in range(400):
+            kind = rng.choice(("worktree", "clone"))
+            days = rng.choice((0, 3, 10, 14))
+            act = rng.choice((None, now - 30 * 86400, now - 5 * 86400, now - 10.0, now + 60.0))
+            t3_stamp = rng.choice((0.0, now - 30 * 86400, now - 1 * 86400))
+            snap = self._base_snap(
+                kind=kind,
+                inside=rng.choice((True, False)),
+                locked=rng.choice((True, False)),
+                prunable_missing=rng.choice((True, False)),
+                hosted_worktrees=rng.choice((0, 1, 3)),
+                busy=rng.choice((None, True, False)),
+                status_ok=rng.choice((True, False)),
+                dirty=rng.choice((True, False)),
+                blocker=rng.choice(("", "ignored file .env (could be secrets)", "nested repository sub")),
+                is_default_branch=rng.choice((True, False)),
+                finished=rng.choice((True, False)),
+                last_activity=act,
+                t3_verified=rng.choice((True, False)),
+                t3_project=rng.choice((True, False)),
+                t3_held=rng.choice((True, False)),
+                t3_stamp=t3_stamp,
+            )
+            dec = sweep_mod.decide_checkout(snap, days, now)
+            if dec.action == "prune":
+                self.assertEqual(kind, "worktree")
+                self.assertTrue(snap.prunable_missing and snap.inside and not snap.locked)
+            elif dec.action == "remove":
+                self.assertIs(snap.busy, False)
+                self.assertTrue(snap.status_ok and snap.last_activity is not None)
+                self.assertTrue(snap.t3_verified and not snap.t3_held)
+                self.assertEqual(snap.blocker, "")
+                if kind == "worktree":
+                    self.assertTrue(snap.inside and not snap.locked and not snap.is_default_branch)
+                else:
+                    self.assertEqual(snap.hosted_worktrees, 0)
+                    self.assertFalse(snap.t3_project)
+                expected_idle = max(snap.last_activity, snap.t3_stamp) < now - days * 86400
+                self.assertTrue(expected_idle or snap.finished)
+            else:
+                self.assertEqual(dec.action, "keep")
+                self.assertTrue(bool(dec.reason))
+
+    def test_toctou_recheck_rejects_every_single_field_mutation(self) -> None:
+        now = 1_800_000_000.0
+        for kind in ("worktree", "clone"):
+            first = self._base_snap(kind=kind, dirty=True, raw_status=" M a.txt", tips=(("feat/x", "a" * 40),))
+            first_dec = sweep_mod.decide_checkout(first, 10, now)
+            self.assertEqual(first_dec.action, "remove")
+            # Identical snapshot succeeds.
+            _, err = sweep_mod.recheck_checkout(first, first_dec, first, 10, now + 5)
+            self.assertIsNone(err)
+            # Disappearing worktree fails closed.
+            dec_none, err_none = sweep_mod.recheck_checkout(first, first_dec, None, 10, now + 5)
+            self.assertEqual(dec_none.action, "keep")
+            self.assertIsNotNone(err_none)
+            # Every adversarial mutation must abort removal.
+            mutations = [
+                {"sha": ""},
+                {"sha": "b" * 40},
+                {"branch": "other"},
+                {"dirty": False},
+                {"blocker": "ignored file .env (could be secrets)"},
+                {"raw_status": " D a.txt"},
+                {"stashes": 1},
+                {"tips": (("feat/x", "b" * 40),)},
+                {"busy": True},
+                {"busy": None},
+                {"status_ok": False},
+                {"last_activity": None},
+                {"last_activity": now - 60},
+                {"t3_verified": False},
+                {"t3_held": True},
+                {"t3_stamp": now - 60},
+            ] + ([{"locked": True}, {"inside": False}, {"is_default_branch": True}] if kind == "worktree"
+                 else [{"hosted_worktrees": 1}, {"t3_project": True}])
+            base_kw = dict(kind=kind, dirty=True, raw_status=" M a.txt", tips=(("feat/x", "a" * 40),))
+            for mut in mutations:
+                second = self._base_snap(**{**base_kw, **mut})
+                dec2, err2 = sweep_mod.recheck_checkout(first, first_dec, second, 10, now + 5)
+                self.assertEqual(dec2.action, "keep", f"{kind} mutation {mut} not rejected")
+                self.assertIsNotNone(err2, f"{kind} mutation {mut} returned no error")
+
+    def test_decide_node_modules_and_scratch_200_randomized_states(self) -> None:
+        rng = random.Random(99)
+        now = 1_800_000_000.0
+        cutoff = now - 3 * 86400
+        for _ in range(100):
+            snap = self._base_snap(
+                inside=rng.choice((True, False)), locked=rng.choice((True, False)),
+                busy=rng.choice((None, True, False)), status_ok=rng.choice((True, False)),
+                blocker=rng.choice(("", "ignored file .env (could be secrets)")),
+                last_activity=rng.choice((None, now - 20 * 86400, now - 100)),
+                t3_verified=rng.choice((True, False)), t3_held=rng.choice((True, False)),
+            )
+            dec = sweep_mod.decide_checkout(snap, 10, now)
+            has_nm = rng.choice((True, False))
+            if sweep_mod.decide_node_modules(snap, dec, has_nm):
+                self.assertTrue(has_nm and dec.action == "keep" and dec.idle and snap.inside and not snap.locked)
+                self.assertIs(snap.busy, False)
+                self.assertTrue(snap.status_ok and snap.t3_verified and not snap.t3_held)
+
+        sroots = frozenset({"/scratch"})
+        for _ in range(150):
+            entry = rng.choice(("/scratch/tool/job", "/scratch/tool/job-2", "/scratch/tool"))
+            ev = frozenset({entry})
+            cwds = rng.choice((None, frozenset(), frozenset({"/scratch/tool/job/sub"}), frozenset({"/scratch/tool/job-2"})))
+            t3_checked = rng.choice((True, False))
+            t3 = rng.choice((
+                None,
+                sweep_mod.T3State({}, {}, frozenset({"/scratch"})),
+                sweep_mod.T3State({"/scratch/tool/job": now - 100}, {}, frozenset()),
+                sweep_mod.T3State({}, {"/scratch/tool/job": now + 100}, frozenset()),
+                sweep_mod.T3State({}, {}, frozenset({"/scratch/tool/job"})),
+                sweep_mod.T3State({"/scratch/tool/job": now - 20 * 86400}, {}, frozenset()),
+            ))
+            mtime = rng.choice((now - 10 * 86400, now - 100))
+            verdict = sweep_mod.decide_scratch(ev, sroots, cwds, t3, t3_checked, mtime, cutoff, now)
+            if verdict == "remove":
+                self.assertIsNotNone(cwds)
+                self.assertFalse(t3_checked and t3 is None)
+                self.assertLess(mtime, cutoff)
+                self.assertFalse(sweep_mod.paths_under(cwds, ev))
+                if t3 is not None:
+                    self.assertFalse(any(sweep_mod.paths_under(ev, (p,)) for p in t3.projects if not sweep_mod.paths_under(sroots, (p,))))
+                    self.assertFalse(any(u > now and sweep_mod.paths_under(ev, (hp,)) for hp, u in t3.holds.items()))
+                    self.assertFalse(any(s >= cutoff and sweep_mod.paths_under(ev, (sp,)) for sp, s in t3.stamps.items()))
+
+    def test_t3_state_fault_injections_and_deep_graphs(self) -> None:
+        now = 1_800_000_000.0
+        old_iso = "2020-01-01T00:00:00Z"
+        pure_norm = lambda p: frozenset({os.path.normpath(p)})
+        base = {
+            "has_threads_table": True, "has_v1_visited": True,
+            "runs": [], "runtime_requests": [], "subagents": [], "task_folders": [],
+            "v1_threads": [], "v2_threads": [], "workflows": [], "projects": [],
+        }
+        # Every corrupt / partial DB shape must fail closed (None).
+        corrupt_cases = [
+            {**base, "has_threads_table": False},
+            {**base, "v2_threads": [("t1", old_iso, "{bad-json")]},
+            {**base, "v2_threads": [("t1", old_iso, "[]")]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": 123, "updatedAt": old_iso}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "taskFolders": "bad"}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "snoozedUntil": "bogus"}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lastVisitedAt": "bogus"}))]},
+            {**base, "v1_threads": [("/wt", old_iso, None, None, None, "bogus", "t1", None)]},
+            {**base, "v1_threads": [("/wt", "bogus", None, None, None, None, "t1", None)]},
+            {**base, "workflows": [(None, "running", None)]},
+            {**base, "workflows": [(None, "running", "{bad")]},
+            {**base, "workflows": [(None, "running", "[]")]},
+            {**base, "workflows": [(None, "running", json.dumps({"worktreePath": 123}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "parentThreadId": 123}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lineage": "bad"}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lineage": {"parentThreadId": 123}}))]},
+            {**base, "v1_threads": [("/wt", old_iso, None, None, None, None, "t1", 123)]},
+            {**base, "task_folders": [("/a", None, None, "{bad")]},
+            {**base, "task_folders": [("/a", None, None, "{}")]},
+        ]
+        for case in corrupt_cases:
+            self.assertIsNone(sweep_mod.build_t3_state(case, now, norm=pure_norm), case)
+
+        # Deep 1,500-node companion chain must propagate iteratively without RecursionError.
+        n = 1500
+        tfs = [(f"/wt/{i}", None, None, json.dumps([f"/wt/{i + 1}"])) for i in range(n)]
+        tfs.reverse()
+        deep = {
+            **base,
+            "runs": [("t-last", "running")],
+            "v2_threads": [("t-last", old_iso, json.dumps({"id": "t-last", "worktreePath": f"/wt/{n}", "updatedAt": old_iso}))],
+            "task_folders": tfs,
+        }
+        st = sweep_mod.build_t3_state(deep, now, norm=pure_norm)
+        self.assertIsNotNone(st)
+        self.assertTrue(st.held_for(frozenset({"/wt/0"}), now))
+
+    def test_path_boundary_and_github_slug_properties(self) -> None:
+        self.assertFalse(sweep_mod.is_same_or_under("/a/foo-bar", "/a/foo"))
+        self.assertTrue(sweep_mod.is_same_or_under("/a/foo/bar", "/a/foo"))
+        self.assertTrue(sweep_mod.is_same_or_under("/a/foo", "/a/foo/"))
+        self.assertTrue(sweep_mod.is_same_or_under("/anything", "/"))
+        for url, want in (
+            ("https://github.com/org/repo.git", "org/repo"),
+            ("https://github.com/org/repo/", "org/repo"),
+            ("git@github.com:org/repo.git", "org/repo"),
+            ("ssh://git@github.com/org/repo.git", "org/repo"),
+            ("https://evil-github.com/org/repo.git", None),
+            ("https://gitlab.com/org/repo.git", None),
+        ):
+            m = sweep_mod.GITHUB_SLUG.search(url)
+            self.assertEqual(m.group(1) if m else None, want, url)
 
 
 if __name__ == "__main__":

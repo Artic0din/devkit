@@ -1,26 +1,9 @@
 #!/usr/bin/env python3
-"""Report agent leftovers (worktrees, branches, stale node_modules, unavailable
-simulators) and, with --apply, remove only what is provably safe.
-
-A finished worktree (clean, and its tip is a merged PR's head or its branch's
-remote was deleted after merging) is removed at any age; any worktree idle for
---days (default 10, aligned with T3 Code's storageCleanup.worktreeAfterDays) is
-dead and removed with its branch, uncommitted and unmerged work included. Either
-way it must sit inside the scanned folders, is not on the default branch, and
-has no ignored file or folder outside rebuildable folders that looks like a
-secret (see secret_file; .env templates don't count). Locked worktrees, active
-or snoozed T3 Code threads, and ones a process works in are kept. Full clones in
-the shared worktree folder follow the same rules and are kept while they host
-worktrees; clones elsewhere are never removed. A branch with no worktree is
-removed only when it is merged: its tip is an ancestor of origin's default
-branch, or a merged PR on GitHub has exactly that tip as its head (squash
-merges). Xcode DerivedData folders no build touched for 7 days are removed, and
-so are scratch entries idle for --scratch-days (default 3), except agent-job
-folders: a job whose runner and command are gone
-(none holds its lock) has exactly what it recorded removed, its Colima profile
-and disk included, at any age.
+"""Report agent leftovers (worktrees, clones, branches, stale node_modules,
+scratch, DerivedData, unavailable simulators) and with --apply remove only
+what is provably safe. Every unreadable, corrupt, timed-out, or racing probe
+fails closed and keeps the target.
 """
-
 from __future__ import annotations
 
 import argparse
@@ -29,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -36,104 +20,445 @@ from stat import S_ISREG
 import subprocess
 import sys
 import time
-from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-# The shared worktree folder and project checkouts, plus older places agents and apps left worktrees.
-DEFAULT_ROOTS = ["~/Metisary/Enviroment/worktrees", "~/Metisary/Projects", "~/Development", "~/.cursor/worktrees",
-                 "~/.codex/worktrees", "~/.t3/worktrees", "~/conductor", "~/orca", "~/emdash", "/private/tmp"]
-SKIP_DIRS = {"node_modules", ".build", "DerivedData", "Pods", ".venv"}
-# Ignored folders that rebuild themselves; nothing inside them keeps a worktree.
-REBUILDABLE = SKIP_DIRS | {"dist", "build", ".next", ".turbo", ".cache", "coverage", "__pycache__", ".ruff_cache",
-                           ".pytest_cache", ".mypy_cache", "test-results", ".deriveddata", ".vite-hooks",
-                           ".spm-packages"}
-# Ignored generated output: XcodeGen projects.
+DEFAULT_ROOTS = [
+    "~/Metisary/Enviroment/worktrees", "~/Metisary/Projects", "~/Development",
+    "~/.cursor/worktrees", "~/.codex/worktrees", "~/.t3/worktrees",
+    "~/conductor", "~/orca", "~/emdash", "/private/tmp",
+]
+SKIP_DIRS = frozenset({"node_modules", ".build", "DerivedData", "Pods", ".venv"})
+REBUILDABLE = SKIP_DIRS | {
+    "dist", "build", ".next", ".turbo", ".cache", "coverage", "__pycache__", ".ruff_cache",
+    ".pytest_cache", ".mypy_cache", "test-results", ".deriveddata", ".vite-hooks", ".spm-packages",
+}
 REBUILDABLE_SUFFIXES = (".xcodeproj",)
-# Virtual environments such as venv, .venv314 or .venv3.12, not .venv-secrets; only with a pyvenv.cfg,
-# since a checkout named venv holds commits.
 VENV_NAME = re.compile(r"\.?venv[\d.]*")
-# An ignored file that may hold credentials keeps a worktree; any other ignored file is local output,
-# and keeping worktrees for build logs and tool caches filled the fleet's disks.
-# Folder names count too: secrets/, keys/ and .ssh/ hold files with ordinary names.
-SECRET_NAMES = {".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".pgpass", ".yarnrc.yml", "kubeconfig",
-                "auth.json", "local.settings.json", "settings.local.json", ".ssh", ".aws", ".gnupg", ".kube"}
-SECRET_SUFFIXES = (".pem", ".crt", ".cer", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".mobileprovision",
-                   ".ppk", ".der")
-SECRET_WORDS = (".tfstate", "secret", "token", "credential", "password", "keychain", "privatekey", "apikey",
-                "accesskey", "vars", "id_rsa", "id_dsa", "id_ecdsa",
-                "id_ed25519", "service-account", "serviceaccount", "adminsdk")
+SECRET_NAMES = frozenset({
+    ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".pgpass", ".yarnrc.yml",
+    "kubeconfig", "auth.json", "local.settings.json", "settings.local.json", ".ssh", ".aws", ".gnupg", ".kube",
+})
+SECRET_SUFFIXES = (".pem", ".crt", ".cer", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".mobileprovision", ".ppk", ".der")
+SECRET_WORDS = (
+    ".tfstate", "secret", "token", "credential", "password", "keychain", "privatekey", "apikey",
+    "accesskey", "vars", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "service-account", "serviceaccount", "adminsdk",
+)
 TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
-# "key" or "keys" as a whole word (gcp-key.json, api_key, keys/), not keyboard or monkey.
 KEY_WORD = re.compile(r"(?<![a-z])keys?(?![a-z])")
+UNREADABLE = re.compile(r"(?:could not open directory|unable to access) '([^']+)'")
+GITHUB_SLUG = re.compile(r"(?:^|[:/@])github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
+SCRATCH_ROOT, CLONE_ROOT = "~/Metisary/Enviroment/scratch", "~/Metisary/Enviroment/worktrees"
+DERIVED_DATA = "~/Library/Developer/Xcode/DerivedData"
+SCRATCH_IDLE_DAYS, SCRATCH_DEPTH, DERIVED_DATA_IDLE_DAYS, DEFAULT_IDLE_DAYS = 3, 3, 7, 10
+FETCH_TIMEOUT_S, PR_LIST_LIMIT = 60, 1000
+TERMINAL_RUNS = frozenset({"completed", "failed", "cancelled", "interrupted", "stopped"})
+TERMINAL_REQS = frozenset({"resolved", "cancelled", "dismissed", "completed", "failed"})
+TERMINAL_WFS = frozenset({"completed", "failed", "cancelled"})
 
 
-def rebuildable(path: Path) -> bool:
-    # Check for a link first: following one into a folder we can't enter raises on Python 3.13 and older.
-    if path.is_symlink() or not path.is_dir():
-        return False
-    if VENV_NAME.fullmatch(path.name):
-        return (path / "pyvenv.cfg").is_file()
-    return path.name in REBUILDABLE or path.name.endswith(REBUILDABLE_SUFFIXES)
+def _load_agent_job():
+    loader = importlib.machinery.SourceFileLoader("agent_job", str(Path(__file__).resolve().with_name("agent-job")))
+    spec = importlib.util.spec_from_loader("agent_job", loader)
+    assert spec
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+agent_job = _load_agent_job()
+
+
+# --- Pure domain model & decision engine (zero I/O) ---
+
+def path_variants(raw: str, resolve: bool = True) -> FrozenSet[str]:
+    clean = os.path.normpath(raw)
+    keys = {clean}
+    if resolve:
+        try:
+            p = Path(clean)
+            if p.exists():
+                keys.add(str(p.resolve()))
+        except OSError:
+            pass
+    return frozenset(keys)
+
+
+def is_same_or_under(child: str, parent: str) -> bool:
+    p, c = ("/" if parent == "/" else parent.rstrip("/")), ("/" if child == "/" else child.rstrip("/"))
+    return c == p or c.startswith("/" if p == "/" else p + "/")
+
+
+def paths_under(children: Iterable[str], parents: Iterable[str]) -> bool:
+    pset = tuple(parents)
+    return any(is_same_or_under(c, p) for c in children for p in pset)
 
 
 def secret_file(name: str) -> bool:
     n = name.lower()
-    # Only .env templates are known safe; deploy-key.pem.example could still be a real key.
     if ".env" in n and not n.endswith(TEMPLATE_SUFFIXES):
         return True
-    return (n in SECRET_NAMES or n.endswith(SECRET_SUFFIXES) or any(word in n for word in SECRET_WORDS)
-            or bool(KEY_WORD.search(n)))
+    return n in SECRET_NAMES or n.endswith(SECRET_SUFFIXES) or any(w in n for w in SECRET_WORDS) or bool(KEY_WORD.search(n))
 
 
-SCRATCH_ROOT = "~/Metisary/Enviroment/scratch"
-SCRATCH_IDLE_DAYS = 3  # Scratch is throwaway; a short window keeps it from filling the small disks.
-# Full clones agents made in the shared worktree folder follow the worktree rules; clones elsewhere are kept.
-CLONE_ROOT = "~/Metisary/Enviroment/worktrees"
-DERIVED_DATA = "~/Library/Developer/Xcode/DerivedData"
-DERIVED_DATA_IDLE_DAYS = 7
-SCRATCH_DEPTH = 3  # e.g. claude/claude-501/<project>/<session>: descend past active parents
-DEFAULT_IDLE_DAYS = 10  # Match T3 Code storageCleanup.worktreeAfterDays so snoozed threads keep worktrees.
-FETCH_TIMEOUT_S = 60
-TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
-TERMINAL_WORKFLOW_STATUSES = {"completed", "failed", "cancelled"}
+def iso_epoch(value: object) -> Optional[float]:
+    if value is None or value == "":
+        return 0.0
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        ep = datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        return ep if ep > 0 else None
+    except ValueError:
+        return None
 
 
-def load_agent_job():
-    loader = importlib.machinery.SourceFileLoader("agent_job", str(Path(__file__).resolve().with_name("agent-job")))
-    spec = importlib.util.spec_from_loader("agent_job", loader)
-    assert spec
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+class T3State(NamedTuple):
+    stamps: Dict[str, float]
+    holds: Dict[str, float]
+    projects: FrozenSet[str]
+
+    def _overlaps(self, targets: FrozenSet[str], path: str) -> bool:
+        return any(is_same_or_under(t, path) or is_same_or_under(path, t) for t in targets)
+
+    def stamp_for(self, targets: FrozenSet[str]) -> float:
+        return max((s for k, s in self.stamps.items() if self._overlaps(targets, k)), default=0.0)
+
+    def held_for(self, targets: FrozenSet[str], now: float) -> bool:
+        return any(u > now and self._overlaps(targets, hp) for hp, u in self.holds.items())
+
+    def has_project(self, targets: FrozenSet[str], root_vars: FrozenSet[str]) -> bool:
+        return any(
+            is_same_or_under(pp, p) or (is_same_or_under(p, pp) and any(is_same_or_under(pp, r) and pp != r for r in root_vars))
+            for pp in self.projects for p in targets
+        )
 
 
-agent_job = load_agent_job()
+class CheckoutState(NamedTuple):
+    dirty: bool
+    blocker: str
+    dirty_paths: Tuple[str, ...]
+    raw_status: str
 
+
+class CheckoutSnapshot(NamedTuple):
+    kind: str  # "worktree" or "clone"
+    path: str
+    inside: bool
+    locked: bool
+    prunable_missing: bool
+    hosted_worktrees: int
+    busy: Optional[bool]
+    status_ok: bool
+    dirty: bool
+    blocker: str
+    raw_status: str
+    branch: str
+    sha: str
+    is_default_branch: bool
+    finished: bool
+    last_activity: Optional[float]
+    t3_verified: bool
+    t3_project: bool
+    t3_held: bool
+    t3_stamp: float
+    lost: Tuple[str, ...] = ()
+    stashes: int = 0
+    tips: Tuple[Tuple[str, str], ...] = ()
+
+
+class CheckoutDecision(NamedTuple):
+    action: str  # "keep", "remove", "prune"
+    reason: str
+    idle: bool
+    remove_dirty: bool
+
+
+def _load_typed_json(val: object, expected: type):
+    try:
+        obj = json.loads(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return obj if isinstance(obj, expected) else None
+
+
+def _merge_companions(groups: Sequence[Set[str]], stamps: Dict[str, float], holds: Dict[str, float]) -> None:
+    parent: Dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    for grp in groups:
+        items = list(grp)
+        if not items:
+            continue
+        r0 = find(items[0])
+        parent.setdefault(r0, r0)
+        for it in items[1:]:
+            r1 = find(it)
+            if r1 != r0:
+                parent[r1] = r0
+    comps: Dict[str, List[str]] = {}
+    for node in parent:
+        comps.setdefault(find(node), []).append(node)
+    for nodes in comps.values():
+        best_s = max((stamps.get(p, 0.0) for p in nodes), default=0.0)
+        best_h = max((holds.get(p, 0.0) for p in nodes), default=0.0)
+        for p in nodes:
+            if best_s > 0:
+                stamps[p] = max(stamps.get(p, 0.0), best_s)
+            if best_h > 0:
+                holds[p] = max(holds.get(p, 0.0), best_h)
+
+
+def build_t3_state(
+    raw: Dict[str, object], now: float, norm: Callable[[str], FrozenSet[str]] = path_variants
+) -> Optional[T3State]:
+    """Build immutable T3 activity/hold/project state from parsed DB rows; None fails closed."""
+    if not raw.get("has_threads_table"):
+        return None
+    stamps: Dict[str, float] = {}
+    holds: Dict[str, float] = {}
+    projects: Set[str] = set()
+    held_threads: Set[str] = set()
+    children: Dict[str, List[str]] = {}
+
+    def add_hold(p: object) -> bool:
+        if p is None or p == "":
+            return True
+        if not isinstance(p, str):
+            return False
+        if p.strip():
+            for k in norm(p.strip()):
+                holds[k] = float("inf")
+        return True
+
+    for rows, terminal in ((raw.get("runs", ()), TERMINAL_RUNS), (raw.get("runtime_requests", ()), TERMINAL_REQS)):
+        for tid, st in rows:
+            if tid is not None and not isinstance(tid, str):
+                return None
+            if tid and str(st or "").lower() not in terminal:
+                held_threads.add(tid)
+    for ptid, ctid, dstate in raw.get("subagents", ()):
+        if (ptid is not None and not isinstance(ptid, str)) or (ctid is not None and not isinstance(ctid, str)):
+            return None
+        if ctid and str(dstate or "").lower() == "pending":
+            held_threads.add(ctid)
+        if ptid and ctid:
+            children.setdefault(ptid, []).append(ctid)
+
+    # Normalize v1 + v2 rows into one unified list before propagating transitive thread holds.
+    threads = []
+    has_v1_vis = bool(raw.get("has_v1_visited"))
+    for wt_p, upd, usr, snz_at, snz_until, visited, tid, ptid in raw.get("v1_threads", ()):
+        if (tid is not None and not isinstance(tid, str)) or (ptid is not None and not isinstance(ptid, str)):
+            return None
+        pids = [ptid] if ptid else []
+        threads.append((tid or None, pids, [wt_p], (upd, usr, snz_at, snz_until), snz_until, visited, has_v1_vis, False))
+    for row_tid, upd, raw_json in raw.get("v2_threads", ()):
+        pl = _load_typed_json(raw_json, dict)
+        if pl is None:
+            return None
+        if row_tid is not None and not isinstance(row_tid, str):
+            return None
+        pl_id = pl.get("id")
+        if pl_id is not None and not isinstance(pl_id, str):
+            return None
+        tid = row_tid or pl_id or None
+        lin = pl.get("lineage")
+        if lin is not None and not isinstance(lin, dict):
+            return None
+        raw_pids = (pl.get("parentThreadId"), lin.get("parentThreadId") if lin else None)
+        if any(p is not None and not isinstance(p, str) for p in raw_pids):
+            return None
+        pids = [p for p in raw_pids if p]
+        tfs = pl.get("taskFolders")
+        if tfs is not None and not isinstance(tfs, list):
+            return None
+        paths: List[object] = [pl.get("worktreePath")] + ([tf.get("path") for tf in tfs if isinstance(tf, dict) and tf.get("path")] if tfs else [])
+        ts = (upd, pl.get("updatedAt"), pl.get("latestUserMessageAt"), pl.get("snoozedAt"), pl.get("snoozedUntil"), pl.get("lastSnoozeWakeAt"))
+        threads.append((tid, pids, paths, ts, pl.get("snoozedUntil"), pl.get("lastVisitedAt"), True, bool(pl.get("pendingRuntimeRequest"))))
+
+    for tid, pids, *_ in threads:
+        if tid:
+            for p in pids:
+                children.setdefault(p, []).append(tid)
+    stack = list(held_threads)
+    while stack:
+        for kid in children.get(stack.pop(), ()):
+            if kid not in held_threads:
+                held_threads.add(kid)
+                stack.append(kid)
+
+    for tid, pids, paths, ts, snz_until, visited, check_vis, extra_hold in threads:
+        su, lv = iso_epoch(snz_until), (iso_epoch(visited) if check_vis else 0.0)
+        if su is None or lv is None:
+            return None
+        held = su > now or (su > 0 and check_vis and lv < su) or extra_hold or (tid in held_threads) or any(p in held_threads for p in pids)
+        for p_item in paths:
+            if p_item is None or p_item == "":
+                continue
+            if not isinstance(p_item, str):
+                return None
+            eps = [iso_epoch(t) for t in ts]
+            if any(e is None for e in eps) or not any(e and e > 0 for e in eps):
+                return None
+            stamp = max(e for e in eps if e)
+            for k in norm(p_item):
+                stamps[k] = max(stamps.get(k, 0.0), stamp)
+            if held:
+                add_hold(p_item)
+
+    for wf_path, wf_status, wf_json in raw.get("workflows", ()):
+        if wf_path is None:
+            wf = _load_typed_json(wf_json, dict)
+            if wf is None:
+                return None
+            if str(wf_status or wf.get("status") or "").lower() not in TERMINAL_WFS:
+                for pk in ("worktreePath", "workspaceRoot", "cwd"):
+                    if not add_hold(wf.get(pk)):
+                        return None
+        elif not isinstance(wf_path, str):
+            return None
+        elif str(wf_status or "").lower() not in TERMINAL_WFS:
+            if not add_hold(wf_path):
+                return None
+
+    for proot in raw.get("projects", ()):
+        if isinstance(proot, str) and proot.strip():
+            projects.update(norm(proot.strip()))
+
+    groups: List[Set[str]] = []
+    for tf_root, tf_real, tf_proj, tf_repos in raw.get("task_folders", ()):
+        grp: Set[str] = {k for rp in (tf_root, tf_real, tf_proj) if isinstance(rp, str) and rp.strip() for k in norm(rp.strip())}
+        if isinstance(tf_repos, str) and tf_repos.strip():
+            repos_val = _load_typed_json(tf_repos, list)
+            if repos_val is None:
+                return None
+            for item in repos_val:
+                if isinstance(item, str) and item.strip():
+                    grp.update(norm(item.strip()))
+                elif isinstance(item, dict):
+                    for rk in ("worktreePath", "path", "root", "realRoot", "workspaceRoot"):
+                        if isinstance(item.get(rk), str) and item[rk].strip():
+                            grp.update(norm(item[rk].strip()))
+        if grp:
+            groups.append(grp)
+    _merge_companions(groups, stamps, holds)
+    return T3State(stamps=stamps, holds=holds, projects=frozenset(projects))
+
+
+def decide_scratch(
+    entry_vars: FrozenSet[str], scratch_roots: FrozenSet[str], cwds: Optional[FrozenSet[str]],
+    t3: Optional[T3State], t3_checked: bool, mtime: float, cutoff: float, now: float,
+) -> str:
+    if cwds is None or (t3_checked and t3 is None) or paths_under(cwds, entry_vars):
+        return "keep"
+    descend = False
+    if t3 is not None:
+        active = ([pp for pp in t3.projects if not paths_under(scratch_roots, (pp,))]
+                  + [hp for hp, u in t3.holds.items() if u > now]
+                  + [sp for sp, s in t3.stamps.items() if s >= cutoff])
+        if any(paths_under(entry_vars, (p,)) for p in active):
+            return "keep"
+        descend = any(paths_under((p,), entry_vars) for p in active)
+    return "descend" if (descend or mtime >= cutoff) else "remove"
+
+
+def decide_checkout(snap: CheckoutSnapshot, days: int, now: float) -> CheckoutDecision:
+    if snap.kind == "worktree" and snap.prunable_missing and snap.inside and not snap.locked:
+        return CheckoutDecision("prune", "folder already gone", False, False)
+    idle = snap.t3_verified and snap.last_activity is not None and max(snap.last_activity, snap.t3_stamp) < now - days * 86400
+    guards = (
+        (snap.kind == "worktree" and not snap.inside, "outside the scanned folders"),
+        (snap.kind == "worktree" and snap.locked, "locked"),
+        (snap.kind == "clone" and snap.hosted_worktrees > 0, f"hosts {snap.hosted_worktrees} worktree(s)"),
+        (snap.busy is None, "running processes could not be checked"),
+        (bool(snap.busy), "a process may be working in it"),
+        (not snap.status_ok or snap.last_activity is None, "git status failed"),
+        (snap.kind == "worktree" and snap.is_default_branch, "default branch"),
+        (not snap.t3_verified, "T3 thread activity could not be checked"),
+        (snap.kind == "clone" and snap.t3_project, "T3 project folder"),
+        (snap.t3_held or (not idle and not snap.finished), f"active in the last {days} days"),
+        (bool(snap.blocker), snap.blocker),
+    )
+    for blocked, reason in guards:
+        if blocked:
+            return CheckoutDecision("keep", reason, idle, False)
+    lost_str = f"discards {', '.join(snap.lost)}" if snap.lost else "merged"
+    age = f"idle {days}+ days" if idle else "merged"
+    why = f"{age} ({lost_str})" if snap.kind == "clone" else f"{age} ({snap.branch or 'detached'}; {lost_str})"
+    return CheckoutDecision("remove", why, idle, snap.dirty)
+
+
+def recheck_checkout(
+    first: CheckoutSnapshot, first_dec: CheckoutDecision, second: Optional[CheckoutSnapshot], days: int, now: float
+) -> Tuple[CheckoutDecision, Optional[str]]:
+    if second is None:
+        why = f"active in the last {days} days"
+        return CheckoutDecision("keep", why, False, False), why
+    second_dec = decide_checkout(second, days, now)
+    if second_dec.action != "remove":
+        return second_dec, second_dec.reason
+    mutated = (
+        not second.sha or second.sha != first.sha or second.branch != first.branch or second.dirty != first.dirty
+        or second.blocker != first.blocker or second.raw_status != first.raw_status or second.stashes != first.stashes
+        or second.tips != first.tips or second_dec.idle != first_dec.idle
+    )
+    if mutated:
+        why = "new commits or edits" if first.kind == "clone" else f"active in the last {days} days"
+        return CheckoutDecision("keep", why, False, False), why
+    return second_dec, None
+
+
+def decide_node_modules(snap: CheckoutSnapshot, dec: CheckoutDecision, has_nm: bool) -> bool:
+    return (dec.action == "keep" and snap.inside and dec.idle and snap.t3_verified and not snap.t3_held
+            and snap.busy is False and snap.status_ok and not snap.locked and has_nm)
+
+
+# --- I/O boundary: shell, Git, filesystem, lsof, GitHub, T3 SQLite ---
 
 def run(args: List[str], cwd: Optional[Path] = None, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
+def _safe_run(args: List[str], cwd: Optional[Path] = None, timeout: int = 60) -> Optional[subprocess.CompletedProcess]:
+    try:
+        return run(args, cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def git(repo: Path, *args: str, timeout: int = 60) -> str:
-    out = run(["git", "-C", str(repo), *args], timeout=timeout)
-    return out.stdout.strip() if out.returncode == 0 else ""
+    out = _safe_run(["git", "-C", str(repo), *args], timeout=timeout)
+    return out.stdout.strip() if out and out.returncode == 0 else ""
 
 
 def git_ok(repo: Path, *args: str) -> bool:
-    return run(["git", "-C", str(repo), *args]).returncode == 0
+    out = _safe_run(["git", "-C", str(repo), *args])
+    return bool(out and out.returncode == 0)
 
 
 def size_kb(path: Path) -> int:
-    out = run(["du", "-sk", str(path)], timeout=600)
-    return int(out.stdout.split()[0]) if out.returncode == 0 and out.stdout else 0
+    out = _safe_run(["du", "-sk", str(path)], timeout=600)
+    return int(out.stdout.split()[0]) if out and out.returncode == 0 and out.stdout else 0
 
 
 def human(kb: int) -> str:
     return f"{kb / 1048576:.1f}G" if kb >= 1048576 else f"{kb / 1024:.0f}M"
 
 
+def rebuildable(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    return (path / "pyvenv.cfg").is_file() if VENV_NAME.fullmatch(path.name) else (
+        path.name in REBUILDABLE or path.name.endswith(REBUILDABLE_SUFFIXES)
+    )
+
+
 def find_repos(roots: List[Path], depth: int = 4) -> List[Path]:
-    """Return one path per distinct repository (its common git dir's parent work tree)."""
     commons: Dict[str, Path] = {}
     for root in roots:
         if not root.is_dir():
@@ -146,33 +471,24 @@ def find_repos(roots: List[Path], depth: int = 4) -> List[Path]:
                 if common and common not in commons:
                     commons[common] = d
                 continue
-            if level >= depth:
-                continue
-            try:
-                kids = [k for k in d.iterdir() if k.is_dir() and not k.is_symlink() and k.name not in SKIP_DIRS]
-            except OSError:
-                continue
-            stack.extend((k, level + 1) for k in kids)
+            if level < depth:
+                try:
+                    stack.extend((k, level + 1) for k in d.iterdir()
+                                 if k.is_dir() and not k.is_symlink() and k.name not in SKIP_DIRS)
+                except OSError:
+                    pass
     return list(commons.values())
 
 
-def process_cwds() -> Optional[List[str]]:
-    """Working directories of this user's processes, or None if they can't be read."""
-    try:
-        out = run(["lsof", "-a", "-d", "cwd", "-Fn", "-u", str(os.getuid())], timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+def process_cwds() -> Optional[FrozenSet[str]]:
+    out = _safe_run(["lsof", "-a", "-d", "cwd", "-Fn", "-u", str(os.getuid())], timeout=60)
+    if not out or out.returncode != 0:
         return None
-    paths = [line[1:] for line in out.stdout.splitlines() if line.startswith("n")]
-    return paths if out.returncode == 0 and paths else None
-
-
-UNREADABLE = re.compile(r"(?:could not open directory|unable to access) '([^']+)'")
+    paths = {v for l in out.stdout.splitlines() if l.startswith("n") and l[1:] for v in path_variants(l[1:])}
+    return frozenset(paths) if paths else None
 
 
 def walk_blocker(wt: Path, entry: str, check_secrets: bool = True) -> str:
-    """Why an entry git reports must be kept: a nested repository (git can't see its ignored files),
-    a folder that can't be read, or with check_secrets a file or folder that looks like a secret. '' if none, or if it sits in a rebuildable folder (package checkouts there are
-    nested repositories too)."""
     parts = entry.rstrip("/").split("/")
     if any(rebuildable(wt.joinpath(*parts[: i + 1])) for i in range(len(parts))):
         return ""
@@ -189,449 +505,50 @@ def walk_blocker(wt: Path, entry: str, check_secrets: bool = True) -> str:
         secret = next((name for name in dirs + files if secret_file(name)), None)
         if check_secrets and secret:
             return f"ignored file {(Path(root) / secret).relative_to(wt)} (could be secrets)"
-    if errors:
-        return f"unreadable folder {Path(errors[0].filename or top).relative_to(wt)}"
-    return ""
+    return f"unreadable folder {Path(errors[0].filename or top).relative_to(wt)}" if errors else ""
 
 
 def ignored_inside(wt: Path, entry: str) -> str:
-    """A blocker among ignored files in an untracked folder: git status reports the folder whole,
-    and untracked work itself is discarded once a worktree is dead."""
     if not entry.endswith("/"):
         return ""
-    out = run(["git", "-C", str(wt), "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
-               "--", entry])
-    unreadable = UNREADABLE.search(out.stderr)
-    if out.returncode != 0 or unreadable:
+    out = _safe_run(["git", "-C", str(wt), "ls-files", "-z", "--others", "--ignored",
+                     "--exclude-standard", "--directory", "--", f":(literal){entry}"])
+    unreadable = UNREADABLE.search(out.stderr) if out else None
+    if not out or out.returncode != 0 or unreadable:
         return f"unreadable folder {unreadable.group(1) if unreadable else entry}"
     return next((why for why in (walk_blocker(wt, e) for e in out.stdout.split("\0") if e) if why), "")
 
 
-def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
-    """(has uncommitted changes, why its files must be kept or ''), or None if git couldn't tell."""
-    out = run(["git", "-C", str(wt), "status", "--porcelain", "-z", "--ignored"])
-    if out.returncode != 0:
+def _inspect_checkout(wt: Path) -> Optional[CheckoutState]:
+    out = _safe_run(["git", "-C", str(wt), "status", "--porcelain", "-z", "--ignored"])
+    if not out or out.returncode != 0:
         return None
-    if (wt / ".gitmodules").exists():
-        return True, "has submodules (git can't see their ignored files)"
-    # git leaves a folder or ignore file it can't read out of its answer and only warns about it.
-    unreadable = UNREADABLE.search(out.stderr)
-    if unreadable:
-        return True, f"unreadable folder {unreadable.group(1)}"
-    dirty = False
+    blocker = "has submodules (git can't see their ignored files)" if (wt / ".gitmodules").exists() else ""
+    if not blocker and (m := UNREADABLE.search(out.stderr)):
+        blocker = f"unreadable folder {m.group(1)}"
+    dirty, dirty_paths, raw_tokens = bool(blocker), [], []
     tokens = iter(out.stdout.split("\0"))
     for tok in tokens:
         if not tok:
             continue
         code, entry = tok[:2], tok[3:]
-        if code[0] in "RC":
-            next(tokens, None)  # -z puts a rename's original path in its own field
+        orig = next(tokens, None) if code[0] in "RC" else None
         if code == "!!":
-            why = walk_blocker(wt, entry)
+            why = "" if blocker else walk_blocker(wt, entry)
         else:
             dirty = True
-            why = walk_blocker(wt, entry, check_secrets=False) or ignored_inside(wt, entry)
-        if why:
-            return dirty, why
-    return dirty, ""
+            dirty_paths.append(entry)
+            raw_tokens.extend((tok, orig) if orig is not None else (tok,))
+            why = "" if blocker else (walk_blocker(wt, entry, check_secrets=False) or ignored_inside(wt, entry))
+        if why and not blocker:
+            blocker = why
+    return CheckoutState(dirty, blocker, tuple(dirty_paths), "\0".join(raw_tokens))
 
 
-def default_ref(repo: Path) -> Optional[str]:
-    ref = git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if ref:
-        return ref
-    for name in ("refs/remotes/origin/main", "refs/remotes/origin/master"):
-        if git_ok(repo, "rev-parse", "--verify", "--quiet", name):
-            return name
-    return None
-
-
-def merged_pr_heads(repo: Path) -> Optional[Dict[str, Set[str]]]:
-    """Head SHA -> head branch names of merged PRs whose head repository is this one (not a fork), so
-    squash-merged branches can be recognised. None when the lookup failed."""
-    url = git(repo, "remote", "get-url", "origin")
-    if "github.com" not in url:
-        return {}
-    slug = url.split("github.com")[-1].lstrip(":/").removesuffix(".git")
-    gh = os.environ.get("AGENT_SWEEP_GH", "gh")
-    try:
-        out = run([gh, "pr", "list", "-R", slug, "--state", "merged", "--limit", "1000",
-                   "--json", "headRefOid,headRefName,headRepository,headRepositoryOwner"], timeout=120)
-        if out.returncode != 0:
-            return None
-        heads: Dict[str, Set[str]] = {}
-        for pr in json.loads(out.stdout or "[]"):
-            head = f'{(pr.get("headRepositoryOwner") or {}).get("login", "")}/{(pr.get("headRepository") or {}).get("name", "")}'
-            if head.lower() == slug.lower():
-                heads.setdefault(pr["headRefOid"], set()).add(pr.get("headRefName", ""))
-        return heads
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-
-
-class Repo:
-    def __init__(self, path: Path, fetch: bool) -> None:
-        self.path = path
-        self.fetch_failed = False
-        if fetch:
-            try:
-                done = run(["git", "-C", str(path), "fetch", "--prune", "--quiet", "origin"], timeout=FETCH_TIMEOUT_S)
-                self.fetch_failed = done.returncode != 0
-            except subprocess.TimeoutExpired:
-                self.fetch_failed = True
-        self.base = default_ref(path)
-        self.pr_heads: Optional[Dict[str, Set[str]]] = None
-        self.pr_lookup_failed = False
-
-    def merged(self, sha: str) -> bool:
-        # Stale refs or an unknown default branch can't prove anything is merged.
-        if self.fetch_failed or not self.base:
-            return False
-        if git_ok(self.path, "merge-base", "--is-ancestor", sha, self.base):
-            return True
-        return sha in self.prs()
-
-    def prs(self) -> Dict[str, Set[str]]:
-        if self.pr_heads is None:
-            heads = merged_pr_heads(self.path)
-            self.pr_lookup_failed = heads is None
-            self.pr_heads = heads or {}
-        return self.pr_heads
-
-    def finished(self, sha: str, branch: str) -> bool:
-        """This branch's own work landed: its merged PR, or its own remote branch deleted after
-        merging. A fresh worktree on the default branch, or a new branch started from another
-        branch's merged tip, is not finished."""
-        if not branch or not self.merged(sha):
-            return False
-        # The branch's oldest reflog entry is where it was created; no commits since means no work.
-        created = git(self.path, "reflog", "show", "--format=%H", f"refs/heads/{branch}").splitlines()
-        if not created or created[-1] == sha:
-            return False
-        if branch in self.prs().get(sha, set()):
-            return True
-        upstream = git(self.path, "for-each-ref", "--format=%(upstream:short) %(upstream:track)", f"refs/heads/{branch}")
-        return upstream == f"origin/{branch} [gone]"
-
-    def unpushed(self, sha: str) -> int:
-        out = git(self.path, "rev-list", "--count", sha, "--not", "--remotes")
-        return int(out or 0)
-
-
-def worktrees(repo: Path) -> List[Dict[str, str]]:
-    items, cur = [], {}
-    for line in git(repo, "worktree", "list", "--porcelain").splitlines() + [""]:
-        if not line:
-            if cur:
-                items.append(cur)
-            cur = {}
-            continue
-        key, _, value = line.partition(" ")
-        cur[key] = value or "1"
-    return items
-
-
-def last_activity(wt: Path) -> float:
-    gitdir = Path(git(wt, "rev-parse", "--path-format=absolute", "--git-dir") or wt)
-    stamps = [float(git(wt, "log", "-1", "--format=%ct") or 0)]
-    # Not the index: `git status` rewrites it, so it says nothing about agent activity.
-    for p in (gitdir / "HEAD", gitdir / "logs" / "HEAD"):
-        if p.exists():
-            stamps.append(p.stat().st_mtime)
-    return max(stamps)
-
-
-def iso_epoch(value: object) -> Optional[float]:
-    if value is None or value == "":
-        return 0.0
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        epoch = datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
-        return epoch if epoch > 0 else None
-    except ValueError:
-        return None
-
-
-def _norm_paths(raw: str) -> Set[str]:
-    p = Path(raw.rstrip("/") or raw)
-    keys = {str(p)}
-    try:
-        if p.exists():
-            keys.add(str(p.resolve()))
-    except OSError:
-        pass
-    return keys
-
-
-def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[Dict[str, float]]:
-    """Latest T3 activity and live hold markers per path, or None if an existing DB cannot be verified."""
-    db = (db_path if db_path is not None else Path(os.environ.get("AGENT_SWEEP_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite"))).expanduser()
-    try:
-        if db.is_symlink():
-            db.lstat()
-        st = db.stat()
-    except FileNotFoundError:
-        return None if db.is_symlink() else {}
-    except OSError:
-        return None
-    if not S_ISREG(st.st_mode) or st.st_size == 0:
-        return None
-
-    now = time.time()
-    activity: Dict[str, float] = {}
-
-    def add_stamp(wt_path: object, *timestamps: object) -> bool:
-        if wt_path is None or wt_path == "":
-            return True
-        if not isinstance(wt_path, str):
-            return False
-        parsed: List[float] = []
-        for ts in timestamps:
-            ep = iso_epoch(ts)
-            if ep is None:
-                return False
-            if ep > 0:
-                parsed.append(ep)
-        if not parsed:
-            return False
-        stamp = max(parsed)
-        for key in _norm_paths(wt_path):
-            activity[key] = max(activity.get(key, 0.0), stamp)
-        return True
-
-    def add_hold(wt_path: object, until: float = float("inf"), prefix: str = "\0hold:") -> None:
-        if isinstance(wt_path, str) and wt_path.strip():
-            for key in _norm_paths(wt_path.strip()):
-                hk = f"{prefix}{key}"
-                activity[hk] = max(activity.get(hk, 0.0), until)
-
-    try:
-        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
-        try:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if not (tables & {"projection_threads", "orchestration_v2_projection_threads"}):
-                return None
-
-            held_threads: Set[str] = set()
-            children_by_parent: Dict[str, List[str]] = {}
-            if "orchestration_v2_projection_runs" in tables:
-                rcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)").fetchall()}
-                if {"thread_id", "status"} <= rcols:
-                    for tid, st_val in con.execute("SELECT thread_id, status FROM orchestration_v2_projection_runs"):
-                        if isinstance(tid, str) and tid and str(st_val or "").lower() not in TERMINAL_RUN_STATUSES:
-                            held_threads.add(tid)
-
-            if "orchestration_v2_projection_runtime_requests" in tables:
-                rtcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)").fetchall()}
-                if {"thread_id", "status"} <= rtcols:
-                    rt_where = "WHERE resolved_at IS NULL" if "resolved_at" in rtcols else ""
-                    for tid, st_val in con.execute(f"SELECT thread_id, status FROM orchestration_v2_projection_runtime_requests {rt_where}"):
-                        if isinstance(tid, str) and tid and str(st_val or "").lower() not in ("resolved", "cancelled", "dismissed", "completed", "failed"):
-                            held_threads.add(tid)
-
-            if "orchestration_v2_projection_subagents" in tables:
-                scols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_subagents)").fetchall()}
-                sel_sub = [c if c in scols else "NULL" for c in ("thread_id", "child_thread_id", "completion_delivery_state")]
-                for ptid, ctid, dstate in con.execute(f"SELECT {', '.join(sel_sub)} FROM orchestration_v2_projection_subagents"):
-                    if isinstance(ctid, str) and ctid and str(dstate or "").lower() == "pending":
-                        held_threads.add(ctid)
-                    if isinstance(ptid, str) and ptid and isinstance(ctid, str) and ctid:
-                        children_by_parent.setdefault(ptid, []).append(ctid)
-
-            companion_groups: List[Set[str]] = []
-            if "task_folders" in tables:
-                tfcols = {r[1] for r in con.execute("PRAGMA table_info(task_folders)").fetchall()}
-                sel_tf = [c if c in tfcols else "NULL" for c in ("root", "real_root", "project_path", "repositories_json")]
-                for tf_root, tf_real, tf_proj, tf_repos in con.execute(f"SELECT {', '.join(sel_tf)} FROM task_folders"):
-                    grp: Set[str] = set()
-                    for raw_p in (tf_root, tf_real, tf_proj):
-                        if isinstance(raw_p, str) and raw_p.strip():
-                            grp |= _norm_paths(raw_p.strip())
-                    if isinstance(tf_repos, str) and tf_repos.strip():
-                        repos_val = json.loads(tf_repos)
-                        if isinstance(repos_val, list):
-                            for item in repos_val:
-                                if isinstance(item, str) and item.strip():
-                                    grp |= _norm_paths(item.strip())
-                                elif isinstance(item, dict):
-                                    for rk in ("worktreePath", "path", "root", "realRoot", "workspaceRoot"):
-                                        rv = item.get(rk)
-                                        if isinstance(rv, str) and rv.strip():
-                                            grp |= _norm_paths(rv.strip())
-                    if grp:
-                        companion_groups.append(grp)
-
-            if "projection_threads" in tables:
-                cols = {r[1] for r in con.execute("PRAGMA table_info(projection_threads)").fetchall()}
-                if not ({"worktree_path", "updated_at"} <= cols):
-                    return None
-                has_visited = "last_visited_at" in cols
-                sel = ["worktree_path", "updated_at"]
-                for opt in ("latest_user_message_at", "snoozed_at", "snoozed_until", "last_visited_at", "thread_id", "parent_thread_id"):
-                    sel.append(opt if opt in cols else "NULL")
-                where = "WHERE worktree_path IS NOT NULL" + (" AND deleted_at IS NULL" if "deleted_at" in cols else "")
-                for wt_p, upd, usr, snz_at, snz_until, visited, tid, ptid in con.execute(
-                    f"SELECT {', '.join(sel)} FROM projection_threads {where}"
-                ):
-                    if not add_stamp(wt_p, upd, usr, snz_at, snz_until):
-                        return None
-                    su = iso_epoch(snz_until) or 0.0
-                    lv = iso_epoch(visited) if has_visited else None
-                    if su > now or (su > 0 and lv is not None and lv < su) or tid in held_threads or ptid in held_threads:
-                        add_hold(wt_p, float("inf"))
-
-            if "orchestration_v2_projection_threads" in tables:
-                cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_threads)").fetchall()}
-                if not ({"updated_at", "payload_json"} <= cols):
-                    return None
-                has_tid = "thread_id" in cols
-                sel = ["thread_id" if has_tid else "NULL", "updated_at", "payload_json"]
-                where = "WHERE deleted_at IS NULL" if "deleted_at" in cols else ""
-                v2_rows = []
-                for row_tid, upd, raw_json in con.execute(f"SELECT {', '.join(sel)} FROM orchestration_v2_projection_threads {where}"):
-                    payload = json.loads(raw_json)
-                    if not isinstance(payload, dict):
-                        return None
-                    tid = row_tid if isinstance(row_tid, str) and row_tid else payload.get("id")
-                    lineage = payload.get("lineage")
-                    parents = [payload.get("parentThreadId")]
-                    if isinstance(lineage, dict):
-                        parents.append(lineage.get("parentThreadId"))
-                    if isinstance(tid, str) and tid:
-                        for ptid in parents:
-                            if isinstance(ptid, str) and ptid:
-                                children_by_parent.setdefault(ptid, []).append(tid)
-                    v2_rows.append((tid, upd, payload))
-
-                stack = list(held_threads)
-                while stack:
-                    cur_tid = stack.pop()
-                    for kid in children_by_parent.get(cur_tid, ()):
-                        if kid not in held_threads:
-                            held_threads.add(kid)
-                            stack.append(kid)
-
-                for tid, upd, payload in v2_rows:
-                    wt_p = payload.get("worktreePath")
-                    tfs = payload.get("taskFolders")
-                    paths_to_mark: List[object] = [wt_p]
-                    if isinstance(tfs, list):
-                        for tf in tfs:
-                            if isinstance(tf, dict) and tf.get("path"):
-                                paths_to_mark.append(tf.get("path"))
-                    su = iso_epoch(payload.get("snoozedUntil"))
-                    lv = iso_epoch(payload.get("lastVisitedAt"))
-                    if su is None or lv is None:
-                        return None
-                    has_pending_req = bool(payload.get("pendingRuntimeRequest"))
-                    held = su > now or (su > 0 and lv < su) or has_pending_req or (isinstance(tid, str) and tid in held_threads)
-                    for p_item in paths_to_mark:
-                        if not add_stamp(
-                            p_item,
-                            upd,
-                            payload.get("updatedAt"),
-                            payload.get("latestUserMessageAt"),
-                            payload.get("snoozedAt"),
-                            payload.get("snoozedUntil"),
-                            payload.get("lastSnoozeWakeAt"),
-                        ):
-                            return None
-                        if held:
-                            add_hold(p_item, float("inf"))
-
-            if "orchestration_v2_thread_launch_workflows" in tables:
-                wcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_thread_launch_workflows)").fetchall()}
-                path_col = next((c for c in ("worktree_path", "workspace_root", "cwd") if c in wcols), None)
-                if path_col and "status" in wcols:
-                    for wf_path, wf_status in con.execute(
-                        f"SELECT {path_col}, status FROM orchestration_v2_thread_launch_workflows WHERE {path_col} IS NOT NULL"
-                    ):
-                        if str(wf_status or "").lower() not in TERMINAL_WORKFLOW_STATUSES:
-                            add_hold(wf_path, float("inf"))
-                elif "payload_json" in wcols:
-                    sel_wf = ["payload_json", "status" if "status" in wcols else "NULL"]
-                    for wf_raw, wf_status in con.execute(f"SELECT {', '.join(sel_wf)} FROM orchestration_v2_thread_launch_workflows"):
-                        wf_obj = json.loads(wf_raw)
-                        if isinstance(wf_obj, dict):
-                            st_str = str(wf_status or wf_obj.get("status") or "").lower()
-                            if st_str not in TERMINAL_WORKFLOW_STATUSES:
-                                for pk in ("worktreePath", "workspaceRoot", "cwd"):
-                                    add_hold(wf_obj.get(pk), float("inf"))
-
-            if "projection_projects" in tables:
-                pcols = {r[1] for r in con.execute("PRAGMA table_info(projection_projects)").fetchall()}
-                if "workspace_root" in pcols:
-                    pwhere = "WHERE workspace_root IS NOT NULL" + (" AND deleted_at IS NULL" if "deleted_at" in pcols else "")
-                    for (proot,) in con.execute(f"SELECT workspace_root FROM projection_projects {pwhere}"):
-                        add_hold(proot, float("inf"), prefix="\0project:")
-
-            for grp in companion_groups:
-                grp_stamp = max((activity.get(gp, 0.0) for gp in grp), default=0.0)
-                grp_hold = max((activity.get(f"\0hold:{gp}", 0.0) for gp in grp), default=0.0)
-                for gp in grp:
-                    if grp_stamp > 0:
-                        activity[gp] = max(activity.get(gp, 0.0), grp_stamp)
-                    if grp_hold > 0:
-                        activity[f"\0hold:{gp}"] = max(activity.get(f"\0hold:{gp}", 0.0), grp_hold)
-        finally:
-            con.close()
-    except (OSError, TypeError, ValueError, sqlite3.Error):
-        return None
-    return activity
-
-
-def t3_path_stamp(wt_path: Path, real_path: str, activity: Dict[str, float]) -> float:
-    targets = _norm_paths(str(wt_path)) | _norm_paths(real_path)
-    best = 0.0
-    for k, stamp in activity.items():
-        if k.startswith("\0") or stamp <= best:
-            continue
-        if any(p == k or p.startswith(k + "/") or k.startswith(p + "/") for p in targets):
-            best = stamp
-    return best
-
-
-def t3_holds_worktree(wt_path: Path, real_path: str, activity: Dict[str, float], now_ts: float) -> bool:
-    targets = _norm_paths(str(wt_path)) | _norm_paths(real_path)
-    for k, until in activity.items():
-        if not k.startswith("\0hold:") or until <= now_ts:
-            continue
-        hp = k[len("\0hold:"):]
-        if any(p == hp or p.startswith(hp + "/") or hp.startswith(p + "/") for p in targets):
-            return True
-    return False
-
-
-def t3_scratch_status(entry: Path, scratch_root: Path, activity: Dict[str, float], cutoff: float, now_ts: float) -> str:
-    targets = _norm_paths(str(entry))
-    scratch_roots = _norm_paths(str(scratch_root))
-    has_active_child = False
-    for k, val in activity.items():
-        if k.startswith("\0project:"):
-            pp = k[len("\0project:"):]
-            if any(sr == pp or sr.startswith(pp + "/") for sr in scratch_roots):
-                continue
-            if any(p == pp or p.startswith(pp + "/") for p in targets):
-                return "keep"
-            if any(pp.startswith(p + "/") for p in targets):
-                has_active_child = True
-        elif k.startswith("\0hold:"):
-            if val <= now_ts:
-                continue
-            hp = k[len("\0hold:"):]
-            if any(p == hp or p.startswith(hp + "/") for p in targets):
-                return "keep"
-            if any(hp.startswith(p + "/") for p in targets):
-                has_active_child = True
-        elif not k.startswith("\0"):
-            if val < cutoff:
-                continue
-            if any(p == k or p.startswith(k + "/") for p in targets):
-                return "keep"
-            if any(k.startswith(p + "/") for p in targets):
-                has_active_child = True
-    return "descend" if has_active_child else "idle"
+def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
+    """Public 2-tuple contract used by hooks/claude-worktree.py and scripts/pr-closeout-check."""
+    st = _inspect_checkout(wt)
+    return None if st is None else (st.dirty, st.blocker)
 
 
 def newest_mtime(path: Path) -> float:
@@ -646,13 +563,264 @@ def newest_mtime(path: Path) -> float:
     return newest
 
 
-def sweep_scratch(scratch: Optional[Path], apply: bool, cutoff: float, days: int, cwds: Optional[List[str]],
-                  totals: Dict[str, int], emit, t3_activity: Optional[Dict[str, float]] = None,
-                  t3_checked: bool = False) -> None:
-    """Remove scratch entries untouched for days, descending into active folders to find idle ones."""
-    if scratch is None or not scratch.is_dir() or cwds is None or (t3_checked and t3_activity is None):
+def last_activity(wt: Path, state: Optional[CheckoutState]) -> Optional[float]:
+    gitdir = Path(git(wt, "rev-parse", "--path-format=absolute", "--git-dir") or wt)
+    stamps = [float(git(wt, "log", "-1", "--format=%ct") or 0)]
+    for p in (gitdir / "HEAD", gitdir / "logs" / "HEAD"):
+        try:
+            if p.exists():
+                stamps.append(p.stat().st_mtime)
+        except OSError:
+            return None
+    if state and state.dirty:
+        for rel in state.dirty_paths:
+            if rel.endswith("/"):
+                top_dir = wt / rel.rstrip("/")
+                ls = _safe_run(["git", "-C", str(wt), "ls-files", "-z", "--others", "--exclude-standard", "--", f":(literal){rel}"])
+                if ls is None or ls.returncode != 0:
+                    return None
+                sub_paths = [wt / p for p in ls.stdout.split("\0") if p]
+                seen_dirs: Set[Path] = {top_dir}
+                for sp in sub_paths:
+                    cur = sp.parent
+                    while cur != top_dir and top_dir in cur.parents:
+                        seen_dirs.add(cur)
+                        cur = cur.parent
+                for d in seen_dirs:
+                    try:
+                        stamps.append(d.lstat().st_mtime)
+                    except OSError:
+                        return None
+            else:
+                sub_paths = [wt / rel]
+            for target in sub_paths:
+                try:
+                    stamps.append(newest_mtime(target))
+                except FileNotFoundError:
+                    cur = target.parent
+                    while not cur.exists() and cur != wt and wt in cur.parents:
+                        cur = cur.parent
+                    try:
+                        stamps.append(cur.lstat().st_mtime)
+                    except OSError:
+                        return None
+                except OSError:
+                    return None
+    return max(stamps)
+
+
+def merged_pr_heads(repo: Path) -> Tuple[Optional[Dict[str, Set[str]]], bool]:
+    m = GITHUB_SLUG.search(git(repo, "remote", "get-url", "origin").strip())
+    if not m:
+        return {}, False
+    slug = m.group(1)
+    out = _safe_run([
+        os.environ.get("AGENT_SWEEP_GH", "gh"), "pr", "list", "-R", slug, "--state", "merged",
+        "--limit", str(PR_LIST_LIMIT), "--json", "headRefOid,headRefName,headRepository,headRepositoryOwner",
+    ], timeout=120)
+    data = _load_typed_json(out.stdout or "[]", list) if (out and out.returncode == 0) else None
+    if data is None:
+        return None, True
+    heads: Dict[str, Set[str]] = {}
+    for pr in data:
+        if not isinstance(pr, dict) or not isinstance(pr.get("headRefOid"), str):
+            return None, True
+        head = f'{(pr.get("headRepositoryOwner") or {}).get("login", "")}/{(pr.get("headRepository") or {}).get("name", "")}'
+        if head.lower() == slug.lower():
+            heads.setdefault(pr["headRefOid"], set()).add(str(pr.get("headRefName") or ""))
+    return heads, len(data) >= PR_LIST_LIMIT
+
+
+def tags_on_remote(path: Path) -> bool:
+    listed = _safe_run(["git", "-C", str(path), "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags"])
+    if listed is None or listed.returncode != 0:
+        return False
+    local = set(listed.stdout.splitlines())
+    if not local:
+        return True
+    out = _safe_run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
+    return bool(out and out.returncode == 0 and local <= {" ".join(l.split("\t")) for l in out.stdout.splitlines()})
+
+
+def default_ref(repo: Path) -> Optional[str]:
+    return (git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            or next((n for n in ("refs/remotes/origin/main", "refs/remotes/origin/master")
+                     if git_ok(repo, "rev-parse", "--verify", "--quiet", n)), None))
+
+
+class Repo:
+    def __init__(self, path: Path, fetch: bool) -> None:
+        self.path = path
+        self.fetch_failed = bool(fetch and not (
+            (d := _safe_run(["git", "-C", str(path), "fetch", "--prune", "--quiet", "origin"], timeout=FETCH_TIMEOUT_S)) and d.returncode == 0
+        ))
+        self.base = default_ref(path)
+        self.pr_heads: Optional[Dict[str, Set[str]]] = None
+        self.pr_lookup_failed = False
+
+    def prs(self) -> Dict[str, Set[str]]:
+        if self.pr_heads is None:
+            heads, failed = merged_pr_heads(self.path)
+            self.pr_lookup_failed, self.pr_heads = failed, heads or {}
+        return self.pr_heads
+
+    def merged(self, sha: str) -> bool:
+        return bool(not self.fetch_failed and self.base and (git_ok(self.path, "merge-base", "--is-ancestor", sha, self.base) or sha in self.prs()))
+
+    def finished(self, sha: str, branch: str) -> bool:
+        if not branch or not self.merged(sha):
+            return False
+        created = git(self.path, "reflog", "show", "--format=%H", f"refs/heads/{branch}").splitlines()
+        return bool(created and created[-1] != sha and (
+            branch in self.prs().get(sha, set())
+            or git(self.path, "for-each-ref", "--format=%(upstream:short) %(upstream:track)", f"refs/heads/{branch}") == f"origin/{branch} [gone]"
+        ))
+
+
+def worktrees(repo: Path) -> List[Dict[str, str]]:
+    items, cur = [], {}
+    for line in git(repo, "worktree", "list", "--porcelain").splitlines() + [""]:
+        if not line:
+            if cur:
+                items.append(cur)
+            cur = {}
+        else:
+            k, _, v = line.partition(" ")
+            cur[k] = v or "1"
+    return items
+
+
+def t3_worktree_activity(db_path: Optional[Path] = None) -> Optional[T3State]:
+    db = (db_path if db_path is not None else Path(os.environ.get("AGENT_SWEEP_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite"))).expanduser()
+    try:
+        if db.is_symlink():
+            db.lstat()
+        st = db.stat()
+    except FileNotFoundError:
+        return None if db.is_symlink() else T3State({}, {}, frozenset())
+    except OSError:
+        return None
+    if not S_ISREG(st.st_mode) or st.st_size == 0:
+        return None
+    try:
+        con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            cols = lambda t: {r[1] for r in con.execute(f"PRAGMA table_info({t})")} if t in tables else set()
+            query = lambda t, ns, w="": con.execute(f"SELECT {', '.join(n if n in cols(t) else 'NULL' for n in ns)} FROM {t} {w}").fetchall()
+            pc, vc, wc, prc, rtc = (cols(t) for t in (
+                "projection_threads", "orchestration_v2_projection_threads",
+                "orchestration_v2_thread_launch_workflows", "projection_projects", "orchestration_v2_projection_runtime_requests",
+            ))
+            if ("projection_threads" in tables and not ({"worktree_path", "updated_at"} <= pc)) or (
+                "orchestration_v2_projection_threads" in tables and not ({"updated_at", "payload_json"} <= vc)
+            ):
+                return None
+            pcol = next((c for c in ("worktree_path", "workspace_root", "cwd") if c in wc), None)
+            wfs = ([(p, s, None) for p, s in query("orchestration_v2_thread_launch_workflows", (pcol, "status"), f"WHERE {pcol} IS NOT NULL")]
+                   if (pcol and "status" in wc) else
+                   [(None, s, j) for s, j in query("orchestration_v2_thread_launch_workflows", ("status", "payload_json"))] if "payload_json" in wc else [])
+            raw: Dict[str, object] = {
+                "has_threads_table": bool(tables & {"projection_threads", "orchestration_v2_projection_threads"}),
+                "has_v1_visited": "last_visited_at" in pc,
+                "runs": query("orchestration_v2_projection_runs", ("thread_id", "status")) if {"thread_id", "status"} <= cols("orchestration_v2_projection_runs") else [],
+                "runtime_requests": query("orchestration_v2_projection_runtime_requests", ("thread_id", "status"), "WHERE resolved_at IS NULL" if "resolved_at" in rtc else "") if {"thread_id", "status"} <= rtc else [],
+                "subagents": query("orchestration_v2_projection_subagents", ("thread_id", "child_thread_id", "completion_delivery_state")) if "orchestration_v2_projection_subagents" in tables else [],
+                "task_folders": query("task_folders", ("root", "real_root", "project_path", "repositories_json")) if "task_folders" in tables else [],
+                "v1_threads": query("projection_threads", ("worktree_path", "updated_at", "latest_user_message_at", "snoozed_at", "snoozed_until", "last_visited_at", "thread_id", "parent_thread_id"), "WHERE worktree_path IS NOT NULL" + (" AND deleted_at IS NULL" if "deleted_at" in pc else "")) if pc else [],
+                "v2_threads": query("orchestration_v2_projection_threads", ("thread_id", "updated_at", "payload_json"), "WHERE deleted_at IS NULL" if "deleted_at" in vc else "") if vc else [],
+                "workflows": wfs,
+                "projects": [r[0] for r in query("projection_projects", ("workspace_root",), "WHERE workspace_root IS NOT NULL" + (" AND deleted_at IS NULL" if "deleted_at" in prc else ""))] if "workspace_root" in prc else [],
+            }
+        finally:
+            con.close()
+    except (OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+    return build_t3_state(raw, time.time())
+
+
+# --- Snapshot builders & sweep executors ---
+
+def snapshot_checkout(
+    kind: str, path: Path, repo: Repo, root_vars: FrozenSet[str], cwds: Optional[FrozenSet[str]],
+    me_vars: FrozenSet[str], t3: Optional[T3State], now: float, *,
+    tree_entry: Optional[Dict[str, str]] = None, base_name: str = "", hosted: int = 0,
+) -> CheckoutSnapshot:
+    targets = path_variants(str(path))
+    inside = paths_under(targets, root_vars)
+    busy: Optional[bool] = None if cwds is None else (paths_under(me_vars, targets) or paths_under(cwds, targets))
+    t3_stamp = t3.stamp_for(targets) if t3 is not None else 0.0
+    t3_held = True if t3 is None else t3.held_for(targets, now)
+    if kind == "worktree":
+        t = tree_entry or {}
+        locked, prunable = "locked" in t, ("prunable" in t or not path.exists())
+        if prunable and inside and not locked:
+            return CheckoutSnapshot(kind, str(path), inside, locked, True, 0, busy, True, False, "", "", "", "", False, False, 0.0, t3 is not None, False, t3_held, t3_stamp)
+        sha, branch = t.get("HEAD", ""), t.get("branch", "").removeprefix("refs/heads/")
+        state = _inspect_checkout(path)
+        finished = bool(state) and not state.dirty and not locked and inside and busy is False and branch != base_name and repo.finished(sha, branch)
+        lost: List[str] = ["uncommitted changes"] if (state and state.dirty) else []
+        if inside and not locked and busy is False and state is not None and branch != base_name and not state.blocker and t3 is not None and not t3_held:
+            if repo.fetch_failed or not repo.base:
+                lost.append("commits of unknown merge state")
+            elif sha and not repo.merged(sha):
+                n = int(git(repo.path, "rev-list", "--count", sha, "--not", "--remotes") or 0)
+                lost.append(f"{n} unpushed commit(s)" if n else "unmerged commits")
+        return CheckoutSnapshot(
+            kind, str(path), inside, locked, False, 0, busy, state is not None, bool(state and state.dirty),
+            state.blocker if state else "", state.raw_status if state else "", branch, sha, branch == base_name,
+            finished, last_activity(path, state) if state is not None else None, t3 is not None, False, t3_held, t3_stamp, tuple(lost),
+        )
+    trees, state = worktrees(path), _inspect_checkout(path)
+    stashes = len(git(path, "stash", "list").splitlines())
+    branch, sha = git(path, "branch", "--show-current"), git(path, "rev-parse", "HEAD")
+    tips = tuple(tuple(l.split()) for l in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines())
+    unmerged = [name for name, tip in tips if not repo.merged(tip)]
+    finished = bool(state) and not state.dirty and not stashes and not unmerged and repo.finished(sha, branch) and tags_on_remote(path)
+    unpushed = int(git(path, "rev-list", "--count", "--branches", "--not", "--remotes") or 0)
+    activity = last_activity(path, state) if state is not None else None
+    final_st = _safe_run(["git", "-C", str(path), "status", "--porcelain", "-z"])
+    ok = bool(trees) and state is not None and final_st is not None and final_st.returncode == 0
+    lost = ((["uncommitted changes"] if (state and state.dirty) else []) + ([f"{stashes} stash(es)"] if stashes else [])
+            + ([f"{unpushed} unpushed commit(s)"] if unpushed else (["unmerged commits"] if unmerged else [])))
+    return CheckoutSnapshot(
+        kind, str(path), inside, False, False, max(len(trees) - 1, hosted), busy, ok, bool(state and state.dirty),
+        state.blocker if state else "", final_st.stdout if final_st else "", branch, sha, False, finished,
+        activity if ok else None, t3 is not None,
+        t3.has_project(targets, root_vars) if t3 is not None else False, t3_held, t3_stamp, tuple(lost), stashes, tips,
+    )
+
+
+def clone_verdict(
+    path: Path, root: Path, repo: Repo, days: int, cwds: Optional[FrozenSet[str]],
+    me_vars: FrozenSet[str], t3: Optional[T3State], hosted: int,
+) -> Tuple[CheckoutSnapshot, CheckoutDecision]:
+    now = time.time()
+    snap = snapshot_checkout("clone", path, repo, path_variants(str(root)), cwds, me_vars, t3, now, hosted=hosted)
+    return snap, decide_checkout(snap, days, now)
+
+
+def _rm_path(kind: str, entry: Path, why: str, kb: int, apply: bool, totals: Dict[str, int], key: str, emit) -> None:
+    emit(kind, "remove", str(entry), why, kb)
+    totals[key] += 1
+    if not apply:
+        totals["reclaimable_kb"] += kb
         return
-    now_ts = time.time()
+    try:
+        shutil.rmtree(entry) if (entry.is_dir() and not entry.is_symlink()) else entry.unlink()
+        totals["freed_kb"] += kb
+    except OSError as err:
+        emit(kind, "error", str(entry), str(err))
+
+
+def sweep_scratch(
+    scratch: Optional[Path], apply: bool, cutoff: float, days: int, cwds: Optional[FrozenSet[str]],
+    totals: Dict[str, int], emit, t3: Optional[T3State] = None, t3_checked: bool = False,
+    refresh_t3: Optional[Callable[[], Optional[T3State]]] = None,
+) -> None:
+    if scratch is None or not scratch.is_dir() or cwds is None or (t3_checked and t3 is None):
+        return
+    sroots, now_ts = path_variants(str(scratch)), time.time()
 
     def visit(d: Path, depth: int) -> None:
         try:
@@ -662,162 +830,33 @@ def sweep_scratch(scratch: Optional[Path], apply: bool, cutoff: float, days: int
         for entry in entries:
             if not entry.exists() and not entry.is_symlink():
                 continue
-            if any(c == str(entry) or c.startswith(str(entry) + "/") for c in cwds):
-                continue
-            t3_state = t3_scratch_status(entry, scratch, t3_activity, cutoff, now_ts) if t3_activity else "idle"
-            if t3_state == "keep":
-                continue
             try:
                 mtime = newest_mtime(entry)
             except OSError:
                 continue
-            if t3_state == "descend" or mtime >= cutoff:
-                if depth < SCRATCH_DEPTH and entry.is_dir() and not entry.is_symlink():
-                    visit(entry, depth + 1)
+            ev = path_variants(str(entry))
+            v = decide_scratch(ev, sroots, cwds, t3, t3_checked, mtime, cutoff, now_ts)
+            if v == "descend" and depth < SCRATCH_DEPTH and entry.is_dir() and not entry.is_symlink():
+                visit(entry, depth + 1)
+            if v != "remove":
                 continue
             kb = 0 if entry.is_symlink() else size_kb(entry)
-            emit("scratch", "remove", str(entry), f"idle {days}+ days", kb)
-            totals["scratch"] += 1
-            if not apply:
-                totals["reclaimable_kb"] += kb
-                continue
-            try:
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-                totals["freed_kb"] += kb
-            except OSError as err:
-                emit("scratch", "error", str(entry), str(err))
+            if apply:
+                now2 = time.time()
+                try:
+                    m2 = newest_mtime(entry)
+                except OSError:
+                    continue
+                if decide_scratch(ev, sroots, process_cwds(), refresh_t3() if refresh_t3 else t3, t3_checked, m2, now2 - days * 86400, now2) != "remove":
+                    continue
+            _rm_path("scratch", entry, f"idle {days}+ days", kb, apply, totals, "scratch", emit)
 
     for tool in sorted(scratch.iterdir()):
-        # A job's lock, not its age, says whether it is finished; sweep_jobs handles those.
         if tool.is_dir() and not tool.is_symlink() and tool.name != agent_job.JOBS_TOOL:
             visit(tool, 1)
 
 
-def t3_project_in(path: Path, root: Path, activity: Dict[str, float]) -> bool:
-    """A live T3 project sits at the clone, inside it, or between the clone root and the clone. Threads
-    working in a project folder record no worktree, so the project alone marks it as in use."""
-    targets = _norm_paths(str(path)) | _norm_paths(str(path.resolve()))
-    roots = _norm_paths(str(root))
-    for k in activity:
-        if not k.startswith("\0project:"):
-            continue
-        pp = k[len("\0project:"):]
-        for p in targets:
-            if p == pp or pp.startswith(p + "/") or (p.startswith(pp + "/") and any(pp.startswith(r + "/") for r in roots)):
-                return True
-    return False
-
-
-def edit_time(path: Path) -> float:
-    """When the newest uncommitted edit was saved: commits and HEAD miss edits nobody committed."""
-    out = run(["git", "-C", str(path), "status", "--porcelain", "-z"])
-    newest = 0.0
-    tokens = iter(out.stdout.split("\0"))
-    for tok in tokens:
-        if not tok:
-            continue
-        if tok[0] in "RC":
-            next(tokens, None)
-        try:
-            newest = max(newest, newest_mtime(path / tok[3:].rstrip("/")))
-        except OSError:
-            pass  # a deleted file has no time; the deletion itself still marks the clone dirty
-    return newest
-
-
-def tags_on_remote(path: Path) -> bool:
-    """Every local tag exists on origin with the same object; a clone's tags go with it."""
-    local = set(git(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags").splitlines())
-    if not local:
-        return True
-    try:
-        out = run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return False
-    remote = {" ".join(line.split("\t")) for line in out.stdout.splitlines()}
-    return out.returncode == 0 and local <= remote
-
-
-def clone_verdict(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
-                  t3_activity: Optional[Dict[str, float]], hosted: int) -> Dict[str, object]:
-    """Everything that decides a clone's fate, so the same check can run again just before removal.
-    hosted is how many linked worktrees it had when the run began: one removed this run still counts,
-    so apply keeps what report mode keeps."""
-    trees = worktrees(path)
-    busy = cwds is None or any(c == str(path) or c.startswith(str(path) + "/") for c in [*cwds, me])
-    real = str(path.resolve())
-    state = worktree_state(path)
-    stashes = len(git(path, "stash", "list").splitlines())
-    branch, sha = git(path, "branch", "--show-current"), git(path, "rev-parse", "HEAD")
-    tips = [line.split() for line in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines()]
-    unmerged = [name for name, tip in tips if not repo.merged(tip)]
-    done = (bool(state) and not state[0] and not stashes and not unmerged and repo.finished(sha, branch)
-            and tags_on_remote(path))
-    now_ts = time.time()
-    stamps = [last_activity(path), t3_path_stamp(path, real, t3_activity or {}), edit_time(path) if state and state[0] else 0.0]
-    idle = t3_activity is not None and max(stamps) < now_ts - days * 86400
-    hosts = max(len(trees) - 1, hosted)
-    if hosts:
-        reason = f"hosts {hosts} worktree(s)"
-    elif busy:
-        reason = "a process may be working in it" if cwds is not None else "running processes could not be checked"
-    elif state is None:
-        reason = "git status failed"
-    elif t3_activity is None:
-        reason = "T3 thread activity could not be checked"
-    elif t3_project_in(path, root, t3_activity):
-        reason = "T3 project folder"
-    elif t3_holds_worktree(path, real, t3_activity, now_ts) or (not idle and not done):
-        reason = f"active in the last {days} days"
-    else:
-        reason = state[1]
-    status = run(["git", "-C", str(path), "status", "--porcelain", "-z"]).stdout
-    return {"reason": reason, "state": state, "stashes": stashes, "unmerged": unmerged, "idle": idle, "sha": sha,
-            "branch": branch, "tips": tips, "status": status}
-
-
-def sweep_clone(path: Path, root: Path, repo: "Repo", days: int, cwds: Optional[List[str]], me: str,
-                t3_activity: Optional[Dict[str, float]], t3_db: Path, hosted: int, apply: bool, totals: Dict[str, int],
-                emit) -> None:
-    """Remove a full clone in the shared worktree folder by the worktree rules: its work landed, or it
-    has been idle for --days. Unlike a worktree, its commits go with it, so the whole check runs again
-    with fresh T3 activity and processes just before removal."""
-    v = clone_verdict(path, root, repo, days, cwds, me, t3_activity, hosted)
-    kb = size_kb(path)
-    if v["reason"]:
-        totals["kept"] += 1
-        emit("clone", "keep", str(path), str(v["reason"]), kb)
-        return
-    state = v["state"]
-    lost = (["uncommitted changes"] if state[0] else []) + ([f"{v['stashes']} stash(es)"] if v["stashes"] else [])
-    unpushed = int(git(path, "rev-list", "--count", "--branches", "--not", "--remotes") or 0)
-    if unpushed:
-        lost.append(f"{unpushed} unpushed commit(s)")
-    elif v["unmerged"]:
-        lost.append("unmerged commits")
-    emit("clone", "remove", str(path), f"{f'idle {days}+ days' if v['idle'] else 'merged'} "
-         f"({'discards ' + ', '.join(lost) if lost else 'merged'})", kb)
-    totals["clones"] += 1
-    if not apply:
-        totals["reclaimable_kb"] += kb
-        return
-    again = clone_verdict(path, root, repo, days, process_cwds(), me, t3_worktree_activity(t3_db), hosted)
-    if again["reason"] or any(again[k] != v[k] for k in ("sha", "branch", "state", "stashes", "tips", "idle", "status")):
-        emit("clone", "error", str(path), f"changed during the sweep; kept ({again['reason'] or 'new commits or edits'})")
-        return
-    try:
-        shutil.rmtree(path)
-        totals["freed_kb"] += kb
-    except OSError as err:
-        emit("clone", "error", str(path), str(err))
-
-
 def sweep_derived_data(root: Optional[Path], apply: bool, totals: Dict[str, int], emit) -> None:
-    """Remove Xcode DerivedData folders no build has touched for DERIVED_DATA_IDLE_DAYS, judged by the
-    newest file or folder anywhere inside."""
     if root is None or not root.is_dir():
         return
     cutoff = time.time() - DERIVED_DATA_IDLE_DAYS * 86400
@@ -830,163 +869,87 @@ def sweep_derived_data(root: Optional[Path], apply: bool, totals: Dict[str, int]
         if not entry.is_dir() or entry.is_symlink():
             continue
         try:
-            newest = newest_mtime(entry)
+            if newest_mtime(entry) >= cutoff:
+                continue
+            kb = size_kb(entry)
+            if apply and newest_mtime(entry) >= time.time() - DERIVED_DATA_IDLE_DAYS * 86400:
+                continue
         except OSError:
             continue
-        if newest >= cutoff:
-            continue
-        kb = size_kb(entry)
-        emit("deriveddata", "remove", str(entry), f"unused {DERIVED_DATA_IDLE_DAYS}+ days, rebuildable", kb)
-        totals["deriveddata"] += 1
-        if not apply:
-            totals["reclaimable_kb"] += kb
-            continue
-        try:
-            shutil.rmtree(entry)
-            totals["freed_kb"] += kb
-        except OSError as err:
-            emit("deriveddata", "error", str(entry), str(err))
+        _rm_path("deriveddata", entry, f"unused {DERIVED_DATA_IDLE_DAYS}+ days, rebuildable", kb, apply, totals, "deriveddata", emit)
 
 
-def sweep(roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout,
-          scratch: Optional[Path] = None, scratch_days: Optional[int] = None, clone_roots: Optional[List[Path]] = None,
-          derived_data: Optional[Path] = None) -> Dict[str, int]:
-    cwds = process_cwds()
-    me = str(Path.cwd().resolve())
+def sweep(
+    roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout,
+    scratch: Optional[Path] = None, scratch_days: Optional[int] = None,
+    clone_roots: Optional[List[Path]] = None, derived_data: Optional[Path] = None,
+) -> Dict[str, int]:
+    cwds, me_vars = process_cwds(), path_variants(str(Path.cwd()))
+    root_vars = frozenset(v for r in roots for v in path_variants(str(r)))
     now_start = time.time()
-    cutoff = now_start - days * 86400
     t3_db = Path(os.environ.get("AGENT_SWEEP_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite")).expanduser()
-    t3_activity = t3_worktree_activity(t3_db)
-    totals = {"worktrees": 0, "branches": 0, "node_modules": 0, "scratch": 0, "jobs": 0, "clones": 0,
-              "deriveddata": 0, "kept": 0, "freed_kb": 0, "reclaimable_kb": 0}
-
-    def emit(kind: str, verdict: str, path: str, why: str, kb: int = 0) -> None:
-        print(f"{kind}\t{verdict}\t{human(kb) if kb else '-'}\t{path}\t{why}", file=out)
-
-    if t3_activity is None:
+    t3_box: List[Optional[T3State]] = [t3_worktree_activity(t3_db)]
+    totals = {k: 0 for k in ("worktrees", "branches", "node_modules", "scratch", "jobs", "clones", "deriveddata", "kept", "freed_kb", "reclaimable_kb")}
+    emit = lambda k, v, p, w, kb=0: print(f"{k}\t{v}\t{human(kb) if kb else '-'}\t{p}\t{w}", file=out)
+    if t3_box[0] is None:
         emit("t3", "warning", str(t3_db), "T3 thread activity could not be checked; unmerged worktrees were kept")
+
+    def refresh_t3() -> Optional[T3State]:
+        fresh = t3_worktree_activity(t3_db)
+        if fresh is None and t3_box[0] is not None:
+            emit("t3", "warning", str(t3_db), "T3 thread activity could not be checked; unmerged worktrees were kept")
+        t3_box[0] = fresh
+        return fresh
 
     for found in sorted(find_repos(roots)):
         trees = worktrees(found)
-        # Run from the main checkout: the folder the scan found may be a worktree this loop deletes.
         main = Path(trees[0]["worktree"]) if trees else found
         path = main if main.is_dir() else found
-        repo = Repo(path, fetch)
-        checked_out = {t.get("branch", "") for t in trees}
+        repo, checked_out = Repo(path, fetch), {t.get("branch", "") for t in trees}
         base_name = (repo.base or "").removeprefix("refs/remotes/origin/")
-        for t in trees[1:]:  # trees[0] is the main checkout
+        wt_snap = lambda t, cw, cur_t3, ts: snapshot_checkout("worktree", Path(t["worktree"]), repo, root_vars, cw, me_vars, cur_t3, ts, tree_entry=t, base_name=base_name)
+
+        for t in trees[1:]:
             wt = Path(t["worktree"])
-            busy = cwds is None or me.startswith(str(wt)) or any(c == str(wt) or c.startswith(str(wt) + "/") for c in cwds)
-            # Resolved, so a worktree reached through an app's folder link counts as inside its target.
-            real = str(wt.resolve()) if wt.exists() else str(wt)
-            inside = any(p == str(r) or p.startswith(str(r) + "/") for r in roots for p in (str(wt), real))
-            if ("prunable" in t or not wt.exists()) and inside and "locked" not in t:
-                emit("worktree", "remove", str(wt), "folder already gone")
+            snap = wt_snap(t, cwds, t3_box[0], now_start)
+            dec = decide_checkout(snap, days, now_start)
+            if dec.action == "prune":
+                emit("worktree", "remove", str(wt), dec.reason)
                 if apply:
                     git(path, "worktree", "prune")
                 totals["worktrees"] += 1
                 continue
-            sha, branch = t.get("HEAD", ""), t.get("branch", "").removeprefix("refs/heads/")
-            state = worktree_state(wt)
-            done = bool(state) and not state[0] and repo.finished(sha, branch)
-            idle = False if t3_activity is None else max(last_activity(wt), t3_path_stamp(wt, real, t3_activity)) < cutoff
-            t3_held = True if t3_activity is None else t3_holds_worktree(wt, real, t3_activity, now_start)
-            if not inside:
-                reason = "outside the scanned folders"
-            elif "locked" in t:
-                reason = "locked"
-            elif busy:
-                reason = "a process may be working in it" if cwds is not None else "running processes could not be checked"
-            elif state is None:
-                reason = "git status failed"
-            elif branch == base_name:
-                reason = "default branch"
-            elif t3_activity is None:
-                reason = "T3 thread activity could not be checked"
-            elif t3_held or (not idle and not done):
-                reason = f"active in the last {days} days"
-            elif state[1]:
-                reason = state[1]
-            else:
-                reason = ""
             kb = size_kb(wt)
-            remove_dirty = bool(state and state[0])
-            if apply and not reason:
-                fresh_t3 = t3_worktree_activity(t3_db)
-                if fresh_t3 is None:
-                    if t3_activity is not None:
-                        emit("t3", "warning", str(t3_db), "T3 thread activity could not be checked; unmerged worktrees were kept")
-                    t3_activity = None
-                    idle, t3_held = False, True
-                    reason = "T3 thread activity could not be checked"
-                else:
-                    t3_activity = fresh_t3
-                    now_recheck = time.time()
-                    cut_recheck = now_recheck - days * 86400
-                    fresh_tree = next((e for e in worktrees(path) if e.get("worktree") == t["worktree"]), None)
-                    fresh_sha = fresh_tree.get("HEAD", "") if fresh_tree else ""
-                    fresh_status = worktree_state(wt) if fresh_tree else None
-                    idle = max(last_activity(wt), t3_path_stamp(wt, real, t3_activity)) < cut_recheck
-                    t3_held = t3_holds_worktree(wt, real, t3_activity, now_recheck)
-                    if fresh_tree is None or "locked" in fresh_tree:
-                        idle = False
-                        reason = "locked" if (fresh_tree and "locked" in fresh_tree) else f"active in the last {days} days"
-                    elif fresh_status is None:
-                        idle = False
-                        reason = "git status failed"
-                    elif fresh_status[1]:
-                        idle = False
-                        reason = fresh_status[1]
-                    elif (
-                        not fresh_sha
-                        or fresh_sha != sha
-                        or fresh_tree.get("branch", "") != t.get("branch", "")
-                        or fresh_status[0] != remove_dirty
-                        or t3_held
-                        or (not idle and (fresh_status[0] or not repo.finished(fresh_sha, branch)))
-                    ):
-                        idle = False
-                        reason = f"active in the last {days} days"
-                    else:
-                        remove_dirty = fresh_status[0]
-            if reason:
+            if apply and dec.action == "remove":
+                now2 = time.time()
+                ft = next((e for e in worktrees(path) if e.get("worktree") == t["worktree"]), None)
+                dec, _ = recheck_checkout(snap, dec, wt_snap(ft, process_cwds(), refresh_t3(), now2) if ft else None, days, now2)
+            if dec.action == "keep":
                 totals["kept"] += 1
-                emit("worktree", "keep", str(wt), reason, kb)
+                emit("worktree", "keep", str(wt), dec.reason, kb)
                 stale = wt / "node_modules"
-                if inside and idle and not t3_held and not busy and state is not None and "locked" not in t and stale.is_dir() and not stale.is_symlink():
-                    nkb = size_kb(stale)
-                    totals["node_modules"] += 1
-                    emit("node_modules", "remove", str(stale), f"idle {days}+ days, reinstallable", nkb)
+                if decide_node_modules(snap, dec, stale.is_dir() and not stale.is_symlink()):
+                    nkb, ok = size_kb(stale), True
                     if apply:
-                        try:
-                            shutil.rmtree(stale)
-                            totals["freed_kb"] += nkb
-                        except OSError as err:
-                            emit("node_modules", "error", str(stale), str(err))
-                    else:
-                        totals["reclaimable_kb"] += nkb
+                        now2 = time.time()
+                        ft = next((e for e in worktrees(path) if e.get("worktree") == t["worktree"]), None)
+                        s2 = wt_snap(ft, process_cwds(), refresh_t3(), now2) if ft else None
+                        ok = s2 is not None and decide_node_modules(s2, decide_checkout(s2, days, now2), stale.is_dir() and not stale.is_symlink())
+                    if ok:
+                        _rm_path("node_modules", stale, f"idle {days}+ days, reinstallable", nkb, apply, totals, "node_modules", emit)
                 continue
-            lost = ["uncommitted changes"] if state and state[0] else []
-            if repo.fetch_failed or not repo.base:
-                lost.append("commits of unknown merge state")
-            elif not repo.merged(sha):
-                n = repo.unpushed(sha)
-                lost.append(f"{n} unpushed commit(s)" if n else "unmerged commits")
-            emit("worktree", "remove", str(wt), f"{f'idle {days}+ days' if idle else 'merged'} ({branch or 'detached'}; "
-                 f"{'discards ' + ', '.join(lost) if lost else 'merged'})", kb)
+            emit("worktree", "remove", str(wt), dec.reason, kb)
             totals["worktrees"] += 1
             if not apply:
                 totals["reclaimable_kb"] += kb
-                continue
-            # Drop --force on clean checkouts so git refuses if edits landed since the check.
-            if git_ok(path, "worktree", "remove", *(["--force"] if (idle and remove_dirty) else []), str(wt)):
+            elif git_ok(path, "worktree", "remove", *(["--force"] if (dec.idle and dec.remove_dirty) else []), str(wt)):
                 totals["freed_kb"] += kb
-                if branch:
-                    git(path, "branch", "-D", branch)
+                if snap.branch:
+                    git(path, "branch", "-D", snap.branch)
             else:
                 emit("worktree", "error", str(wt), "git worktree remove refused")
-        current = git(path, "branch", "--show-current")
-        label = Path(trees[0]["worktree"]).name if trees else path.name
+
+        current, label = git(path, "branch", "--show-current"), (Path(trees[0]["worktree"]).name if trees else path.name)
         for line in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines():
             name, sha = line.split()
             if name in (current, base_name) or f"refs/heads/{name}" in checked_out:
@@ -1000,22 +963,42 @@ def sweep(roots: List[Path], apply: bool, days: int, fetch: bool, out=sys.stdout
                 git(path, "branch", "-D", name)
         if repo.pr_lookup_failed:
             emit("github", "warning", label, "merged-PR lookup failed; squash merges were not recognised")
-        clone_root = next((r for r in clone_roots or [] if str(main).startswith(str(r) + "/")), None)
-        if trees and clone_root:
-            sweep_clone(main, clone_root, repo, days, cwds, me, t3_activity, t3_db, len(trees) - 1, apply, totals, emit)
 
-    scratch_days = days if scratch_days is None else scratch_days
-    sweep_scratch(scratch, apply, now_start - scratch_days * 86400, scratch_days, cwds, totals, emit,
-                  t3_activity=t3_activity, t3_checked=True)
+        main_vars = path_variants(str(main))
+        croot = next((r for r in (clone_roots or []) if paths_under(main_vars, path_variants(str(r))) and not main_vars <= path_variants(str(r))), None)
+        if trees and croot:
+            snap_c, dec_c = clone_verdict(main, croot, repo, days, cwds, me_vars, t3_box[0], len(trees) - 1)
+            kb = size_kb(main)
+            if dec_c.action == "keep":
+                totals["kept"] += 1
+                emit("clone", "keep", str(main), dec_c.reason, kb)
+            else:
+                emit("clone", "remove", str(main), dec_c.reason, kb)
+                totals["clones"] += 1
+                if not apply:
+                    totals["reclaimable_kb"] += kb
+                else:
+                    snap_c2, _ = clone_verdict(main, croot, repo, days, process_cwds(), me_vars, refresh_t3(), len(trees) - 1)
+                    _, err_why = recheck_checkout(snap_c, dec_c, snap_c2, days, time.time())
+                    if err_why:
+                        emit("clone", "error", str(main), f"changed during the sweep; kept ({err_why})")
+                    else:
+                        try:
+                            shutil.rmtree(main)
+                            totals["freed_kb"] += kb
+                        except OSError as err:
+                            emit("clone", "error", str(main), str(err))
+
+    s_days = days if scratch_days is None else scratch_days
+    sweep_scratch(scratch, apply, now_start - s_days * 86400, s_days, cwds, totals, emit, t3=t3_box[0], t3_checked=True, refresh_t3=refresh_t3)
     sweep_derived_data(derived_data, apply, totals, emit)
     if scratch is not None:
         totals["jobs"] = agent_job.sweep_jobs(scratch / agent_job.JOBS_TOOL, apply, emit)
-
     if shutil.which("xcrun") and not os.environ.get("AGENT_SWEEP_SKIP_SIMULATORS"):
-        sims = run(["xcrun", "simctl", "list", "devices", "unavailable"], timeout=120).stdout
-        count = sum(1 for l in sims.splitlines() if "(unavailable" in l)
+        sims = _safe_run(["xcrun", "simctl", "list", "devices", "unavailable"], timeout=120)
+        count = sum(1 for l in (sims.stdout if sims else "").splitlines() if "(unavailable" in l)
         emit("simulators", "remove" if count else "keep", "unavailable", f"{count} unavailable")
-        if apply and count and run(["xcrun", "simctl", "delete", "unavailable"], timeout=600).returncode != 0:
+        if apply and count and not ((r := _safe_run(["xcrun", "simctl", "delete", "unavailable"], timeout=600)) and r.returncode == 0):
             emit("simulators", "error", "unavailable", "xcrun simctl delete unavailable failed")
     return totals
 
@@ -1024,23 +1007,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("roots", nargs="*", help=f"folders to scan (default: {' '.join(DEFAULT_ROOTS)})")
     p.add_argument("--apply", action="store_true", help="remove what the report marks 'remove'")
-    p.add_argument("--days", type=int, default=DEFAULT_IDLE_DAYS,
-                   help="idle days before an unmerged worktree, clone or its node_modules is removed")
+    p.add_argument("--days", type=int, default=DEFAULT_IDLE_DAYS, help="idle days before an unmerged worktree, clone or its node_modules is removed")
     p.add_argument("--scratch-days", type=int, default=SCRATCH_IDLE_DAYS, help="idle days before scratch is removed")
     p.add_argument("--no-fetch", action="store_true", help="skip 'git fetch --prune' before judging merges")
     a = p.parse_args(argv)
     if a.days < 0 or a.scratch_days < 0:
         p.error("--days and --scratch-days must be 0 or more")
     roots = [Path(r).expanduser().resolve() for r in (a.roots or DEFAULT_ROOTS)]
-    # Scratch, clones and DerivedData are only swept on a default run, never for folders named on the command line.
-    scratch = None if a.roots else Path(SCRATCH_ROOT).expanduser().resolve()
-    clone_roots = [] if a.roots else [Path(CLONE_ROOT).expanduser().resolve()]
-    derived_data = None if a.roots else Path(DERIVED_DATA).expanduser()
-    t = sweep(roots, a.apply, a.days, not a.no_fetch, scratch=scratch, scratch_days=a.scratch_days,
-              clone_roots=clone_roots, derived_data=derived_data)
+    t = sweep(roots, a.apply, a.days, not a.no_fetch,
+              scratch=None if a.roots else Path(SCRATCH_ROOT).expanduser().resolve(), scratch_days=a.scratch_days,
+              clone_roots=[] if a.roots else [Path(CLONE_ROOT).expanduser().resolve()],
+              derived_data=None if a.roots else Path(DERIVED_DATA).expanduser())
     done = f"freed {human(t['freed_kb'])}" if a.apply else f"reclaimable {human(t['reclaimable_kb'])}"
-    print(f"summary\tworktrees={t['worktrees']} branches={t['branches']} node_modules={t['node_modules']} scratch={t['scratch']} "
-          f"jobs={t['jobs']} clones={t['clones']} deriveddata={t['deriveddata']} kept={t['kept']} {done}{'' if a.apply else ' (report only; rerun with --apply)'}")
+    print(f"summary\tworktrees={t['worktrees']} branches={t['branches']} node_modules={t['node_modules']} "
+          f"scratch={t['scratch']} jobs={t['jobs']} clones={t['clones']} deriveddata={t['deriveddata']} "
+          f"kept={t['kept']} {done}{'' if a.apply else ' (report only; rerun with --apply)'}")
     return 0
 
 
