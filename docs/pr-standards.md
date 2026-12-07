@@ -119,10 +119,10 @@ The [quota fallback](agent-operations.md#github-actions-quota-fallback) covers l
 - Agents never bypass branch protection.
 - When GitHub refuses jobs because of Actions billing, spending limits or exhausted minutes, automatically run equivalent validation under the [quota fallback](agent-operations.md#github-actions-quota-fallback).
   Do not ask Ryan to fix billing or approve local checks; use the recorded local evidence for already-authorized delivery where repository protections permit, without calling hosted checks green or bypassing protections.
-- Immediately after merge (before reporting done), complete full closeout and verify with `scripts/pr-closeout-check`:
+- Immediately after merge (before reporting done), complete full closeout and verify with `~/Metisary/Enviroment/config/scripts/pr-closeout-check --branch <branch> [--worktree <path>] [--scratch <path>]`:
   1. Unwatch the PR if a watch is still active.
   2. Delete the remote and local task branch.
-  3. Remove the task worktree (when T3 Code owns the active worktree and removing it in-place would break the live session's cwd, settle via `t3_thread_organize` or let `scripts/agent-sweep --apply` clean it once idle).
+  3. Remove the task worktree (when T3 Code owns the active worktree and removing it in-place would break the live session's cwd, settle via `t3_thread_organize` or let `~/Metisary/Enviroment/config/scripts/agent-sweep --apply` clean it once idle).
   4. Delete any task scratch folder under `~/Metisary/Enviroment/scratch/<tool>/`.
   5. Fast-forward the main checkout's default branch (`git pull --ff-only`).
 - When a current pull request conflicts with its base, the scoped repair automation merges the base into the existing branch without rebasing or force-pushing.

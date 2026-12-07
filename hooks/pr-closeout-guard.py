@@ -60,7 +60,12 @@ def evaluate_stop(
         return None
 
     branch = mod.current_branch(repo)
-    if not branch or branch in DEFAULT_BRANCHES:
+    sweep = mod.load_agent_sweep()
+    default_ref = sweep.default_ref(repo)
+    default_branches = set(DEFAULT_BRANCHES)
+    if default_ref:
+        default_branches.add(default_ref.split("/", 1)[-1])
+    if not branch or branch in default_branches:
         return None
 
     repo_slug = mod.infer_repo_slug(repo)
@@ -81,11 +86,12 @@ def evaluate_stop(
         # block stopping before pushing and opening the PR (Hard Rule 9).
         status_res = mod.run_cmd(["git", "status", "--porcelain"], cwd=repo)
         if status_res.returncode == 0 and not status_res.stdout.strip():
-            base_ref = None
-            for candidate in ("origin/main", "origin/master", "main", "master"):
-                if mod.run_cmd(["git", "rev-parse", "--verify", "--quiet", candidate], cwd=repo).returncode == 0:
-                    base_ref = candidate
-                    break
+            base_ref = default_ref
+            if not base_ref:
+                for candidate in ("origin/main", "origin/master", "main", "master"):
+                    if mod.run_cmd(["git", "rev-parse", "--verify", "--quiet", candidate], cwd=repo).returncode == 0:
+                        base_ref = candidate
+                        break
             if base_ref:
                 ahead_res = mod.run_cmd(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=repo)
                 if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit():

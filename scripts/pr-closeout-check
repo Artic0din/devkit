@@ -370,8 +370,9 @@ def check_and_clean_local(
             return run_cmd(["git", "merge-base", "--is-ancestor", oid, default_r], cwd=repo).returncode == 0
         return False
 
-    # Pre-check whether local branch or worktree has unmerged follow-up commits beyond the merged PR.
+    # Pre-check whether local branch or worktree has unmerged follow-up commits or dirty state.
     has_unmerged_followup = False
+    worktree_dirty = False
     if branch and repo is not None and branch not in {"main", "master"}:
         ref = f"refs/heads/{branch}"
         if run_cmd(["git", "show-ref", "--verify", "--quiet", ref], cwd=repo).returncode == 0:
@@ -379,14 +380,18 @@ def check_and_clean_local(
             if not oid_is_merged(tip):
                 has_unmerged_followup = True
     if worktree is not None and worktree.expanduser().resolve().exists():
-        wt_head = run_cmd(["git", "-C", str(worktree.expanduser().resolve()), "rev-parse", "HEAD"]).stdout.strip()
+        wt_resolved_pre = worktree.expanduser().resolve()
+        wt_head = run_cmd(["git", "-C", str(wt_resolved_pre), "rev-parse", "HEAD"]).stdout.strip()
         if wt_head and not oid_is_merged(wt_head):
             has_unmerged_followup = True
+        pre_state = sweep.worktree_state(wt_resolved_pre)
+        if pre_state is None or pre_state[0] or pre_state[1]:
+            worktree_dirty = True
 
-    # 1. Task scratch paths (only after PR is MERGED or CLOSED and no unmerged follow-up commits exist)
+    # 1. Task scratch paths (only after PR is MERGED or CLOSED and worktree/branch are clean and merged)
     for resolved in resolved_scratches:
         if resolved.exists() or resolved.is_symlink():
-            if apply and not has_unmerged_followup:
+            if apply and not has_unmerged_followup and not worktree_dirty:
                 if resolved.is_dir() and not resolved.is_symlink():
                     shutil.rmtree(resolved)
                 else:
@@ -394,6 +399,8 @@ def check_and_clean_local(
                 actions.append(f"deleted task scratch {resolved}")
             elif has_unmerged_followup:
                 blockers.append(f"refusing to delete task scratch {resolved}: branch/worktree has unmerged commits")
+            elif worktree_dirty:
+                blockers.append(f"refusing to delete task scratch {resolved}: task worktree is dirty")
             else:
                 blockers.append(f"leftover task scratch exists: {resolved}")
 
@@ -467,7 +474,9 @@ def check_and_clean_local(
     # 4. Remote branch
     if check_remote and branch and repo is not None and branch not in {"main", "master"}:
         ls_res = run_cmd(["git", "ls-remote", "--heads", "origin", branch], cwd=repo)
-        if ls_res.returncode == 0 and ls_res.stdout.strip():
+        if ls_res.returncode != 0:
+            blockers.append(f"failed to verify remote branch origin/{branch}: {ls_res.stderr.strip() or 'git ls-remote failed'}")
+        elif ls_res.stdout.strip():
             remote_tip = ls_res.stdout.strip().split()[0]
             if apply and pr_state == "MERGED" and bool(pr_head_oid) and remote_tip == pr_head_oid:
                 del_res = run_cmd(["git", "push", "origin", "--delete", branch], cwd=repo)

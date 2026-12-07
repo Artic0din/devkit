@@ -236,16 +236,17 @@ def test_merged_cleanup_and_safety() -> None:
         assert task_scratch.exists(), "mismatched/empty headRefOid must not delete task scratch"
         assert wt_path.exists(), "mismatched/empty headRefOid must not delete worktree"
 
-        # 2. Safety: dirty worktree is NEVER deleted even with --apply
+        # 2. Safety: dirty worktree is NEVER deleted even with --apply, and task scratch is preserved too
         (wt_path / "untracked.txt").write_text("keep me\n")
         res_dirty = run(
             [sys.executable, str(SCRIPT), "--cwd", str(repo), "--repo", "Artic0din/demo",
-             "--branch", "feat/demo", "--worktree", str(wt_path), "--pr-json", str(pr_merged),
-             "--no-remote", "--apply", "--json"],
+             "--branch", "feat/demo", "--worktree", str(wt_path), "--scratch", str(task_scratch),
+             "--pr-json", str(pr_merged), "--no-remote", "--apply", "--json"],
             env=env,
         )
         assert res_dirty.returncode == 1, res_dirty.stdout + res_dirty.stderr
         assert wt_path.exists(), "dirty worktree must not be deleted"
+        assert task_scratch.exists(), "task scratch must not be deleted when worktree is dirty"
         (wt_path / "untracked.txt").unlink()
 
         # 3. Check mode (without --apply) reports leftovers and exits 1
@@ -280,6 +281,18 @@ def test_merged_cleanup_and_safety() -> None:
             env=env,
         )
         assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
+
+
+        # 6. Remote lookup failure blocks closeout instead of passing silently
+        git(repo, "remote", "set-url", "origin", str(tmp / "nonexistent-remote.git"))
+        res_remote_err = run(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo), "--repo", "Artic0din/demo",
+             "--branch", "feat/demo", "--pr-json", str(pr_merged), "--json"],
+            env=env,
+        )
+        assert res_remote_err.returncode == 1, res_remote_err.stdout + res_remote_err.stderr
+        payload = json.loads(res_remote_err.stdout)
+        assert any("failed to verify remote branch" in b for b in payload["blockers"]), payload
 
 
 def test_unmerged_local_branch_refused() -> None:

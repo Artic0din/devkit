@@ -134,6 +134,14 @@ def main() -> int:
         assert res_reused.returncode == 2, res_reused.stderr
         assert "new local commit" in res_reused.stderr and "delete local/remote branch" not in res_reused.stderr, res_reused.stderr
 
+        # 11. Custom default branch (origin/HEAD -> develop) -> allows stop (exit 0)
+        dev_repo = make_repo(tmp / "dev", "https://github.com/Artic0din/demo.git", "develop")
+        dev_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(dev_repo), text=True, capture_output=True).stdout.strip()
+        git(dev_repo, "update-ref", "refs/remotes/origin/develop", dev_head)
+        git(dev_repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+        res_dev = run_hook({"cwd": str(dev_repo), "stop_hook_active": False}, {"PR_CLOSEOUT_GUARD_PR_JSON": "NONE"})
+        assert res_dev.returncode == 0, res_dev.stderr
+
     print("PASS: pr-closeout-guard hook blocks unmerged/uncleaned own-repo PRs and respects all safety boundaries")
     return 0
 
