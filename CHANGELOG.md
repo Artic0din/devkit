@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.26.1] - 2026-12-07
+
+### Fixes
+
+- **Agent Sweep**: Unify pure verdict engine and close safety gaps ([#160](https://github.com/Artic0din/devkit/pull/160), [`8faa76b7`](https://github.com/Artic0din/devkit/commit/8faa76b7))
+
 ## [0.26.0] - 2026-12-07
 
 ### Features
