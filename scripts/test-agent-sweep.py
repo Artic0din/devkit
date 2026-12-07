@@ -1007,6 +1007,17 @@ class AgentSweepTest(unittest.TestCase):
         self.assertIn("\tremove\t", self.line(report, f"{wt}\t"))
         self.assertFalse(wt.exists())
 
+        # Moving an old file into a fresh untracked directory updates the dir mtime and keeps the worktree.
+        moved_wt = self.worktree("old-file-moved-into-fresh-dir")
+        self.age(moved_wt, days=15)
+        fresh_dir = moved_wt / "reorg"
+        fresh_dir.mkdir()
+        (fresh_dir / "old-note.txt").write_text("moved today")
+        os.utime(fresh_dir / "old-note.txt", (old, old))
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("active in the last 10 days", self.line(report, f"{moved_wt}\t"))
+        self.assertTrue((fresh_dir / "old-note.txt").exists())
+
         # Local tag enumeration timeout must fail closed (tags_on_remote -> False).
         landed = self.landed_clone()
         real_run = sweep_mod.run

@@ -575,12 +575,22 @@ def last_activity(wt: Path, state: Optional[CheckoutState]) -> Optional[float]:
     if state and state.dirty:
         for rel in state.dirty_paths:
             if rel.endswith("/"):
+                top_dir = wt / rel.rstrip("/")
                 ls = _safe_run(["git", "-C", str(wt), "ls-files", "-z", "--others", "--exclude-standard", "--", f":(literal){rel}"])
                 if ls is None or ls.returncode != 0:
                     return None
                 sub_paths = [wt / p for p in ls.stdout.split("\0") if p]
-                if not sub_paths:
-                    sub_paths = [wt / rel.rstrip("/")]
+                seen_dirs: Set[Path] = {top_dir}
+                for sp in sub_paths:
+                    cur = sp.parent
+                    while cur != top_dir and top_dir in cur.parents:
+                        seen_dirs.add(cur)
+                        cur = cur.parent
+                for d in seen_dirs:
+                    try:
+                        stamps.append(d.lstat().st_mtime)
+                    except OSError:
+                        return None
             else:
                 sub_paths = [wt / rel]
             for target in sub_paths:
