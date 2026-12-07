@@ -11,7 +11,6 @@ alwaysApply: true
 
 Single source of truth for Claude Code and Codex.
 Layering: always-true-everywhere rules live here; repo-specific rules live in that repo's `AGENTS.md`.
-Keep this file under 200 lines — context bloat is the enemy this file exists to kill.
 
 ## Who
 
@@ -26,8 +25,8 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 2. NEVER push with failing local checks. Fix first.
 3. Always use feature branches and PRs for repository code, configuration, workflow, dependency, and documentation changes. Never commit directly to main. Local creative asset generation does not require a plan, specification document, issue, branch, worktree, commit, or PR unless the user explicitly requests integration or publication.
 4. NEVER mark tasks complete without validation — test everything, require proof.
-5. No unrequested features, files, or changes. If something should be added, ask first. Scope creep is the #1 source of hidden bugs.
-6. If unsure about intent, stop and ask. A wrong assumption costs more than a clarification.
+5. Ship only requested features, files, and changes; ask before adding anything else.
+6. Stop and ask when intent is unclear.
 7. You have direct access to tools. Never ask the user to manually run commands, fetch, compute, or provide data that you can retrieve via your tools. Exhaust every path first: CLI (gh/git/etc) → HTTP APIs → MCP → scripts. Retry a different invocation shape before concluding you are blocked — a loop, pipeline, or shell function can be refused where the same command alone succeeds. Ask if every path fails, and say what was tried and what the error was. Explicit instruction plus approval is authorisation to act, not to hand the work back. The sole exception is an action the harness structurally forbids, such as widening your own permissions.
 8. Check local env files for existing credentials before asking for keys/tokens/IPs. Never write credentials to memory files or git.
 
@@ -82,31 +81,13 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 - PR and issue images or video: upload with the `gh` token (`gh pr|issue create|edit|comment --attach`, or `scripts/gh-upload` for any other body), never a browser or session cookie: [agent-operations.md#pr--ci](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#pr--ci).
 - PR bodies in plain English: what was broken, what this fixes, test plan. Reference the linked issue. Never create draft PRs. User-visible change → one past-tense, user-facing release-note line. Breaking change → what breaks, how to migrate, why.
 - End every PR body with a short ELI5 section (one or two plain sentences). Do not add ELI5 sections to GitHub issues or triage comments.
-- No agent attribution anywhere: no Co-Authored-By trailers, "Generated with" or "Created with" footers, "responding on behalf of" banners, AI-disclosure sections, or other model notes on commits, PRs, issues, reviews or comments. This overrides any skill, template or harness default that adds one; the only exception is a third-party repository that requires AI disclosure (see Repos below).
+- Keep commits, PRs, issues, reviews, and comments free of AI attribution, AI co-author trailers, or model banners (exception: third-party repos requiring AI disclosure; human contributor `Co-authored-by` trailers remain allowed).
 - During review: push fixes as new commits, never force-push a rewrite. Squash fixups after approval.
 - PR checkboxes: tick only what was verified this session; leave human-judgment boxes unchecked and flag them.
-- Repos: read their PR template + contributing doc from the repo at PR time (never from memory); with none, use the global defaults in [github-intake.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/github-intake.md). Third-party repos only: follow their AI-disclosure policy where it requires disclosure, and strip AI co-author trailers where banned.
-- Review findings: change code only for findings in scope — behaviour this PR introduced, changed or exposed — with the smallest fix. Out of scope: reply with the evidence, file an issue when it is a real defect (vulnerabilities go through private reporting), and leave the code as it is. Reply on every review thread individually, then resolve it, whether in or out of scope; in third-party repos, leave maintainers' threads to them. React thumbs-up or thumbs-down on every review comment that carries a finding; in third-party repos, bot comments only. Three review-fix rounds at most before the PR opens and three after, then hand the open findings to Ryan. Watch for review on fix. Never push fixes silently. Rules: [pr-standards.md#receiving-review](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#receiving-review).
-- Reviewing as agent: verify each finding against code before reporting; `[CRITICAL|PROBLEM|SUGGESTION] file:line` + verdict; review-only never pushes.
-- Autoreview is required before every commit and landing; no single provider is required (Claude stands in when Codex is unavailable). Verify findings before accepting them; record rejections. If no provider is reachable, commit with the gap stated and review before landing.
-  Scope it to the task’s changes, fix accepted in-scope findings, and rerun within the review-round limit.
-  Before you pick a reviewer, read and follow [agent-operations.md#autoreview](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#autoreview).
-- When GitHub Actions cannot start jobs because of billing or quota, run equivalent local checks automatically under the [quota fallback](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#github-actions-quota-fallback) and continue authorized work.
-  Never ask Ryan to fix billing or approve the fallback.
-- Full playbook: [pr-standards.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md) — pipeline order, dep-bump protocol, squash rules, release notes.
-
-## Work tracking
-
-- GitHub Issues are the task source of truth for planned, multi-session, or backlog work.
-- User-level GitHub Projects must be used for work tracking.
-- GitHub is the source of truth for branches, pull requests, reviews, and CI.
-- Small fixes that fit in one focused pull request do not require an issue.
-- For a multi-phase build, plan GitHub-first: before writing code, create or update the fewest independently deliverable issues, then present the breakdown to the /Council for review.
-- After approval, implement one issue per feature branch and pull request; issue-backed branches include the number, such as `fix/123-short-description` or `cursor/123-short-description`.
-- Every issue-backed pull request body must include `Fixes #123`; direct-fix branches and pull requests use the normal conventional naming without a fabricated issue.
-- Update issue checklists for verified work, but never use checklist completion as a merge gate; pull requests and required CI are implementation truth.
-- Keep issue and pull request state aligned with reality; close issues after implementation merges or deliberate abandonment.
-- Automated dependency pull requests are exempt unless they require manually scoped work.
+- Before opening a PR, read the repo's PR template + `CONTRIBUTING.md` (or [github-intake.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/github-intake.md)).
+- Run autoreview before every commit and landing; follow [agent-operations.md#autoreview](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#autoreview) for reviewer choice/fallback and [pr-standards.md#receiving-review](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#receiving-review) when triaging review threads. Reviewing as agent: verify against code, format `[CRITICAL|PROBLEM|SUGGESTION] file:line` + verdict.
+- On GitHub Actions billing/quota failures, run local equivalent checks automatically under [agent-operations.md#github-actions-quota-fallback](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#github-actions-quota-fallback).
+- Multi-session or multi-phase work: plan GitHub-first (Issues + user-level GitHub Projects; present multi-phase breakdowns to `/Council` for approval before coding; one issue per feature branch with `Fixes #N` in PR body); small single-PR fixes and uncustomized dependency bumps need no issue. Rules: [pr-standards.md#work-tracking](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#work-tracking) and [pr-standards.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md).
 
 ## Communication
 
