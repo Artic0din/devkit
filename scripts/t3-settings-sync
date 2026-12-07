@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""t3-settings-sync: keep T3 Code settings the same on every fleet Mac (max, rex, ace).
+"""t3-settings-sync: keep T3 Code settings the same on every fleet host (max, rex, ace, docker-box).
 
-  t3-settings-sync [--apply] [HOST ...]   report what differs; --apply writes it (default peers: the other fleet Macs)
+  t3-settings-sync [--apply] [HOST ...]   report what differs; --apply writes it (default peers: the other fleet hosts)
   t3-settings-sync install [HOST ...]     LaunchAgent: run --apply when a settings file changes and every 15 minutes
   t3-settings-sync uninstall              unload and remove the LaunchAgent
   t3-settings-sync status                 show whether it is loaded and the last run
 
-Any Mac can change a setting and the newest change wins, per key. Keys are the top-level
-keys of settings.json (except environmentName, which stays local to each Mac) and
+Any fleet host can change a setting and the newest change wins, per key. Keys are the top-level
+keys of settings.json (except workstation-local identity and directory keys in HOST_ONLY_KEYS) and
 client-settings.json, plus keybindings.json and
-~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
-settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
+~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Paths under each host's HOME
+inside providerInstances normalize to ~/ when syncing and expand back to that host's HOME on write.
+Project script and
+settings overrides sync per repository, matched across hosts by Git remote. Each host keeps
 ~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
 number, and when that version was made. A value that differs from its hash is an edit. Of the
 values held unchanged, the one made last wins. An edit whose synced hash is that value was made
 on top of it, so it wins whatever the clocks say and becomes the next version. Any other edit
 did not see it, and wins only if saved after it was made. Times are file mtimes, corrected for
-each Mac's clock offset. A Mac with no state for a file, new or with
+each host's clock offset. A host with no state for a file, new or with
 ~/.t3 reset, is joining it: its values rank last, and nothing is written to that file until a
-Mac with state for it answers. A Mac whose project ID for a repository changed is joining that
+host with state for it answers. A host whose project ID for a repository changed is joining that
 repository's keys. A key that only joining or stale values could settle is left alone until a
-Mac holding its version answers. The very first run, when no Mac has state, waits for all
-three fleet Macs and takes Max's value wherever they differ.
+host holding its version answers. The very first run, when no host has state, waits for every
+fleet host and takes Max's value wherever they differ.
 Also reports T3 Code server-runtime.json version skew.
 
 Known limits:
@@ -51,6 +53,7 @@ import json
 import os
 import plistlib
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -60,7 +63,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "com.metisary.t3-settings-sync"
-FLEET = ("max", "rex", "ace")  # also the last tie-break: on a tie the earlier Mac wins
+FLEET = ("max", "rex", "ace", "docker-box")  # also the last tie-break: on a tie the earlier host wins
 USERDATA = Path.home() / ".t3" / "userdata"
 LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", Path.home() / "Library/Logs/t3-settings-sync"))
 INTERVAL_SECONDS = 900
@@ -76,9 +79,23 @@ WHOLE_FILES = frozenset({"keybindings.json", "models.md"})
 DESKTOP_FILES = frozenset({"client-settings.json"})
 WHOLE = "(whole file)"
 PROJECT_GROUPS = frozenset({"projectScriptOverrides", "projectSettingsOverrides"})
-# Keys tied to one workstation's identity that must stay local to each Mac.
+# Keys tied to one workstation's identity or OS directory layout that must stay local to each host.
 HOST_ONLY_KEYS: dict[str, frozenset[str]] = {
-    "settings.json": frozenset({"environmentName"}),
+    "settings.json": frozenset({
+        "environmentName",
+        "environmentIcon",
+        "worktreesDirectory",
+        "previousWorktreesDirectories",
+        "addProjectBaseDirectory",
+    }),
+}
+# Keys whose HOME-rooted paths translate via ~/ across macOS (/Users/...) and Linux (/home/...).
+HOME_PATH_KEYS: dict[str, frozenset[str]] = {
+    "settings.json": frozenset({"providerInstances"}),
+}
+# Keys containing per-host secret-presence flags (e.g. valueRedacted) that stay local to each host.
+REDACTED_FLAG_KEYS: dict[str, frozenset[str]] = {
+    "settings.json": frozenset({"mcpServers", "providerInstances"}),
 }
 MISSING = object()  # a key or file that does not exist, distinct from a JSON null
 
@@ -183,6 +200,7 @@ def read_host():
             files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else start}
         state = json.loads(read_text(STATE) or "{}")
     result = {
+        "home": str(HOME),
         "files": files,
         "state": state,
         "projects": project_rows(),
@@ -352,6 +370,84 @@ def resolve_project_keys(rows: list[tuple] | list[list]) -> dict[str, str]:
     return resolved
 
 
+def portable_home_paths(value: object, home: str) -> object:
+    prefix = home.rstrip("/")
+    if not prefix:
+        return value
+    if isinstance(value, str):
+        if value == prefix:
+            return "~"
+        if value.startswith(prefix + "/"):
+            return "~" + value[len(prefix):]
+        return value
+    if isinstance(value, list):
+        return [portable_home_paths(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {k: portable_home_paths(v, prefix) for k, v in value.items()}
+    return value
+
+
+def expand_home_paths(value: object, home: str) -> object:
+    prefix = home.rstrip("/")
+    if not prefix:
+        return value
+    if isinstance(value, str):
+        if value == "~":
+            return prefix
+        if value.startswith("~/"):
+            return prefix + value[1:]
+        return value
+    if isinstance(value, list):
+        return [expand_home_paths(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {k: expand_home_paths(v, prefix) for k, v in value.items()}
+    return value
+
+
+def strip_redacted_flags(value: object) -> object:
+    if isinstance(value, list):
+        return [strip_redacted_flags(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: strip_redacted_flags(v)
+            for k, v in value.items()
+            if not (isinstance(v, bool) and k.endswith("Redacted"))
+        }
+    return value
+
+
+def restore_redacted_flags(synced: object, existing: object) -> object:
+    if isinstance(synced, dict):
+        out = {}
+        old = existing if isinstance(existing, dict) else {}
+        for k, v in synced.items():
+            out[k] = restore_redacted_flags(v, old.get(k))
+        for k, v in old.items():
+            if not (isinstance(v, bool) and k.endswith("Redacted")):
+                continue
+            if k == "valueRedacted":
+                if out.get("sensitive") is True and out.get("value", "") == "":
+                    out[k] = v
+            else:
+                base = k[:-len("Redacted")]
+                if not out.get(base):
+                    out[k] = v
+        return out
+    if isinstance(synced, list):
+        old_by_name = {
+            item["name"]: item
+            for item in (existing if isinstance(existing, list) else ())
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        return [
+            restore_redacted_flags(item, old_by_name.get(item["name"]))
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+            else item
+            for item in synced
+        ]
+    return synced
+
+
 def defined(settings: dict, group: str) -> dict:
     value = settings.get(group)
     return value if isinstance(value, dict) else {}
@@ -391,6 +487,7 @@ class Host:
     now: float
     projects: dict[str, str]
     version: str | None
+    home: str = ""
 
     def value(self, file: str, key: str) -> object:
         return self.flat.get((file, key), MISSING)
@@ -442,6 +539,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
     reverse = {pid: canonical for canonical, pid in projects.items()}
     flat: dict[tuple[str, str], object] = {}
     unmapped: list[str] = []
+    home = str(raw.get("home") or "")
     for file, doc in docs.items():
         if doc is MISSING:
             continue
@@ -449,11 +547,16 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
             flat[(file, WHOLE)] = doc
             continue
         excluded = HOST_ONLY_KEYS.get(file, frozenset())
+        home_keys = HOME_PATH_KEYS.get(file, frozenset())
+        redacted_keys = REDACTED_FLAG_KEYS.get(file, frozenset())
         for key, value in doc.items():
             if key in excluded:
                 continue
             if file != "settings.json" or key not in PROJECT_GROUPS:
-                flat[(file, key)] = value
+                normalized = portable_home_paths(value, home) if key in home_keys else value
+                if key in redacted_keys:
+                    normalized = strip_redacted_flags(normalized)
+                flat[(file, key)] = normalized
                 continue
             for pid, entry in defined(doc, key).items():
                 if pid in reverse:
@@ -473,7 +576,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
         state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
         wrote=raw["state"].get("_wrote") or {},
-        offset=offset, now=after, projects=projects, version=version,
+        offset=offset, now=after, projects=projects, version=version, home=home,
     )
 
 
@@ -585,6 +688,8 @@ def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str
             return value
         return json.dumps(value, indent=2) + "\n"
     doc = {} if host.docs[file] is MISSING else dict(host.docs[file])
+    home_keys = HOME_PATH_KEYS.get(file, frozenset())
+    redacted_keys = REDACTED_FLAG_KEYS.get(file, frozenset())
     for key, (value, _) in changes.items():
         group, sep, canonical = key.partition("/")
         target = doc
@@ -594,7 +699,10 @@ def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str
         if value is MISSING:
             target.pop(key, None)
         else:
-            target[key] = value
+            rendered = expand_home_paths(value, host.home) if target is doc and key in home_keys else value
+            if target is doc and key in redacted_keys:
+                rendered = restore_redacted_flags(rendered, doc.get(key))
+            target[key] = rendered
     return json.dumps(doc, indent=2) + "\n"
 
 
@@ -622,9 +730,12 @@ def runtime_version(doc: object) -> str | None:
 
 
 def local_host() -> str:
-    """LocalHostName without the -2 style suffix Bonjour adds on a name clash."""
-    name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, check=True).stdout.strip()
-    return re.sub(r"-\d+$", "", name).lower()
+    """Local host name matching FLEET, stripping macOS Bonjour -2 style suffixes."""
+    try:
+        name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, check=True).stdout.strip()
+        return re.sub(r"-\d+$", "", name).lower()
+    except FileNotFoundError:
+        return socket.gethostname().split(".")[0].lower()
 
 
 def sync(local: str, peers: list[str], apply: bool) -> int:
