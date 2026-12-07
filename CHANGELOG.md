@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.28.0] - 2026-12-08
+
+### Features
+
+- **Fleet Sync**: Add declarative cross-OS fleet sync and verification harness ([#164](https://github.com/Artic0din/devkit/pull/164), [`8f8d04af`](https://github.com/Artic0din/devkit/commit/8f8d04af))
+
 ## [0.27.1] - 2026-12-07
 
 ### Fixes
