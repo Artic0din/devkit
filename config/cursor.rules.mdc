@@ -87,7 +87,7 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 - Before opening a PR, read the repo's PR template + `CONTRIBUTING.md` (or [github-intake.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/github-intake.md)).
 - Run autoreview before every commit and landing; follow [agent-operations.md#autoreview](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#autoreview) for reviewer choice/fallback and [pr-standards.md#receiving-review](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#receiving-review) when triaging review threads. Reviewing as agent: verify against code, format `[CRITICAL|PROBLEM|SUGGESTION] file:line` + verdict.
 - On GitHub Actions billing/quota failures, run local equivalent checks automatically under [agent-operations.md#github-actions-quota-fallback](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#github-actions-quota-fallback).
-- Multi-session or multi-phase work: plan GitHub-first (Issues + user-level GitHub Projects, one issue per feature branch with `Fixes #N` in PR body); small single-PR fixes need no issue. Full playbook: [pr-standards.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md).
+- Multi-session or multi-phase work: plan GitHub-first (Issues + user-level GitHub Projects; present multi-phase breakdowns to `/Council` for approval before coding; one issue per feature branch with `Fixes #N` in PR body); small single-PR fixes and uncustomized dependency bumps need no issue. Rules: [pr-standards.md#work-tracking](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md#work-tracking) and [pr-standards.md](/Users/ryanfoyle/Metisary/Enviroment/config/docs/pr-standards.md).
 
 ## Communication
 

@@ -75,6 +75,14 @@ Run in order; STOP and report on any failure — never create the PR on a red st
 - When a PR template has checkboxes, tick ONLY items actually verified in this session. Items requiring human judgment ("I understand the code", "manually tested on hardware", "generated code carefully reviewed") stay unchecked, flagged in the handoff for Ryan.
 - Report after PR creation: PR URL, what passed/failed, which boxes were left unchecked and why, what Ryan must do.
 
+## Work tracking
+
+- GitHub Issues are the task source of truth for planned, multi-session, or backlog work; use user-level GitHub Projects for work tracking, and GitHub for branches, PRs, reviews, and CI.
+- Small fixes that fit in one focused PR do not require an issue. Automated dependency PRs are exempt unless they require manually scoped work.
+- For a multi-phase build, plan GitHub-first: create or update the fewest independently deliverable issues, present the breakdown to `/Council`, and wait for approval before writing code.
+- After approval, implement one issue per feature branch (`fix/123-short-description` or `cursor/123-short-description`) and PR with `Fixes #123` in the PR body (direct-fix branches use normal conventional naming without a fabricated issue).
+- Update issue checklists for verified work, without using checklist completion as a merge gate (PRs and required CI are implementation truth). Keep issue and PR state aligned with reality, and close issues after implementation merges or deliberate abandonment.
+
 ## Contributing to upstream/external repos
 
 - Read the upstream's PULL_REQUEST_TEMPLATE.md and CONTRIBUTING doc from the repo at PR time — never hardcode or reconstruct a template from memory; they change.
