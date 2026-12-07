@@ -36,6 +36,12 @@ interface SiloContractSyncConfig {
   siloServerBranch: string;
   augerTvosRepo: string;
   augerTizenRepo: string;
+  tvosEnvironmentId: string | null;
+  tvosProject: string | null;
+  tvosServerRepo: string | null;
+  tizenEnvironmentId: string | null;
+  tizenProject: string | null;
+  tizenServerRepo: string | null;
 }
 
 const ClientKeySchema = Schema.Literals(["tvos", "tizen"]);
@@ -59,6 +65,22 @@ const DriftReportSchema = Schema.Struct({
   siloServerRepo: Schema.String,
   augerTvosRepo: Schema.String,
   augerTizenRepo: Schema.String,
+  targetSha: Schema.String,
+  shortTargetSha: Schema.String,
+  tvos: ClientDriftSchema,
+  tizen: ClientDriftSchema,
+});
+
+const DriftReportV5Schema = Schema.Struct({
+  siloServerRepo: Schema.String,
+  augerTvosRepo: Schema.String,
+  augerTizenRepo: Schema.String,
+  tvosEnvironmentId: Schema.NullOr(Schema.String),
+  tvosProject: Schema.String,
+  tvosServerRepo: Schema.String,
+  tizenEnvironmentId: Schema.NullOr(Schema.String),
+  tizenProject: Schema.String,
+  tizenServerRepo: Schema.String,
   targetSha: Schema.String,
   shortTargetSha: Schema.String,
   tvos: ClientDriftSchema,
@@ -112,12 +134,38 @@ function requireNonEmptyString(obj: Record<string, unknown>, key: string): strin
   return value.trim();
 }
 
-function loadConfigOptional(): SiloContractSyncConfig | null {
-  const file = configPath();
-  if (!fs.existsSync(file)) return null;
-  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+function optionalNonEmptyString(obj: Record<string, unknown>, key: string): string | null {
+  const value = obj[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(`Invalid silo-contract-sync config: "${key}" must be a non-empty string when set`);
+  }
+  return value.trim();
+}
+
+function optionalRemoteProject(obj: Record<string, unknown>, key: string): string | null {
+  const val = optionalNonEmptyString(obj, key);
+  if (val !== null && val.startsWith("~")) {
+    throw new Error(
+      `Invalid silo-contract-sync config: "${key}" must be a destination-host absolute path or a T3 project ID, not a tilde path`
+    );
+  }
+  return val;
+}
+
+function optionalAbsolutePath(obj: Record<string, unknown>, key: string): string | null {
+  const val = optionalNonEmptyString(obj, key);
+  if (val !== null && !val.startsWith("/")) {
+    throw new Error(
+      `Invalid silo-contract-sync config: "${key}" must be a destination-host absolute path (starting with "/")`
+    );
+  }
+  return val;
+}
+
+export function parseSiloConfig(raw: unknown): SiloContractSyncConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`Invalid JSON object in ${file}`);
+    throw new Error("Invalid silo-contract-sync config: expected JSON object");
   }
   const obj = raw as Record<string, unknown>;
   return {
@@ -132,7 +180,20 @@ function loadConfigOptional(): SiloContractSyncConfig | null {
         : "main",
     augerTvosRepo: expandHome(requireNonEmptyString(obj, "augerTvosRepo")),
     augerTizenRepo: expandHome(requireNonEmptyString(obj, "augerTizenRepo")),
+    tvosEnvironmentId: optionalNonEmptyString(obj, "tvosEnvironmentId"),
+    tvosProject: optionalRemoteProject(obj, "tvosProject"),
+    tvosServerRepo: optionalAbsolutePath(obj, "tvosServerRepo"),
+    tizenEnvironmentId: optionalNonEmptyString(obj, "tizenEnvironmentId"),
+    tizenProject: optionalRemoteProject(obj, "tizenProject"),
+    tizenServerRepo: optionalAbsolutePath(obj, "tizenServerRepo"),
   };
+}
+
+function loadConfigOptional(): SiloContractSyncConfig | null {
+  const file = configPath();
+  if (!fs.existsSync(file)) return null;
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  return parseSiloConfig(raw);
 }
 
 function requireConfig(): SiloContractSyncConfig {
@@ -647,7 +708,21 @@ function buildTizenBrief(
   ].join("\n");
 }
 
-const siloContractSyncWorkflow = workflow(
+function inspectAllDriftWithRouting(cfg: SiloContractSyncConfig, targetRef?: string) {
+  const base = inspectAllDrift(cfg, targetRef);
+  return {
+    ...base,
+    tvosEnvironmentId: cfg.tvosEnvironmentId,
+    tvosProject: cfg.tvosProject ?? base.augerTvosRepo,
+    tvosServerRepo: cfg.tvosServerRepo ?? base.siloServerRepo,
+    tizenEnvironmentId: cfg.tizenEnvironmentId,
+    tizenProject: cfg.tizenProject ?? base.augerTizenRepo,
+    tizenServerRepo: cfg.tizenServerRepo ?? base.siloServerRepo,
+  };
+}
+
+// Retain v4 for unfinished runs started prior to durable cross-host routing.
+const siloContractSyncWorkflowV4 = workflow(
   "silo-contract-sync",
   {
     version: 4,
@@ -826,6 +901,197 @@ const siloContractSyncWorkflow = workflow(
   })
 );
 
+const siloContractSyncWorkflow = workflow(
+  "silo-contract-sync",
+  {
+    version: 5,
+    payload: SyncInputSchema,
+    asks: { contractSync: "Sync Silo server contracts" },
+    concurrency: 1,
+  },
+  Effect.fn(function* (input) {
+    yield* tags(["silo", "contracts", "auger"]);
+
+    const drift = yield* step(
+      "inspect-drift",
+      {
+        returns: DriftReportV5Schema,
+        retry: { times: 2, schedule: Schedule.exponential("5 seconds") },
+      },
+      Effect.sync(() => inspectAllDriftWithRouting(requireConfig(), input.targetRef))
+    );
+
+    yield* title(`Silo contract sync → ${drift.shortTargetSha}`);
+
+    const requestedSet = new Set(input.clients ?? ["tvos", "tizen"]);
+    const tvosEligible = requestedSet.has("tvos") && drift.tvos.drifted;
+    const tizenEligible = requestedSet.has("tizen") && drift.tizen.drifted;
+
+    if (!tvosEligible && !tizenEligible) {
+      yield* step(
+        "record-clean-cursors",
+        { returns: Schema.Void },
+        store.transaction(
+          Effect.gen(function* () {
+            if (requestedSet.has("tvos") && !drift.tvos.drifted) {
+              yield* tvosHandledShaEntry.set(drift.targetSha);
+            }
+            if (requestedSet.has("tizen") && !drift.tizen.drifted) {
+              yield* tizenHandledShaEntry.set(drift.targetSha);
+            }
+          })
+        )
+      );
+      return yield* skip(`no contract changes for selected clients at ${drift.shortTargetSha}`);
+    }
+
+    let runTvos = tvosEligible;
+    let runTizen = tizenEligible;
+
+    if (input.skipApproval === false) {
+      const choices: string[] =
+        tvosEligible && tizenEligible
+          ? ["sync-both", "sync-tvos-only", "sync-tizen-only", "skip"]
+          : tvosEligible
+            ? ["sync-tvos-only", "skip"]
+            : ["sync-tizen-only", "skip"];
+
+      const tvosCount = drift.tvos.changedFiles.length + drift.tvos.settingsChangedFiles.length;
+      const tizenCount = drift.tizen.changedFiles.length + drift.tizen.settingsChangedFiles.length;
+
+      const answer = yield* ask("approve-sync", {
+        kind: "contractSync",
+        title: `Silo Server contract changes at ${drift.shortTargetSha} (tvOS: ${tvosCount} files, Tizen: ${tizenCount} files)`,
+        choices,
+        timeout: "2 days",
+        data: {
+          targetSha: drift.targetSha,
+          tvos: drift.tvos,
+          tizen: drift.tizen,
+        },
+      });
+
+      if (Option.isNone(answer)) {
+        return yield* stop("contract sync approval timed out");
+      }
+
+      const choice = answer.value.choice;
+      if (choice === "skip") {
+        yield* step(
+          "record-skipped-cursors",
+          { returns: Schema.Void },
+          store.transaction(
+            Effect.gen(function* () {
+              if (tvosEligible) yield* tvosHandledShaEntry.set(drift.targetSha);
+              if (tizenEligible) yield* tizenHandledShaEntry.set(drift.targetSha);
+            })
+          )
+        );
+        return yield* stop(`contract sync skipped for ${drift.shortTargetSha}`);
+      }
+      if (choice === "sync-tvos-only") {
+        runTvos = true;
+        runTizen = false;
+      } else if (choice === "sync-tizen-only") {
+        runTvos = false;
+        runTizen = true;
+      }
+    }
+
+    type ClientOutcome =
+      | {
+          outcome: "done";
+          value: {
+            client: "tvos" | "tizen";
+            status: "pr_opened" | "no_changes" | "blocked";
+            branch: string | null;
+            prUrl: string | null;
+            issueUrl: string | null;
+            testsRun: string;
+            summary: string;
+          };
+          thread: string;
+        }
+      | { outcome: "failed"; reason: string; thread?: string };
+
+    const jobSpecs: Array<{ client: "tvos" | "tizen"; run: Effect.Effect<ClientOutcome, never, never> }> = [];
+
+    if (runTvos) {
+      jobSpecs.push({
+        client: "tvos",
+        run: agent.try("sync-tvos", {
+          ...(drift.tvosEnvironmentId ? { environment: drift.tvosEnvironmentId } : {}),
+          project: drift.tvosProject,
+          title: `Sync Auger-tvOS contracts → ${drift.shortTargetSha}`,
+          workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+          timeout: "45 minutes",
+          returns: ClientSyncResultSchema,
+          brief: buildTvosBrief(
+            drift.tvosServerRepo,
+            drift.targetSha,
+            drift.shortTargetSha,
+            drift.tvos
+          ),
+        }) as unknown as Effect.Effect<ClientOutcome, never, never>,
+      });
+    }
+
+    if (runTizen) {
+      jobSpecs.push({
+        client: "tizen",
+        run: agent.try("sync-tizen", {
+          ...(drift.tizenEnvironmentId ? { environment: drift.tizenEnvironmentId } : {}),
+          project: drift.tizenProject,
+          title: `Sync Auger-Tizen contracts → ${drift.shortTargetSha}`,
+          workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+          timeout: "45 minutes",
+          returns: ClientSyncResultSchema,
+          brief: buildTizenBrief(
+            drift.tizenServerRepo,
+            drift.targetSha,
+            drift.shortTargetSha,
+            drift.tizen
+          ),
+        }) as unknown as Effect.Effect<ClientOutcome, never, never>,
+      });
+    }
+
+    const rawOutcomes = yield* Effect.all(
+      jobSpecs.map((j) => j.run),
+      { concurrency: 2 }
+    );
+
+    const markTvosHandled = jobSpecs.some((spec, idx) => {
+      if (spec.client !== "tvos") return false;
+      const out = rawOutcomes[idx];
+      return out?.outcome === "done" && (out.value.status === "pr_opened" || out.value.status === "no_changes");
+    });
+    const markTizenHandled = jobSpecs.some((spec, idx) => {
+      if (spec.client !== "tizen") return false;
+      const out = rawOutcomes[idx];
+      return out?.outcome === "done" && (out.value.status === "pr_opened" || out.value.status === "no_changes");
+    });
+
+    if (markTvosHandled || markTizenHandled) {
+      yield* step(
+        "record-handled-cursors",
+        { returns: Schema.Void },
+        store.transaction(
+          Effect.gen(function* () {
+            if (markTvosHandled) yield* tvosHandledShaEntry.set(drift.targetSha);
+            if (markTizenHandled) yield* tizenHandledShaEntry.set(drift.targetSha);
+          })
+        )
+      );
+    }
+
+    return {
+      targetSha: drift.targetSha,
+      outcomes: rawOutcomes,
+    };
+  })
+);
+
 const dailySiloContractSyncWorkflow = workflow(
   "silo-contract-sync-daily",
   {
@@ -937,5 +1203,10 @@ const dailySiloContractSyncWorkflow = workflow(
   })
 );
 
-export { siloContractSyncWorkflow, dailySiloContractSyncWorkflow, parseBashArray };
+export {
+  siloContractSyncWorkflow,
+  siloContractSyncWorkflowV4,
+  dailySiloContractSyncWorkflow,
+  parseBashArray,
+};
 export default siloContractSyncWorkflow;

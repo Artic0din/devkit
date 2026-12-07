@@ -55,8 +55,10 @@ interface DockhandDeployConfig {
   branch: string;
   dockhandBaseUrl: string;
   dockhandEnvId: string;
-  keychainService: string;
-  keychainAccount: string;
+  keychainService: string | null;
+  keychainAccount: string | null;
+  tokenFile: string | null;
+  tokenEnv: string | null;
   targetContainer: string;
   dockhandContainer: string;
   remoteTargetDir: string;
@@ -259,6 +261,26 @@ function loadConfigOptional(): DockhandDeployConfig | null {
     throw new Error(`Invalid stampFile "${stampFile}": must be a single filename`);
   }
 
+  const keychainService =
+    typeof obj.keychainService === "string" && obj.keychainService.trim()
+      ? obj.keychainService.trim()
+      : null;
+  const keychainAccount =
+    typeof obj.keychainAccount === "string" && obj.keychainAccount.trim()
+      ? obj.keychainAccount.trim()
+      : null;
+  const tokenFile =
+    typeof obj.tokenFile === "string" && obj.tokenFile.trim()
+      ? expandHome(obj.tokenFile.trim())
+      : null;
+  const tokenEnv =
+    typeof obj.tokenEnv === "string" && obj.tokenEnv.trim() ? obj.tokenEnv.trim() : null;
+  if (!tokenFile && !tokenEnv && !(keychainService && keychainAccount)) {
+    throw new Error(
+      "Invalid dockhand-git-deploy config: configure tokenFile, tokenEnv, or keychainService + keychainAccount"
+    );
+  }
+
   return {
     label: typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : targetContainer,
     repoPath: expandHome(requireNonEmptyString(obj, "repoPath")),
@@ -266,8 +288,10 @@ function loadConfigOptional(): DockhandDeployConfig | null {
     branch: typeof obj.branch === "string" && obj.branch.trim() ? obj.branch.trim() : "main",
     dockhandBaseUrl: requireNonEmptyString(obj, "dockhandBaseUrl").replace(/\/+$/, ""),
     dockhandEnvId: typeof obj.dockhandEnvId === "string" && obj.dockhandEnvId.trim() ? obj.dockhandEnvId.trim() : "1",
-    keychainService: requireNonEmptyString(obj, "keychainService"),
-    keychainAccount: requireNonEmptyString(obj, "keychainAccount"),
+    keychainService,
+    keychainAccount,
+    tokenFile,
+    tokenEnv,
     targetContainer,
     dockhandContainer:
       typeof obj.dockhandContainer === "string" && obj.dockhandContainer.trim()
@@ -326,18 +350,71 @@ function runGitBuffer(cfg: DockhandDeployConfig, args: readonly string[]): Buffe
   });
 }
 
+function validateDockhandToken(token: string, sourceLabel: string): string {
+  if (!token) {
+    throw new Error(`Empty Dockhand token from ${sourceLabel}`);
+  }
+  // Reject whitespace, CR/LF, and non-printable characters before constructing Authorization headers
+  // so fetch/Undici never raises an invalid-header error that echoes the secret value.
+  if (!/^[\x21-\x7E]+$/.test(token)) {
+    throw new Error(
+      `Invalid Dockhand token format from ${sourceLabel} (must be printable ASCII without whitespace or newlines)`
+    );
+  }
+  return token;
+}
+
 function readDockhandToken(cfg: DockhandDeployConfig): string {
+  if (cfg.tokenFile) {
+    const flags =
+      fs.constants.O_RDONLY |
+      (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0) |
+      (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
+    let fd: number;
+    try {
+      fd = fs.openSync(cfg.tokenFile, flags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ELOOP") {
+        throw new Error(`Dockhand tokenFile must be a regular non-symlink file: ${cfg.tokenFile}`);
+      }
+      throw err;
+    }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`Dockhand tokenFile must be a regular non-symlink file: ${cfg.tokenFile}`);
+      }
+      if (process.platform !== "win32") {
+        const perm = st.mode & 0o777;
+        if (perm !== 0o600 && perm !== 0o400) {
+          throw new Error(
+            `Dockhand tokenFile permissions must be 0600 or 0400 (got ${perm.toString(8)}); chmod 600 ${cfg.tokenFile}`
+          );
+        }
+      }
+      const token = fs.readFileSync(fd, "utf8").trim();
+      return validateDockhandToken(token, `tokenFile ${cfg.tokenFile}`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  if (cfg.tokenEnv) {
+    const token = (process.env[cfg.tokenEnv] ?? "").trim();
+    return validateDockhandToken(token, `environment variable ${cfg.tokenEnv}`);
+  }
+  if (!cfg.keychainService || !cfg.keychainAccount) {
+    throw new Error("No Dockhand credential source configured (tokenFile, tokenEnv, or keychain)");
+  }
   const token = execFileSync(
     SECURITY_BIN,
     ["find-generic-password", "-s", cfg.keychainService, "-a", cfg.keychainAccount, "-w"],
     { encoding: "utf8", timeout: 15_000 }
   ).trim();
-  if (!token) {
-    throw new Error(
-      `Empty Dockhand token from macOS Keychain (${cfg.keychainService}/${cfg.keychainAccount})`
-    );
-  }
-  return token;
+  return validateDockhandToken(
+    token,
+    `macOS Keychain (${cfg.keychainService}/${cfg.keychainAccount})`
+  );
 }
 
 interface ExecResult {
@@ -1577,5 +1654,11 @@ const pollDockhandGitDeployWorkflow = workflow(
   })
 );
 
-export { dockhandGitDeployWorkflow, pollDockhandGitDeployWorkflow, listExpectedTree, buildDeletePy };
+export {
+  dockhandGitDeployWorkflow,
+  pollDockhandGitDeployWorkflow,
+  listExpectedTree,
+  buildDeletePy,
+  readDockhandToken,
+};
 export default dockhandGitDeployWorkflow;

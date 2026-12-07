@@ -21,73 +21,11 @@ jobs:
         with:
           bun-version: 1.4.0
 
-      - name: Check the Cursor rule matches AGENTS.MD
-        run: |
-          scripts/test-cursor-rule
-          scripts/cursor-rule --check
+      - name: Install Bun dependencies
+        run: bun install --frozen-lockfile
 
-      - name: Keep AGENTS.MD under 200 lines
-        run: test "$(grep -c "" AGENTS.MD)" -lt 200 || { echo "AGENTS.MD has $(grep -c "" AGENTS.MD) lines; keep it under 200" >&2; exit 1; }
-
-      - name: Test published PR head checks
-        run: python3 scripts/test-pr-head-check.py
-
-      - name: Test PR closeout check (offline, synthetic)
-        run: python3 scripts/test-pr-closeout-check.py
-
-      - name: Test PR closeout Stop hook (offline, synthetic)
-        run: python3 hooks/test-pr-closeout-guard.py
-
-      - name: Test issue triage (offline, synthetic)
-        run: python3 scripts/test-issue-triage.py
-
-      - name: Test provider cleanup gates
-        run: python3 scripts/test-provider-cleanup.py
-
-      - name: Test agent leftover sweep (offline, synthetic)
-        run: python3 scripts/test-agent-sweep.py
-
-      - name: Test agent jobs, xcodebuild shim and session hook (offline, synthetic)
-        run: python3 scripts/test-agent-job.py
-
-      - name: Test gh-upload (offline, synthetic)
-        run: python3 scripts/test-gh-upload.py
-
-      - name: Test agent sweep schedule (offline, synthetic)
-        run: scripts/test-agent-sweep-schedule
-
-      - name: Test T3 settings sync (offline, synthetic)
-        run: python3 scripts/test-t3-settings-sync.py
-
-      - name: Test T3 workflows installer and definitions (offline)
-        run: python3 scripts/test-t3-workflows.py
-
-      - name: Test fleet verification (offline, synthetic)
-        run: python3 scripts/test-fleet-verify.py
-
-      - name: Test declarative cross-OS fleet sync (offline, synthetic)
-        run: python3 scripts/test-fleet-sync.py
-
-      - name: Test agent locations installer (offline, synthetic HOME)
-        run: scripts/test-agent-locations
-
-      - name: Test Claude worktree hook (offline, synthetic)
-        run: python3 hooks/test-claude-worktree.py
-
-      - name: Test T3 fleet host hook (offline, synthetic)
-        run: python3 hooks/test-t3-fleet-host.py
-
-      - name: Test reusable baseline (offline, consumer fixtures)
-        run: python3 scripts/test-baseline.py
-
-      - name: Test Codex output filtering (offline, synthetic)
-        run: python3 hooks/codex/test-output-scrub.py
-
-      - name: Test release version selection
-        run: python3 scripts/test-release-version.py
-
-      - name: Test changelog generation
-        run: python3 scripts/test-generate-changelog.py
+      - name: Run all offline checks and tests
+        run: scripts/test-all --require-bun
 
       - name: Check user-facing PR release notes
         if: github.event_name == 'pull_request'
@@ -103,7 +41,5 @@ jobs:
 
       - name: Build browser helper
         run: |
-          bun install --frozen-lockfile
-          bun scripts/test-fleet-probe.mjs
           bun build scripts/browser-tools.ts --compile --target bun --outfile /tmp/browser-tools
           /tmp/browser-tools --help

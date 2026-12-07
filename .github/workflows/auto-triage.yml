@@ -1,0 +1,29 @@
+name: Auto triage issues
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue-number:
+        description: Issue to triage or retry
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || inputs.issue-number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/issue-triage.yml
+    with:
+      agent-scripts-ref: ${{ github.sha }}
+      issue-number: ${{ fromJSON(github.event.issue.number || inputs.issue-number) }}
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

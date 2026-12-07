@@ -81,6 +81,7 @@ Example `~/.t3/workflows/.config/dockhand-git-deploy.json`:
 
 The `apiProbe` block and `loadedLogPattern` are optional.
 Omit `apiProbe` for containers without an authenticated internal HTTP API.
+On Linux hosts without macOS Keychain, pass `tokenFile` (a regular non-symlink file with mode `0600` or `0400` holding the bearer token) or `tokenEnv` instead of `keychainService` and `keychainAccount`.
 
 ### `silo-contract-sync.ts`
 
@@ -98,9 +99,14 @@ Example `~/.t3/workflows/.config/silo-contract-sync.json`:
   "siloServerRemote": "upstream",
   "siloServerBranch": "main",
   "augerTvosRepo": "~/Projects/silo-apple",
-  "augerTizenRepo": "~/Projects/silo-tizen"
+  "augerTizenRepo": "~/Projects/silo-tizen",
+  "tvosEnvironmentId": "<optional linked macOS T3 environment id>",
+  "tvosProject": "<destination T3 project id or absolute path>",
+  "tvosServerRepo": "/path/on/target/host/silo-server"
 }
 ```
+
+When orchestrated from a Linux host, set `tvosEnvironmentId` plus `tvosProject` (a destination T3 project ID or absolute path — never a tilde path) and `tvosServerRepo` (destination-host absolute path, and matching `tizen*` overrides when needed) so the daily drift check runs locally with zero LLM tokens and dispatches Xcode builds to a linked Mac.
 
 ### `ready-for-agent-worker.ts`
 
@@ -153,6 +159,47 @@ To run one issue by hand, start `ready-for-agent-worker` with `{"repo": "owner/n
 `requiredCiChecks` lists GitHub Actions job names as they appear on a pull request's checks.
 Leave out jobs that do not run on worker branches, such as push-only workflows filtered to branch names without `/`.
 
+### `morning-pr-ci-sweep.ts`
+
+Deterministic daily pull request and CI sweep (`morning-pr-ci-sweep-daily` at `07:30`, `morning-pr-ci-sweep` manual) replacing scheduled LLM prompt sweeps:
+
+1. Paginates GitHub GraphQL search, nested `reviewThreads`, and `statusCheckRollup` contexts across every configured owner (`owners`), surfacing explicit coverage warnings if any search or nested list truncates.
+2. Pins security-check failures (`Secret scan`, `CodeQL`, `gitleaks`) at P0, verifies GitHub Actions billing halts individually per job (confirming both `runner_id == null/0` with zero executed steps and the scheduler's billing diagnostic so real CI failures are never hidden), separates trusted authors from untrusted third-party PRs, and filters configured advisory/ignored checks.
+3. Compares the canonical fingerprint against `T3.store` (inside durable steps) and skips with zero LLM tokens when nothing actionable changed; only escalates to `escalationModel` in `approval-required` / `plan` mode (configure `escalationProject` to a dedicated scratch/read-only project) when the user explicitly selects `investigate-top-failure`.
+
+Example `~/.t3/workflows/.config/morning-pr-ci-sweep.json`:
+
+```json
+{
+  "owners": ["example-owner", "example-org"],
+  "ignoredCheckNames": ["Advisory Review Bot"],
+  "ignoredRepoChecks": { "example-org/private-repo": ["hacs"] },
+  "maxItemsPerGroup": 5
+}
+```
+
+### `fleet-drift-issue-sweep.ts`
+
+Deterministic daily fleet health and untriaged issue sweep (`fleet-drift-issue-sweep-daily` at `08:00`, `fleet-drift-issue-sweep` manual):
+
+1. Scans open issues updated within `lookbackDays` across configured `owners` via paginated GraphQL, reporting untriaged issues and `ready-for-agent` counts per repository.
+2. Probes each configured fleet host locally (`sshAlias: null`) or over `ssh -o BatchMode=yes`: free disk space, sudden disk drops against the previous `T3.store` baseline, `statev2.sqlite` size, dirty or off-`main` `~/Metisary/Enviroment/config`, `agent-sweep` blocked leftovers, `fleet-sync` scheduler status, and T3 Code service/CLI version parity.
+3. Skips with zero LLM tokens when the fleet is healthy and nothing changed since the previous snapshot.
+
+Example `~/.t3/workflows/.config/fleet-drift-issue-sweep.json`:
+
+```json
+{
+  "owners": ["example-owner", "example-org"],
+  "lookbackDays": 14,
+  "hosts": [
+    { "key": "linux-box", "label": "Linux Host", "sshAlias": null, "os": "linux", "diskFreeWarnGb": 20, "diskDropWarnGb": 20, "sqliteWarnMb": 2048 },
+    { "key": "build-mac", "label": "Build Mac", "sshAlias": "build-mac", "os": "darwin", "diskFreeWarnGb": 20, "diskDropWarnGb": 20, "sqliteWarnMb": 2048 }
+  ],
+  "maxItemsPerGroup": 5
+}
+```
+
 ## Validation
 
-Run `python3 scripts/test-t3-workflows.py` offline to test the installer, validate erasable TypeScript registration for every file in `workflows/t3/`, run the `ready-for-agent-worker` unit tests in `scripts/test-ready-for-agent-worker.mjs`, and verify no private host paths, LAN IPs, or secret names appear in committed files.
+Run `python3 scripts/test-t3-workflows.py` offline to test the installer, validate erasable TypeScript registration for every file in `workflows/t3/`, run the workflow unit tests in `scripts/test-ready-for-agent-worker.mjs` and `scripts/test-wave1-workflows.mjs`, and verify no private host paths, LAN IPs, or secret names appear in committed files.

@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# test-all: canonical offline check & test runner for DevKit.
+# Auto-discovers every test under scripts/ and hooks/ so new test files can never sit unwired.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+cd "$REPO_ROOT"
+
+REQUIRE_BUN=0
+for arg in "$@"; do
+  case "$arg" in
+    --require-bun) REQUIRE_BUN=1 ;;
+    -h|--help)
+      echo "Usage: scripts/test-all [--require-bun]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+HAS_BUN=0
+if command -v bun >/dev/null 2>&1; then
+  HAS_BUN=1
+elif [[ "$REQUIRE_BUN" -eq 1 ]]; then
+  echo "bun is required (--require-bun) but was not found on PATH" >&2
+  exit 1
+fi
+
+resolve_chrome() {
+  if [[ -n "${FLEET_CHROME:-}" && -x "${FLEET_CHROME}" ]]; then
+    printf '%s\n' "${FLEET_CHROME}"
+    return 0
+  fi
+  for cand in google-chrome chromium chromium-browser; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  if [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+    printf '%s\n' "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    return 0
+  fi
+  return 1
+}
+
+node_ts_args() {
+  command -v node >/dev/null 2>&1 || return 1
+  local mode
+  mode="$(node -e '
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    if (maj > 23 || (maj === 23 && min >= 6) || (maj === 22 && min >= 18)) console.log("native");
+    else if ((maj === 23 && min < 6) || (maj === 22 && min >= 6)) console.log("flag");
+    else process.exit(1);
+  ')" || return 1
+  if [[ "$mode" == "flag" ]]; then
+    printf '%s\n' "--experimental-strip-types"
+  fi
+  return 0
+}
+
+echo "==> Check AGENTS.MD line budget (< 200)"
+lines="$(grep -c "" AGENTS.MD)"
+if [[ "$lines" -ge 200 ]]; then
+  echo "AGENTS.MD has $lines lines; keep it under 200" >&2
+  exit 1
+fi
+
+echo "==> Check Cursor rule matches AGENTS.MD"
+scripts/cursor-rule --check
+
+echo "==> Check docs front matter"
+if [[ "$HAS_BUN" -eq 1 ]]; then
+  bun scripts/docs-list.ts --check
+elif node_flag="$(node_ts_args)"; then
+  if [[ -n "$node_flag" ]]; then
+    node "$node_flag" scripts/docs-list.ts --check
+  else
+    node scripts/docs-list.ts --check
+  fi
+else
+  echo "Need bun or Node >= 22.6 to run scripts/docs-list.ts --check" >&2
+  exit 1
+fi
+
+echo "==> Run Python & shell tests under scripts/ and hooks/"
+shopt -s nullglob
+for t in scripts/test-* hooks/test-* hooks/codex/test-*; do
+  [[ -f "$t" ]] || continue
+  [[ "$t" == "scripts/test-all" ]] && continue
+  case "$t" in
+    *.py)
+      echo "--> python3 $t"
+      python3 "$t"
+      ;;
+    *.mjs)
+      # test-ready-for-agent-worker.mjs and test-wave1-workflows.mjs are also exercised by test-t3-workflows.py
+      if [[ "$t" == "scripts/test-ready-for-agent-worker.mjs" || "$t" == "scripts/test-wave1-workflows.mjs" ]]; then
+        continue
+      fi
+      chrome_bin=""
+      if [[ "$t" == "scripts/test-fleet-probe.mjs" ]]; then
+        if ! chrome_bin="$(resolve_chrome)"; then
+          if [[ "$REQUIRE_BUN" -eq 1 ]]; then
+            echo "Chrome/Chromium binary required to run $t" >&2
+            exit 1
+          fi
+          echo "SKIP: Chrome/Chromium binary not installed; skipped $t" >&2
+          continue
+        fi
+      fi
+      if [[ "$HAS_BUN" -eq 1 ]]; then
+        echo "--> bun $t"
+        if [[ -n "$chrome_bin" ]]; then
+          FLEET_CHROME="$chrome_bin" bun "$t"
+        else
+          bun "$t"
+        fi
+      elif grep -q 'from ["'"'"']bun:' "$t" 2>/dev/null; then
+        echo "SKIP: bun not installed; skipped $t" >&2
+      elif command -v node >/dev/null 2>&1; then
+        echo "--> node $t"
+        if [[ -n "$chrome_bin" ]]; then
+          FLEET_CHROME="$chrome_bin" node "$t"
+        else
+          node "$t"
+        fi
+      else
+        echo "Need bun or node to run $t" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      if [[ -x "$t" ]]; then
+        echo "--> $t"
+        "$t"
+      fi
+      ;;
+  esac
+done
+
+echo "==> Run Bun TypeScript tests under scripts/"
+bun_tests=(scripts/*.test.ts)
+if [[ ${#bun_tests[@]} -gt 0 ]]; then
+  if [[ "$HAS_BUN" -eq 1 ]]; then
+    for t in "${bun_tests[@]}"; do
+      echo "--> bun test $t"
+      bun test "$t"
+    done
+  else
+    echo "SKIP: bun not installed; skipped ${bun_tests[*]}" >&2
+  fi
+fi
+
+echo "All DevKit offline tests passed."
