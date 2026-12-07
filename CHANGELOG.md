@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.26.2] - 2026-12-07
+
+### Fixes
+
+- **T3 Settings Sync**: Keep environmentName local to each workstation ([#161](https://github.com/Artic0din/devkit/pull/161), [`eaa88fc1`](https://github.com/Artic0din/devkit/commit/eaa88fc1))
+
 ## [0.26.1] - 2026-12-07
 
 ### Fixes
