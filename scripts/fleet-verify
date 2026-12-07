@@ -193,10 +193,13 @@ def compare(policy: dict, snapshots: dict, *, notes: list[str] | None = None) ->
             repo_spec = policy["configRepo"]
             repo = object_or_empty(s.get("configRepo"))
             head = repo.get("head")
+            expected_branch = repo_spec.get("branch", "main")
             if not isinstance(head, str) or not head.strip():
                 problems.append(f"UNVERIFIED {host} configRepo HEAD")
             else:
                 consistent(host, "configRepo HEAD", [head])
+                if repo.get("branch") != expected_branch:
+                    problems.append(f"DIFFERENT {host} configRepo branch expected {expected_branch!r}, observed {repo.get('branch')!r}")
                 if repo.get("dirty"):
                     problems.append(f"DIFFERENT {host} configRepo dirty checkout")
                 if repo_spec.get("requireOriginMain", True):
@@ -223,7 +226,14 @@ def compare(policy: dict, snapshots: dict, *, notes: list[str] | None = None) ->
             label = f"{host} {provider}"
             entry = object_or_empty(object_or_empty(t3.get("catalogs")).get(provider))
             blocked_reason = spec.get("allowUnauthenticatedHosts", {}).get(host)
-            if blocked_reason and entry.get("auth") != "authenticated":
+            is_known_unauth = (
+                bool(entry)
+                and "enabled" in t3
+                and provider in t3["enabled"]
+                and entry.get("status") in ("ready", "unauthenticated", "warning")
+                and entry.get("auth") in ("unknown", "unauthenticated")
+            )
+            if blocked_reason and is_known_unauth:
                 if notes is not None:
                     notes.append(
                         f"BLOCKED {label}: {blocked_reason} "

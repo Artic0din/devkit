@@ -57,16 +57,26 @@ function inspectHygiene() {
 
   const scanDirLinks = (relDir) => {
     const fullDir = join(home, relDir);
-    if (!existsSync(fullDir)) {
+    let rootSt;
+    try { rootSt = lstatSync(fullDir); } catch { return; }
+    if (rootSt.isSymbolicLink()) {
       checkLink(fullDir, relDir);
       return;
     }
-    checkLink(fullDir, relDir);
+    if (!rootSt.isDirectory()) return;
     let entries;
     try { entries = readdirSync(fullDir); } catch { return; }
     for (const entry of entries.sort()) {
-      if (entry === ".DS_Store") continue;
-      checkLink(join(fullDir, entry), `${relDir}/${entry}`);
+      if (entry === ".DS_Store" || entry === ".git" || entry === "node_modules" || entry === "__pycache__") continue;
+      const childFull = join(fullDir, entry);
+      const childRel = `${relDir}/${entry}`;
+      let st;
+      try { st = lstatSync(childFull); } catch { continue; }
+      if (st.isSymbolicLink()) {
+        checkLink(childFull, childRel);
+      } else if (st.isDirectory()) {
+        scanDirLinks(childRel);
+      }
     }
   };
 
@@ -130,12 +140,7 @@ function inspectConfigRepo(spec) {
   try {
     const ls = run(["git", "--no-optional-locks", "-C", repoPath, "ls-remote", remote, `refs/heads/${branch}`], 15000, repoPath);
     if (ls) originHead = ls.split(/\s+/)[0];
-  } catch { /* fall back to local remote-tracking ref */ }
-  if (!originHead) {
-    try {
-      originHead = run(["git", "--no-optional-locks", "-C", repoPath, "rev-parse", `${remote}/${branch}`], 10000, repoPath);
-    } catch { originHead = null; }
-  }
+  } catch { originHead = null; }
   return { head, branch: currentBranch, dirty: trackedStatus.length > 0, originHead };
 }
 

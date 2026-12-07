@@ -90,16 +90,30 @@ def tree_digest(root: pathlib.Path, skip_rel=()):
     skip = set(skip_rel)
     h = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
-        filenames = sorted(f for f in filenames if f != ".DS_Store")
         base = pathlib.Path(dirpath)
+        raw_dirs = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        real_dirs = []
+        symlink_dirs = []
+        for d in raw_dirs:
+            p = base / d
+            if p.is_symlink():
+                symlink_dirs.append((d, p))
+            else:
+                real_dirs.append(d)
+        dirnames[:] = real_dirs
+        filenames = sorted(f for f in filenames if f != ".DS_Store")
         rel_dir = str(base.relative_to(root))
         if rel_dir in skip:
             continue
         kept_files = [fn for fn in filenames if str((base / fn).relative_to(root)) not in skip]
-        if rel_dir != "." and not kept_files and not dirnames:
+        skipped_any = len(kept_files) != len(filenames)
+        if rel_dir != "." and skipped_any and not kept_files and not real_dirs and not symlink_dirs:
             continue
         h.update(f"D:{rel_dir}\n".encode())
+        for _, sp in symlink_dirs:
+            rel = str(sp.relative_to(root))
+            if rel not in skip:
+                h.update(f"L:{rel}->{os.readlink(sp)}\n".encode())
         for fn in kept_files:
             p = base / fn
             rel = str(p.relative_to(root))
@@ -212,16 +226,30 @@ def tree_digest(root: Path, skip_rel: tuple[str, ...] = ()) -> str | None:
     skip = set(skip_rel)
     h = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
-        filenames = sorted(f for f in filenames if f != ".DS_Store")
         base = Path(dirpath)
+        raw_dirs = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        real_dirs: list[str] = []
+        symlink_dirs: list[tuple[str, Path]] = []
+        for d in raw_dirs:
+            p = base / d
+            if p.is_symlink():
+                symlink_dirs.append((d, p))
+            else:
+                real_dirs.append(d)
+        dirnames[:] = real_dirs
+        filenames = sorted(f for f in filenames if f != ".DS_Store")
         rel_dir = str(base.relative_to(root))
         if rel_dir in skip:
             continue
         kept_files = [fn for fn in filenames if str((base / fn).relative_to(root)) not in skip]
-        if rel_dir != "." and not kept_files and not dirnames:
+        skipped_any = len(kept_files) != len(filenames)
+        if rel_dir != "." and skipped_any and not kept_files and not real_dirs and not symlink_dirs:
             continue
         h.update(f"D:{rel_dir}\n".encode())
+        for _, sp in symlink_dirs:
+            rel = str(sp.relative_to(root))
+            if rel not in skip:
+                h.update(f"L:{rel}->{os.readlink(sp)}\n".encode())
         for fn in kept_files:
             p = base / fn
             rel = str(p.relative_to(root))
@@ -1018,6 +1046,8 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
             registrations.append(cand)
 
     verifiable_payloads: list[str] = []
+    expected_symlinks: dict[str, str] = {}
+    expected_dirs: set[str] = set()
     added: set[str] = set()
 
     def add_parents(tf: tarfile.TarFile, rel: Path) -> None:
@@ -1048,12 +1078,23 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
                     filenames.sort()
                     cur_dir = Path(dirpath)
                     k_dir = str(cur_dir.relative_to(ctx.home))
+                    expected_dirs.add(k_dir)
                     if k_dir not in added:
                         tf.add(cur_dir, arcname=k_dir, recursive=False)
                         added.add(k_dir)
+                    for dn in list(dirnames):
+                        dp = cur_dir / dn
+                        if dp.is_symlink():
+                            k_sd = str(dp.relative_to(ctx.home))
+                            expected_symlinks[k_sd] = os.readlink(dp)
+                            if k_sd not in added:
+                                tf.add(dp, arcname=k_sd, recursive=False)
+                                added.add(k_sd)
                     for fn in filenames:
                         fp = cur_dir / fn
                         k_f = str(fp.relative_to(ctx.home))
+                        if fp.is_symlink():
+                            expected_symlinks[k_f] = os.readlink(fp)
                         if k_f not in added:
                             tf.add(fp, arcname=k_f, recursive=False)
                             added.add(k_f)
@@ -1070,7 +1111,10 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
                         if fp.is_file() and not fp.is_symlink():
                             verifiable_payloads.append(str(fp.relative_to(ctx.home)))
 
-    if verifiable_payloads and registrations:
+    if not registrations:
+        raise RuntimeError("preflight backup check failed: no registration file available")
+
+    if verifiable_payloads:
         cmd = [
             sys.executable,
             str(ctx.cleanup_check),
@@ -1085,6 +1129,21 @@ def run_preflight_backup(ctx: HostContext, actions: list[SyncAction]) -> Path | 
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"preflight backup check failed: {(res.stderr or res.stdout).strip()}")
+
+    # Fail-closed verification of archived directory structure and symlink entries
+    # (including empty directories, symlink-only trees, and directory symlinks).
+    with tarfile.open(archive, "r:gz") as tf:
+        members = {str(Path(m.name)): m for m in tf.getmembers()}
+        for reg in registrations:
+            if reg not in members or not members[reg].isfile():
+                raise RuntimeError(f"preflight backup missing registration: {reg}")
+        for d_rel in sorted(expected_dirs):
+            if d_rel not in members or not members[d_rel].isdir():
+                raise RuntimeError(f"preflight backup missing directory: {d_rel}")
+        for s_rel, s_target in sorted(expected_symlinks.items()):
+            m = members.get(s_rel)
+            if m is None or not m.issym() or m.linkname != s_target:
+                raise RuntimeError(f"preflight backup missing or mismatched symlink: {s_rel}")
     return archive
 
 

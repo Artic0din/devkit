@@ -270,10 +270,19 @@ class FourHostCrossOsFleetVerifier(unittest.TestCase):
     def test_config_repo_mismatch_and_dirty_checkout_fail(self) -> None:
         self.data["rex"]["configRepo"]["head"] = "old0000"
         self.data["ace"]["configRepo"]["dirty"] = True
+        self.data["docker-box"]["configRepo"]["branch"] = "feat/other"
         res = self.run_cli()
         self.assertEqual(res.returncode, 1)
         self.assertIn("configRepo HEAD", res.stdout)
         self.assertIn("ace configRepo dirty checkout", res.stdout)
+        self.assertIn("docker-box configRepo branch expected 'main', observed 'feat/other'", res.stdout)
+
+    def test_failed_provider_refresh_not_masked_as_blocked_login(self) -> None:
+        self.data["docker-box"]["t3"]["catalogs"]["acpRegistry_devin"] = None
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 1)
+        self.assertNotIn("BLOCKED docker-box acpRegistry_devin", res.stdout)
+        self.assertIn("UNVERIFIED docker-box acpRegistry_devin T3 ready and authenticated", res.stdout)
 
 
 if __name__ == "__main__":

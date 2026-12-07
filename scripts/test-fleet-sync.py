@@ -526,6 +526,29 @@ class FleetSyncSyntheticTests(unittest.TestCase):
             self.assertIn(".agents/skills/babysit-pr/SKILL.md", names)
             self.assertIn(".agents/skills/chief-of-staff/SKILL.md", names)
 
+    def test_directory_symlink_and_empty_dir_backup_and_digest_drift(self) -> None:
+        h_io = self.hosts["docker-box"][0]
+        # Retired skill containing a directory symlink and an empty dir (no regular files)
+        ret_dir = h_io / ".agents/skills/chief-of-staff"
+        (ret_dir / "empty-sub").mkdir(parents=True)
+        os.symlink("empty-sub", ret_dir / "dir-link")
+        # Existing synced skill with an extra empty directory to test digest drift detection
+        _make_skill(h_io / ".agents/skills", "babysit-pr", "source content for babysit-pr")
+        (h_io / ".agents/skills/babysit-pr/extra-empty").mkdir()
+
+        res = self._run_sync("docker-box", "--apply")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(ret_dir.exists())
+        self.assertFalse((h_io / ".agents/skills/babysit-pr/extra-empty").exists())
+        archives = list((h_io / "Metisary/Enviroment/backups").glob("fleet-sync-*.tar.gz"))
+        self.assertTrue(archives)
+        with tarfile.open(archives[0], "r:gz") as tf:
+            members = {str(Path(m.name)): m for m in tf.getmembers()}
+            self.assertIn(".agents/skills/chief-of-staff/empty-sub", members)
+            self.assertIn(".agents/skills/chief-of-staff/dir-link", members)
+            self.assertTrue(members[".agents/skills/chief-of-staff/dir-link"].issym())
+            self.assertEqual(members[".agents/skills/chief-of-staff/dir-link"].linkname, "empty-sub")
+
     def test_ssh_tar_strips_appledouble_and_second_apply_is_idempotent(self) -> None:
         # Stub ssh so fleet-sync runs the real SSH digest + tar streaming path against self.source_root
         # Inject an AppleDouble ._SKILL.md member into the tar stream to verify stripping & idempotency.
