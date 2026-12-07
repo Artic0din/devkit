@@ -283,6 +283,53 @@ class ConvergenceTest(FleetTestCase):
             self.assertEqual(self.fleet.get(host, "settings.json"),
                              {"chatWidth": 900, "theme": "dark", "maxOnly": 1, "rexOnly": 2})
 
+    def test_environment_name_stays_local_to_each_mac(self):
+        names = {"max": "Max", "rex": "Rex", "ace": "Ace"}
+        for host, env_name in names.items():
+            self.fleet.put(host, "settings.json", {"environmentName": env_name, "chatWidth": 900 if host == "max" else 1000}, T0)
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("environmentName", out)
+        for host, env_name in names.items():
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"environmentName": env_name, "chatWidth": 900})
+            self.assertNotIn("environmentName", self.fleet.state(host).get("settings.json", {}))
+
+        self.fleet.edit("rex", "settings.json", T0 + 100, environmentName="Europa")
+        rc, out = self.fleet.sync(local="rex")
+        self.assertEqual((rc, changes(out)), (0, []))
+        self.assertEqual(self.fleet.get("max", "settings.json")["environmentName"], "Max")
+        self.assertEqual(self.fleet.get("rex", "settings.json")["environmentName"], "Europa")
+        self.assertEqual(self.fleet.get("ace", "settings.json")["environmentName"], "Ace")
+
+        self.fleet.edit("max", "settings.json", T0 + 200, chatWidth=1200)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("max", "settings.json"), {"environmentName": "Max", "chatWidth": 1200})
+        self.assertEqual(self.fleet.get("rex", "settings.json"), {"environmentName": "Europa", "chatWidth": 1200})
+        self.assertEqual(self.fleet.get("ace", "settings.json"), {"environmentName": "Ace", "chatWidth": 1200})
+
+    def test_legacy_environment_name_in_sync_state_is_ignored_and_does_not_block_writes(self):
+        self.seed_in_sync({"chatWidth": 900})
+        names = {"max": "Max", "rex": "Rex", "ace": "Ace"}
+        legacy_entry = {"hash": sync.digest("Europa"), "v": 1, "at": float(T0)}
+        for host, env_name in names.items():
+            self.fleet.edit(host, "settings.json", T0 + 50, environmentName=env_name)
+            state_path = self.fleet.path(host, "fleet-sync-state.json")
+            state = json.loads(state_path.read_text())
+            state["settings.json"]["environmentName"] = legacy_entry
+            state_path.write_text(json.dumps(state))
+        rc, out = self.fleet.sync()
+        self.assertEqual((rc, changes(out)), (0, []))
+        for host, env_name in names.items():
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 900, "environmentName": env_name})
+
+        self.fleet.edit("max", "settings.json", T0 + 200, chatWidth=1200)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("skipped:", out)
+        for host, env_name in names.items():
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200, "environmentName": env_name})
+
     def test_a_reset_mac_takes_the_fleet_values_and_cannot_overwrite_or_delete_them(self):
         self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
         shutil.rmtree(self.fleet.home("max") / ".t3")

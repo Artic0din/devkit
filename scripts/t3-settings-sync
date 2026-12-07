@@ -7,7 +7,8 @@
   t3-settings-sync status                 show whether it is loaded and the last run
 
 Any Mac can change a setting and the newest change wins, per key. Keys are the top-level
-keys of settings.json and client-settings.json, plus keybindings.json and
+keys of settings.json (except environmentName, which stays local to each Mac) and
+client-settings.json, plus keybindings.json and
 ~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
 settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
 ~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
@@ -75,6 +76,10 @@ WHOLE_FILES = frozenset({"keybindings.json", "models.md"})
 DESKTOP_FILES = frozenset({"client-settings.json"})
 WHOLE = "(whole file)"
 PROJECT_GROUPS = frozenset({"projectScriptOverrides", "projectSettingsOverrides"})
+# Keys tied to one workstation's identity that must stay local to each Mac.
+HOST_ONLY_KEYS: dict[str, frozenset[str]] = {
+    "settings.json": frozenset({"environmentName"}),
+}
 MISSING = object()  # a key or file that does not exist, distinct from a JSON null
 
 # Runs on each Mac (python3 -I - over ssh, or locally) with /usr/bin/python3 3.9, so no newer syntax.
@@ -443,7 +448,10 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         if file in WHOLE_FILES:
             flat[(file, WHOLE)] = doc
             continue
+        excluded = HOST_ONLY_KEYS.get(file, frozenset())
         for key, value in doc.items():
+            if key in excluded:
+                continue
             if file != "settings.json" or key not in PROJECT_GROUPS:
                 flat[(file, key)] = value
                 continue
@@ -510,7 +518,12 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
     universe = set()
     for host in hosts:
         universe |= host.flat.keys()
-        universe |= {(file, key) for file, entries in host.state.items() for key in entries}
+        universe |= {
+            (file, key)
+            for file, entries in host.state.items()
+            for key in entries
+            if key not in HOST_ONLY_KEYS.get(file, frozenset())
+        }
     changes: dict[str, dict[str, dict[str, tuple[object, str]]]] = {h.name: {} for h in hosts}
     states: dict[str, dict[str, dict[str, dict]]] = {
         h.name: {file: {} for file in FILES if h.joining(file) and file not in waiting} for h in hosts
