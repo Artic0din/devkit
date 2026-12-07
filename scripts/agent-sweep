@@ -7,7 +7,6 @@ fails closed and keeps the target.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 from datetime import datetime
 import importlib.machinery
 import importlib.util
@@ -21,7 +20,7 @@ from stat import S_ISREG
 import subprocess
 import sys
 import time
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 DEFAULT_ROOTS = [
     "~/Metisary/Enviroment/worktrees", "~/Metisary/Projects", "~/Development",
@@ -113,8 +112,7 @@ def iso_epoch(value: object) -> Optional[float]:
         return None
 
 
-@dataclass(frozen=True)
-class T3State:
+class T3State(NamedTuple):
     stamps: Dict[str, float]
     holds: Dict[str, float]
     projects: FrozenSet[str]
@@ -135,16 +133,14 @@ class T3State:
         )
 
 
-@dataclass(frozen=True)
-class CheckoutState:
+class CheckoutState(NamedTuple):
     dirty: bool
     blocker: str
     dirty_paths: Tuple[str, ...]
     raw_status: str
 
 
-@dataclass(frozen=True)
-class CheckoutSnapshot:
+class CheckoutSnapshot(NamedTuple):
     kind: str  # "worktree" or "clone"
     path: str
     inside: bool
@@ -170,8 +166,7 @@ class CheckoutSnapshot:
     tips: Tuple[Tuple[str, str], ...] = ()
 
 
-@dataclass(frozen=True)
-class CheckoutDecision:
+class CheckoutDecision(NamedTuple):
     action: str  # "keep", "remove", "prune"
     reason: str
     idle: bool
@@ -230,42 +225,61 @@ def build_t3_state(
     held_threads: Set[str] = set()
     children: Dict[str, List[str]] = {}
 
-    def add_hold(p: object) -> None:
-        if isinstance(p, str) and p.strip():
+    def add_hold(p: object) -> bool:
+        if p is None or p == "":
+            return True
+        if not isinstance(p, str):
+            return False
+        if p.strip():
             for k in norm(p.strip()):
                 holds[k] = float("inf")
+        return True
 
     for rows, terminal in ((raw.get("runs", ()), TERMINAL_RUNS), (raw.get("runtime_requests", ()), TERMINAL_REQS)):
         for tid, st in rows:
-            if isinstance(tid, str) and tid and str(st or "").lower() not in terminal:
+            if tid is not None and not isinstance(tid, str):
+                return None
+            if tid and str(st or "").lower() not in terminal:
                 held_threads.add(tid)
     for ptid, ctid, dstate in raw.get("subagents", ()):
-        if isinstance(ctid, str) and ctid and str(dstate or "").lower() == "pending":
+        if (ptid is not None and not isinstance(ptid, str)) or (ctid is not None and not isinstance(ctid, str)):
+            return None
+        if ctid and str(dstate or "").lower() == "pending":
             held_threads.add(ctid)
-        if isinstance(ptid, str) and ptid and isinstance(ctid, str) and ctid:
+        if ptid and ctid:
             children.setdefault(ptid, []).append(ctid)
 
     # Normalize v1 + v2 rows into one unified list before propagating transitive thread holds.
     threads = []
     has_v1_vis = bool(raw.get("has_v1_visited"))
     for wt_p, upd, usr, snz_at, snz_until, visited, tid, ptid in raw.get("v1_threads", ()):
-        pids = [ptid] if isinstance(ptid, str) and ptid else []
-        threads.append((tid if isinstance(tid, str) and tid else None, pids, [wt_p],
-                        (upd, usr, snz_at, snz_until), snz_until, visited, has_v1_vis, False))
+        if (tid is not None and not isinstance(tid, str)) or (ptid is not None and not isinstance(ptid, str)):
+            return None
+        pids = [ptid] if ptid else []
+        threads.append((tid or None, pids, [wt_p], (upd, usr, snz_at, snz_until), snz_until, visited, has_v1_vis, False))
     for row_tid, upd, raw_json in raw.get("v2_threads", ()):
         pl = _load_typed_json(raw_json, dict)
         if pl is None:
             return None
-        tid = row_tid if isinstance(row_tid, str) and row_tid else pl.get("id")
+        if row_tid is not None and not isinstance(row_tid, str):
+            return None
+        pl_id = pl.get("id")
+        if pl_id is not None and not isinstance(pl_id, str):
+            return None
+        tid = row_tid or pl_id or None
         lin = pl.get("lineage")
-        pids = [p for p in (pl.get("parentThreadId"), lin.get("parentThreadId") if isinstance(lin, dict) else None) if isinstance(p, str) and p]
+        if lin is not None and not isinstance(lin, dict):
+            return None
+        raw_pids = (pl.get("parentThreadId"), lin.get("parentThreadId") if lin else None)
+        if any(p is not None and not isinstance(p, str) for p in raw_pids):
+            return None
+        pids = [p for p in raw_pids if p]
         tfs = pl.get("taskFolders")
         if tfs is not None and not isinstance(tfs, list):
             return None
         paths: List[object] = [pl.get("worktreePath")] + ([tf.get("path") for tf in tfs if isinstance(tf, dict) and tf.get("path")] if tfs else [])
         ts = (upd, pl.get("updatedAt"), pl.get("latestUserMessageAt"), pl.get("snoozedAt"), pl.get("snoozedUntil"), pl.get("lastSnoozeWakeAt"))
-        threads.append((tid if isinstance(tid, str) and tid else None, pids, paths, ts,
-                        pl.get("snoozedUntil"), pl.get("lastVisitedAt"), True, bool(pl.get("pendingRuntimeRequest"))))
+        threads.append((tid, pids, paths, ts, pl.get("snoozedUntil"), pl.get("lastVisitedAt"), True, bool(pl.get("pendingRuntimeRequest"))))
 
     for tid, pids, *_ in threads:
         if tid:
@@ -298,15 +312,19 @@ def build_t3_state(
                 add_hold(p_item)
 
     for wf_path, wf_status, wf_json in raw.get("workflows", ()):
-        if wf_json is not None:
+        if wf_path is None:
             wf = _load_typed_json(wf_json, dict)
             if wf is None:
                 return None
             if str(wf_status or wf.get("status") or "").lower() not in TERMINAL_WFS:
                 for pk in ("worktreePath", "workspaceRoot", "cwd"):
-                    add_hold(wf.get(pk))
+                    if not add_hold(wf.get(pk)):
+                        return None
+        elif not isinstance(wf_path, str):
+            return None
         elif str(wf_status or "").lower() not in TERMINAL_WFS:
-            add_hold(wf_path)
+            if not add_hold(wf_path):
+                return None
 
     for proot in raw.get("projects", ()):
         if isinstance(proot, str) and proot.strip():
@@ -501,7 +519,7 @@ def ignored_inside(wt: Path, entry: str) -> str:
     return next((why for why in (walk_blocker(wt, e) for e in out.stdout.split("\0") if e) if why), "")
 
 
-def worktree_state(wt: Path) -> Optional[CheckoutState]:
+def _inspect_checkout(wt: Path) -> Optional[CheckoutState]:
     out = _safe_run(["git", "-C", str(wt), "status", "--porcelain", "-z", "--ignored"])
     if not out or out.returncode != 0:
         return None
@@ -527,6 +545,12 @@ def worktree_state(wt: Path) -> Optional[CheckoutState]:
     return CheckoutState(dirty, blocker, tuple(dirty_paths), "\0".join(raw_tokens))
 
 
+def worktree_state(wt: Path) -> Optional[Tuple[bool, str]]:
+    """Public 2-tuple contract used by hooks/claude-worktree.py and scripts/pr-closeout-check."""
+    st = _inspect_checkout(wt)
+    return None if st is None else (st.dirty, st.blocker)
+
+
 def newest_mtime(path: Path) -> float:
     newest = path.lstat().st_mtime
     if path.is_dir() and not path.is_symlink():
@@ -550,19 +574,28 @@ def last_activity(wt: Path, state: Optional[CheckoutState]) -> Optional[float]:
             return None
     if state and state.dirty:
         for rel in state.dirty_paths:
-            target = wt / rel.rstrip("/")
-            try:
-                stamps.append(newest_mtime(target))
-            except FileNotFoundError:
-                cur = target.parent
-                while not cur.exists() and cur != wt and wt in cur.parents:
-                    cur = cur.parent
+            if rel.endswith("/"):
+                ls = _safe_run(["git", "-C", str(wt), "ls-files", "-z", "--others", "--exclude-standard", "--", f":(literal){rel}"])
+                if ls is None or ls.returncode != 0:
+                    return None
+                sub_paths = [wt / p for p in ls.stdout.split("\0") if p]
+                if not sub_paths:
+                    sub_paths = [wt / rel.rstrip("/")]
+            else:
+                sub_paths = [wt / rel]
+            for target in sub_paths:
                 try:
-                    stamps.append(cur.lstat().st_mtime)
+                    stamps.append(newest_mtime(target))
+                except FileNotFoundError:
+                    cur = target.parent
+                    while not cur.exists() and cur != wt and wt in cur.parents:
+                        cur = cur.parent
+                    try:
+                        stamps.append(cur.lstat().st_mtime)
+                    except OSError:
+                        return None
                 except OSError:
                     return None
-            except OSError:
-                return None
     return max(stamps)
 
 
@@ -589,11 +622,20 @@ def merged_pr_heads(repo: Path) -> Tuple[Optional[Dict[str, Set[str]]], bool]:
 
 
 def tags_on_remote(path: Path) -> bool:
-    local = set(git(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags").splitlines())
+    listed = _safe_run(["git", "-C", str(path), "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags"])
+    if listed is None or listed.returncode != 0:
+        return False
+    local = set(listed.stdout.splitlines())
     if not local:
         return True
     out = _safe_run(["git", "-C", str(path), "ls-remote", "--tags", "origin"], timeout=FETCH_TIMEOUT_S)
     return bool(out and out.returncode == 0 and local <= {" ".join(l.split("\t")) for l in out.stdout.splitlines()})
+
+
+def default_ref(repo: Path) -> Optional[str]:
+    return (git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            or next((n for n in ("refs/remotes/origin/main", "refs/remotes/origin/master")
+                     if git_ok(repo, "rev-parse", "--verify", "--quiet", n)), None))
 
 
 class Repo:
@@ -602,9 +644,7 @@ class Repo:
         self.fetch_failed = bool(fetch and not (
             (d := _safe_run(["git", "-C", str(path), "fetch", "--prune", "--quiet", "origin"], timeout=FETCH_TIMEOUT_S)) and d.returncode == 0
         ))
-        self.base = (git(path, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-                     or next((n for n in ("refs/remotes/origin/main", "refs/remotes/origin/master")
-                              if git_ok(path, "rev-parse", "--verify", "--quiet", n)), None))
+        self.base = default_ref(path)
         self.pr_heads: Optional[Dict[str, Set[str]]] = None
         self.pr_lookup_failed = False
 
@@ -707,7 +747,7 @@ def snapshot_checkout(
         if prunable and inside and not locked:
             return CheckoutSnapshot(kind, str(path), inside, locked, True, 0, busy, True, False, "", "", "", "", False, False, 0.0, t3 is not None, False, t3_held, t3_stamp)
         sha, branch = t.get("HEAD", ""), t.get("branch", "").removeprefix("refs/heads/")
-        state = worktree_state(path)
+        state = _inspect_checkout(path)
         finished = bool(state) and not state.dirty and not locked and inside and busy is False and branch != base_name and repo.finished(sha, branch)
         lost: List[str] = ["uncommitted changes"] if (state and state.dirty) else []
         if inside and not locked and busy is False and state is not None and branch != base_name and not state.blocker and t3 is not None and not t3_held:
@@ -721,21 +761,22 @@ def snapshot_checkout(
             state.blocker if state else "", state.raw_status if state else "", branch, sha, branch == base_name,
             finished, last_activity(path, state) if state is not None else None, t3 is not None, False, t3_held, t3_stamp, tuple(lost),
         )
-    trees, state = worktrees(path), worktree_state(path)
+    trees, state = worktrees(path), _inspect_checkout(path)
     stashes = len(git(path, "stash", "list").splitlines())
     branch, sha = git(path, "branch", "--show-current"), git(path, "rev-parse", "HEAD")
     tips = tuple(tuple(l.split()) for l in git(path, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").splitlines())
     unmerged = [name for name, tip in tips if not repo.merged(tip)]
     finished = bool(state) and not state.dirty and not stashes and not unmerged and repo.finished(sha, branch) and tags_on_remote(path)
-    final_st = _safe_run(["git", "-C", str(path), "status", "--porcelain", "-z"])
-    ok = state is not None and final_st is not None and final_st.returncode == 0
     unpushed = int(git(path, "rev-list", "--count", "--branches", "--not", "--remotes") or 0)
+    activity = last_activity(path, state) if state is not None else None
+    final_st = _safe_run(["git", "-C", str(path), "status", "--porcelain", "-z"])
+    ok = bool(trees) and state is not None and final_st is not None and final_st.returncode == 0
     lost = ((["uncommitted changes"] if (state and state.dirty) else []) + ([f"{stashes} stash(es)"] if stashes else [])
             + ([f"{unpushed} unpushed commit(s)"] if unpushed else (["unmerged commits"] if unmerged else [])))
     return CheckoutSnapshot(
         kind, str(path), inside, False, False, max(len(trees) - 1, hosted), busy, ok, bool(state and state.dirty),
         state.blocker if state else "", final_st.stdout if final_st else "", branch, sha, False, finished,
-        last_activity(path, state) if ok else None, t3 is not None,
+        activity if ok else None, t3 is not None,
         t3.has_project(targets, root_vars) if t3 is not None else False, t3_held, t3_stamp, tuple(lost), stashes, tips,
     )
 

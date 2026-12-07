@@ -983,13 +983,45 @@ class AgentSweepTest(unittest.TestCase):
             self.assertIn("active in the last 10 days", self.line(report, f"{wt}\t"))
             self.assertTrue(wt.exists(), wt)
 
-        # Malformed v1 last_visited_at must fail closed.
+        # Malformed v1 last_visited_at must fail closed and keep the worktree.
         con = sqlite3.connect(str(db))
         con.execute("UPDATE projection_threads SET last_visited_at = 'not-a-date' WHERE thread_id = 'v1-leaf'")
         con.commit()
         con.close()
         report, _ = self.run_sweep(apply=True, days=10)
         self.assertIn("T3 thread activity could not be checked", self.line(report, "t3\twarning"))
+        self.assertIn("T3 thread activity could not be checked", self.line(report, f"{v1_child}\t"))
+        self.assertTrue(v1_child.exists())
+
+    def test_untracked_dir_ignored_cache_does_not_reset_idle_and_tag_scan_timeout_fails_closed(self) -> None:
+        wt = self.worktree("old-untracked-fresh-nm")
+        self.age(wt, days=15)
+        draft = wt / "draft"
+        (draft / "node_modules" / "pkg").mkdir(parents=True)
+        (draft / "note.txt").write_text("old note")
+        (draft / "node_modules" / "pkg" / "index.js").write_text("fresh dep")
+        old = time.time() - 15 * 86400
+        os.utime(draft / "note.txt", (old, old))
+        os.utime(draft, (old, old))
+        report, _ = self.run_sweep(apply=True, days=10)
+        self.assertIn("\tremove\t", self.line(report, f"{wt}\t"))
+        self.assertFalse(wt.exists())
+
+        # Local tag enumeration timeout must fail closed (tags_on_remote -> False).
+        landed = self.landed_clone()
+        real_run = sweep_mod.run
+
+        def timeout_tags(args, *rest, **kw):
+            if "refs/tags" in args:
+                raise subprocess.TimeoutExpired(args, kw.get("timeout", 0))
+            return real_run(args, *rest, **kw)
+
+        sweep_mod.run = timeout_tags
+        self.addCleanup(setattr, sweep_mod, "run", real_run)
+        buf = io.StringIO()
+        sweep_mod.sweep([self.wts], True, 10, False, out=buf, clone_roots=[self.wts])
+        self.assertIn("\tkeep\t", self.line(buf.getvalue(), f"{landed}\t"))
+        self.assertTrue(landed.exists())
 
     def test_untracked_glob_dirname_with_ignored_secret_is_kept(self) -> None:
         wt = self.worktree("glob-secret")
@@ -1191,8 +1223,14 @@ class AgentSweepPropertyTest(unittest.TestCase):
             {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lastVisitedAt": "bogus"}))]},
             {**base, "v1_threads": [("/wt", old_iso, None, None, None, "bogus", "t1", None)]},
             {**base, "v1_threads": [("/wt", "bogus", None, None, None, None, "t1", None)]},
+            {**base, "workflows": [(None, "running", None)]},
             {**base, "workflows": [(None, "running", "{bad")]},
             {**base, "workflows": [(None, "running", "[]")]},
+            {**base, "workflows": [(None, "running", json.dumps({"worktreePath": 123}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "parentThreadId": 123}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lineage": "bad"}))]},
+            {**base, "v2_threads": [("t1", old_iso, json.dumps({"worktreePath": "/wt", "updatedAt": old_iso, "lineage": {"parentThreadId": 123}}))]},
+            {**base, "v1_threads": [("/wt", old_iso, None, None, None, None, "t1", 123)]},
             {**base, "task_folders": [("/a", None, None, "{bad")]},
             {**base, "task_folders": [("/a", None, None, "{}")]},
         ]
