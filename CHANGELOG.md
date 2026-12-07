@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.27.1] - 2026-12-07
+
+### Fixes
+
+- **T3 Settings Sync**: Translate provider HOME paths and keep secret flags local ([#163](https://github.com/Artic0din/devkit/pull/163), [`4a6919ae`](https://github.com/Artic0din/devkit/commit/4a6919ae))
+
 ## [0.27.0] - 2026-12-07
 
 ### Features
