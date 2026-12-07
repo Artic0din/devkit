@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for scripts/t3-settings-sync: four fake hosts, each with its own HOME, no real ssh."""
+"""Offline tests for scripts/t3-settings-sync: three fake Macs, each with its own HOME, no real ssh."""
 
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -101,6 +101,7 @@ class Fleet:
         self.before_write = {}  # host -> callable run once, just before that host's next write call
         self.gates = {}  # host -> callable run before every write call to that host
         self.inject = {}  # (host, "read" | "write") -> code spliced into the host script
+        self.platforms = {}  # host -> sys.platform reported by read_host (defaults to "darwin")
         self.skews = {}  # host -> seconds its clock runs ahead, also when it orchestrates
         self.write_calls: list[str] = []
 
@@ -155,7 +156,12 @@ class Fleet:
             src = src.replace("\nprint(json.dumps(", f"\n{self.inject[host, kind]}\nprint(json.dumps(", 1)
         home = self.home(host)
         home.mkdir(parents=True, exist_ok=True)
-        env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": os.environ.get("PATH", "")}
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "PATH": os.environ.get("PATH", ""),
+            "T3_SETTINGS_SYNC_PLATFORM": self.platforms.get(host, "darwin"),
+        }
         return subprocess.run([sys.executable, "-I", "-"], input=src, env=env, capture_output=True, text=True)
 
     def sync(self, local: str = "rex", apply: bool = True, peers=None) -> tuple[int, str]:
@@ -176,11 +182,16 @@ def changes(out: str) -> list[str]:
 
 
 class FleetTestCase(unittest.TestCase):
+    FLEET_HOSTS = ("max", "rex", "ace")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.fleet = Fleet(Path(self._tmp.name))
+        self._fleet_patch = patch.object(sync, "FLEET", self.FLEET_HOSTS)
+        self._fleet_patch.start()
 
     def tearDown(self):
+        self._fleet_patch.stop()
         self._tmp.cleanup()
 
     def restart(self):
@@ -226,7 +237,6 @@ class ConvergenceTest(FleetTestCase):
         self.fleet.edit("ace", "settings.json", T0 + 300, chatWidth=1100)
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(changes(out), [
-            "docker-box\tsettings.json\tchatWidth\tfrom ace",
             "max\tsettings.json\tchatWidth\tfrom ace",
             "rex\tsettings.json\tchatWidth\tfrom ace",
         ])
@@ -251,7 +261,6 @@ class ConvergenceTest(FleetTestCase):
         rc, out = self.fleet.sync()
         self.assertEqual(changes(out), [
             "ace\tsettings.json\tthreadTitleInstructions\tfrom max",
-            "docker-box\tsettings.json\tthreadTitleInstructions\tfrom max",
             "rex\tsettings.json\tthreadTitleInstructions\tfrom max",
         ])
         for host in sync.FLEET:
@@ -270,7 +279,6 @@ class ConvergenceTest(FleetTestCase):
         self.fleet.put("max", "settings.json", {"chatWidth": 900, "theme": "dark", "maxOnly": 1}, T0 + 10)
         self.fleet.put("rex", "settings.json", {"chatWidth": 1000, "theme": "dark", "rexOnly": 2}, T0 + 30)
         self.fleet.put("ace", "settings.json", {"chatWidth": 1100, "theme": "light"}, T0 + 20)
-        self.fleet.put("docker-box", "settings.json", {"chatWidth": 800, "theme": "light"}, T0 + 40)
         rc, out = self.fleet.sync(local="ace")
         self.assertEqual(rc, 0)
         self.assertEqual(changes(out), [
@@ -278,10 +286,6 @@ class ConvergenceTest(FleetTestCase):
             "ace\tsettings.json\tmaxOnly\tfrom max",
             "ace\tsettings.json\trexOnly\tfrom rex",
             "ace\tsettings.json\ttheme\tfrom max",
-            "docker-box\tsettings.json\tchatWidth\tfrom max",
-            "docker-box\tsettings.json\tmaxOnly\tfrom max",
-            "docker-box\tsettings.json\trexOnly\tfrom rex",
-            "docker-box\tsettings.json\ttheme\tfrom max",
             "max\tsettings.json\trexOnly\tfrom rex",
             "rex\tsettings.json\tchatWidth\tfrom max",
             "rex\tsettings.json\tmaxOnly\tfrom max",
@@ -291,7 +295,7 @@ class ConvergenceTest(FleetTestCase):
                              {"chatWidth": 900, "theme": "dark", "maxOnly": 1, "rexOnly": 2})
 
     def test_environment_name_stays_local_to_each_mac(self):
-        names = {"max": "Max", "rex": "Rex", "ace": "Ace", "docker-box": "Io"}
+        names = {"max": "Max", "rex": "Rex", "ace": "Ace"}
         for host, env_name in names.items():
             self.fleet.put(host, "settings.json", {"environmentName": env_name, "chatWidth": 900 if host == "max" else 1000}, T0)
         rc, out = self.fleet.sync()
@@ -307,7 +311,6 @@ class ConvergenceTest(FleetTestCase):
         self.assertEqual(self.fleet.get("max", "settings.json")["environmentName"], "Max")
         self.assertEqual(self.fleet.get("rex", "settings.json")["environmentName"], "Europa")
         self.assertEqual(self.fleet.get("ace", "settings.json")["environmentName"], "Ace")
-        self.assertEqual(self.fleet.get("docker-box", "settings.json")["environmentName"], "Io")
 
         self.fleet.edit("max", "settings.json", T0 + 200, chatWidth=1200)
         rc, out = self.fleet.sync(local="max")
@@ -315,23 +318,6 @@ class ConvergenceTest(FleetTestCase):
         self.assertEqual(self.fleet.get("max", "settings.json"), {"environmentName": "Max", "chatWidth": 1200})
         self.assertEqual(self.fleet.get("rex", "settings.json"), {"environmentName": "Europa", "chatWidth": 1200})
         self.assertEqual(self.fleet.get("ace", "settings.json"), {"environmentName": "Ace", "chatWidth": 1200})
-        self.assertEqual(self.fleet.get("docker-box", "settings.json"), {"environmentName": "Io", "chatWidth": 1200})
-
-    def test_host_only_icon_and_directory_keys_stay_local(self):
-        local_vals = {
-            "max": {"environmentIcon": None, "worktreesDirectory": "/Users/r/wt", "previousWorktreesDirectories": ["/Users/r/old"], "addProjectBaseDirectory": "/Users/r/Projects"},
-            "rex": {"environmentIcon": None, "worktreesDirectory": "/Users/r/wt", "previousWorktreesDirectories": ["/Users/r/old"], "addProjectBaseDirectory": "/Users/r/Projects"},
-            "ace": {"environmentIcon": None, "worktreesDirectory": "/Users/r/wt", "previousWorktreesDirectories": ["/Users/r/old"], "addProjectBaseDirectory": "/Users/r/Projects"},
-            "docker-box": {"environmentIcon": "linux"},
-        }
-        for host, extra in local_vals.items():
-            self.fleet.put(host, "settings.json", {**extra, "chatWidth": 900 if host == "max" else 800}, T0)
-        rc, out = self.fleet.sync()
-        self.assertEqual(rc, 0, out)
-        for key in ("environmentIcon", "worktreesDirectory", "previousWorktreesDirectories", "addProjectBaseDirectory"):
-            self.assertNotIn(key, out)
-        for host, extra in local_vals.items():
-            self.assertEqual(self.fleet.get(host, "settings.json"), {**extra, "chatWidth": 900})
 
     def test_provider_instance_home_paths_translate_across_hosts_without_churn(self):
         self.seed_in_sync()
@@ -378,28 +364,25 @@ class ConvergenceTest(FleetTestCase):
         self.fleet.edit("max", "settings.json", T0 + 100, mcpServers=kodus_stored, providerInstances=airouter_stored)
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(rc, 0, out)
-        # Max keeps its valueRedacted flags; joining peers without local secrets do not falsely inherit valueRedacted.
         self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
         self.assertTrue(self.fleet.get("max", "settings.json")["providerInstances"]["airouter"]["environment"][0]["valueRedacted"])
-        self.assertNotIn("valueRedacted", self.fleet.get("docker-box", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
-        self.assertNotIn("valueRedacted", self.fleet.get("docker-box", "settings.json")["providerInstances"]["airouter"]["environment"][0])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["providerInstances"]["airouter"]["environment"][0])
 
-        # Another edit to mcpServers preserves max's valueRedacted flag while adding a new server everywhere.
         kodus_plus = {
-            **self.fleet.get("docker-box", "settings.json")["mcpServers"],
+            **self.fleet.get("rex", "settings.json")["mcpServers"],
             "sosumi": {"enabled": True, "transport": {"type": "http", "url": "https://sosumi.ai/mcp", "headers": []}},
         }
-        self.fleet.edit("docker-box", "settings.json", T0 + 200, mcpServers=kodus_plus)
+        self.fleet.edit("rex", "settings.json", T0 + 200, mcpServers=kodus_plus)
         rc, out = self.fleet.sync(local="max")
         self.assertEqual(rc, 0, out)
         self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
         self.assertIn("sosumi", self.fleet.get("max", "settings.json")["mcpServers"])
-        self.assertNotIn("valueRedacted", self.fleet.get("docker-box", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
 
-        # Storing the secret locally on docker-box does not bounce back or cause churn.
-        io_doc = self.fleet.get("docker-box", "settings.json")
-        io_doc["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"] = True
-        self.fleet.put("docker-box", "settings.json", io_doc, T0 + 300)
+        rex_doc = self.fleet.get("rex", "settings.json")
+        rex_doc["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"] = True
+        self.fleet.put("rex", "settings.json", rex_doc, T0 + 300)
         self.fleet.write_calls.clear()
         rc, out = self.fleet.sync(local="max")
         self.assertEqual((rc, changes(out)), (0, []))
@@ -407,7 +390,7 @@ class ConvergenceTest(FleetTestCase):
 
     def test_legacy_environment_name_in_sync_state_is_ignored_and_does_not_block_writes(self):
         self.seed_in_sync({"chatWidth": 900})
-        names = {"max": "Max", "rex": "Rex", "ace": "Ace", "docker-box": "Io"}
+        names = {"max": "Max", "rex": "Rex", "ace": "Ace"}
         legacy_entry = {"hash": sync.digest("Europa"), "v": 1, "at": float(T0)}
         for host, env_name in names.items():
             self.fleet.edit(host, "settings.json", T0 + 50, environmentName=env_name)
@@ -445,7 +428,6 @@ class ConvergenceTest(FleetTestCase):
         rc, out = self.fleet.sync()
         self.assertEqual(changes(out), [
             "ace\tmodels.md\t(whole file)\tfrom rex",
-            "docker-box\tmodels.md\t(whole file)\tfrom rex",
             "max\tmodels.md\t(whole file)\tfrom rex",
         ])
         for host in sync.FLEET:
@@ -481,7 +463,6 @@ class ConvergenceTest(FleetTestCase):
         rc, out = self.fleet.sync()
         self.assertEqual(changes(out), [
             "ace\tclient-settings.json\tfontSizeCode\tfrom rex",
-            "docker-box\tclient-settings.json\tfontSizeCode\tfrom rex",
             "max\tclient-settings.json\tfontSizeCode\tfrom rex",
         ])
         for host in sync.FLEET:
@@ -554,10 +535,10 @@ class ConvergenceTest(FleetTestCase):
 
     def test_a_stale_desktop_flush_changes_nothing_while_the_mac_with_the_newest_version_sleeps(self):
         self.seed_in_sync()
-        self.fleet.down = {"max", "docker-box"}
+        self.fleet.down = {"max"}
         self.fleet.edit("ace", "client-settings.json", T0 + 100, fontSizeCode=14)
         self.assertEqual(self.fleet.sync()[0], 1)  # ace and rex reach v2; 13 is stale on rex
-        self.fleet.down = {"max", "ace", "docker-box"}
+        self.fleet.down = {"max", "ace"}
         self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)  # T3 on rex saves its old copy
         before = self.fleet.state("rex")
         self.fleet.write_calls.clear()
@@ -572,10 +553,10 @@ class ConvergenceTest(FleetTestCase):
 
     def test_a_joining_mac_cannot_beat_a_stale_desktop_value_now_or_later(self):
         self.seed_in_sync()
-        self.fleet.down = {"max", "docker-box"}
+        self.fleet.down = {"max"}
         self.fleet.edit("ace", "client-settings.json", T0 + 100, fontSizeCode=14)
         self.fleet.sync()
-        self.fleet.down = {"ace", "docker-box"}
+        self.fleet.down = {"ace"}
         self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)
         shutil.rmtree(self.fleet.home("max") / ".t3")
         self.fleet.put("max", "client-settings.json", {"fontSizeCode": 12}, time.time())
@@ -595,7 +576,6 @@ class ConvergenceTest(FleetTestCase):
         rc, out = self.fleet.sync(apply=False)
         self.assertEqual(changes(out), [
             "ace\tsettings.json\tchatWidth\tfrom max",
-            "docker-box\tsettings.json\tchatWidth\tfrom max",
             "rex\tsettings.json\tchatWidth\tfrom max",
         ])
         self.assertEqual(self.fleet.write_calls, [])
@@ -651,7 +631,7 @@ class ClockTest(FleetTestCase):
                     def save(host, width, ago, run=True):
                         self.fleet.edit(host, "settings.json", now - ago, chatWidth=width)
                         if run:
-                            self.fleet.down = (set(sync.FLEET) - {"ace"}) if host == "ace" else {"ace"}
+                            self.fleet.down = {"max", "rex"} if host == "ace" else {"ace"}
                             self.assertEqual(self.fleet.sync(local=host)[0], 1)
 
                     if ace_last:
@@ -720,7 +700,7 @@ class ClockTest(FleetTestCase):
                 if not ace_deletes_first:
                     max_writes_without_ace(T0 + 100)
                 self.fleet.path("ace", "models.md").unlink()
-                self.fleet.down = set(sync.FLEET) - {"ace"}
+                self.fleet.down = {"max", "rex"}
                 self.assertEqual(self.fleet.sync(local="ace")[0], 1)  # ace's own LaunchAgent, alone
                 recorded = self.fleet.state("ace")["models.md"][sync.WHOLE]
                 self.assertEqual((recorded["hash"], recorded["v"]), (sync.digest(sync.MISSING), 2))
@@ -737,7 +717,7 @@ class JoiningTest(FleetTestCase):
         self.seed_in_sync({"chatWidth": 900, "theme": "dark"})
         shutil.rmtree(self.fleet.home("ace") / ".t3")
         self.fleet.put("ace", "settings.json", {"chatWidth": 700}, time.time())
-        self.fleet.down |= set(sync.FLEET) - {"ace"}
+        self.fleet.down |= {"max", "rex"}
         rc, out = self.fleet.sync(local="ace")
         self.assertEqual(rc, 1)
         self.assertEqual(self.fleet.write_calls, [])
@@ -1001,7 +981,7 @@ class ProjectOverrideTest(FleetTestCase):
                 if matching:
                     self.fleet.edit("ace", "settings.json", T0, projectSettingsOverrides={"a-molt": old, "a-primary": old})
                 ace_state = self.fleet.state("ace")
-                self.fleet.down = set(sync.FLEET) - {"ace"}
+                self.fleet.down = {"max", "rex"}
                 self.fleet.sync(local="ace")
                 self.assertEqual(self.fleet.state("ace"), ace_state)  # nothing recorded under a-primary yet
                 self.fleet.down = {"ace"}
@@ -1032,17 +1012,14 @@ def git(root, *args):
 
 class HelpersTest(unittest.TestCase):
     def test_a_bonjour_suffix_is_stripped_from_the_local_host_name(self):
-        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Rex-2\n", "")):
+        with patch.object(sync.sys, "platform", "darwin"), \
+             patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Rex-2\n", "")):
             self.assertEqual(sync.local_host(), "rex")
-
-    def test_linux_local_host_falls_back_to_hostname_when_scutil_is_missing(self):
-        with patch.object(sync.subprocess, "run", side_effect=FileNotFoundError), \
-             patch.object(sync.socket, "gethostname", return_value="docker-box.local"):
-            self.assertEqual(sync.local_host(), "docker-box")
 
     def test_a_mac_outside_the_fleet_without_host_args_exits_with_an_error(self):
         err = io.StringIO()
-        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "MacBook-Pro\n", "")), \
+        with patch.object(sync.sys, "platform", "darwin"), \
+             patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "MacBook-Pro\n", "")), \
              patch.object(sync, "sync") as run_sync, patch("sys.stderr", err):
             self.assertEqual(sync.main([]), 2)
         run_sync.assert_not_called()
@@ -1078,12 +1055,12 @@ class HelpersTest(unittest.TestCase):
 
 class ReportAndInstallTest(FleetTestCase):
     def test_server_version_skew_is_reported(self):
-        for host, version in (("max", "0.1.14"), ("rex", "0.1.14"), ("ace", "0.1.13"), ("docker-box", "0.1.14")):
+        for host, version in (("max", "0.1.14"), ("rex", "0.1.14"), ("ace", "0.1.13")):
             path = self.fleet.path(host, "server-runtime.json")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"serverVersion": version}))
         rc, out = self.fleet.sync(apply=False)
-        self.assertIn("server-runtime.json\tversion skew: max=0.1.14 rex=0.1.14 ace=0.1.13 docker-box=0.1.14", out)
+        self.assertIn("server-runtime.json\tversion skew: max=0.1.14 rex=0.1.14 ace=0.1.13", out)
 
     def test_an_unreadable_server_runtime_file_does_not_stop_that_mac_syncing(self):
         self.seed_in_sync()
@@ -1095,14 +1072,17 @@ class ReportAndInstallTest(FleetTestCase):
 
     def test_install_without_hosts_runs_apply_with_no_hosts_and_watches_every_synced_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {
-                **os.environ,
-                "T3_SETTINGS_SYNC_LAUNCH_AGENTS": tmp,
-                "T3_SETTINGS_SYNC_LOG_DIR": tmp,
-                "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
-                "XDG_CONFIG_HOME": f"{tmp}/xdg",
-            }
-            subprocess.run([sys.executable, "-I", str(HERE / "t3-settings-sync"), "install"], env=env, check=True, capture_output=True)
+            with patch.object(sync.sys, "platform", "darwin"), \
+                 patch.object(sync, "LOGS", Path(tmp) / "logs"), \
+                 patch.dict(os.environ, {
+                     "T3_SETTINGS_SYNC_LAUNCH_AGENTS": tmp,
+                     "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
+                     "XDG_CONFIG_HOME": f"{tmp}/xdg",
+                 }):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = sync.install([])
+            self.assertEqual(rc, 0)
             with (Path(tmp) / f"{sync.LABEL}.plist").open("rb") as handle:
                 plist = plistlib.load(handle)
             self.assertEqual(plist["ProgramArguments"][-1], "--apply")
@@ -1112,6 +1092,118 @@ class ReportAndInstallTest(FleetTestCase):
                 f"{tmp}/xdg/t3-pstack/models.md",
             ])
             self.assertEqual(plist["EnvironmentVariables"], {"XDG_CONFIG_HOME": f"{tmp}/xdg"})
+
+
+class LinuxFleetTest(FleetTestCase):
+    FLEET_HOSTS = ("max", "rex", "ace", "docker-box")
+
+    def setUp(self):
+        super().setUp()
+        self.fleet.platforms["docker-box"] = "linux"
+
+    def test_linux_host_joins_keeps_identity_and_paths_and_skips_client_settings(self):
+        macs = ("max", "rex", "ace")
+        for host in macs:
+            self.fleet.put(host, "settings.json", {
+                "environmentName": host.title(),
+                "environmentIcon": "mac",
+                "addProjectBaseDirectory": "/Users/ryanfoyle/Projects",
+                "worktreesDirectory": "/Users/ryanfoyle/worktrees",
+                "previousWorktreesDirectories": ["/Users/ryanfoyle/old"],
+                "chatWidth": 900,
+            }, T0)
+            self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+        # Establish the 3 Macs first, as in the real fleet before Io joined.
+        with patch.object(sync, "FLEET", macs):
+            rc, out = self.fleet.sync(local="max", peers=["rex", "ace"])
+            self.assertEqual((rc, changes(out)), (0, []))
+
+        # Now docker-box (Linux) joins with its own identity, Linux path, and no client-settings.json.
+        self.fleet.put("docker-box", "settings.json", {
+            "environmentName": "Io",
+            "environmentIcon": "linux",
+            "worktreesDirectory": "/home/ryan/worktrees",
+            "chatWidth": 700,
+        }, T0 + 10)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("docker-box", "settings.json"), {
+            "environmentName": "Io",
+            "environmentIcon": "linux",
+            "worktreesDirectory": "/home/ryan/worktrees",
+            "chatWidth": 900,
+        })
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+        self.assertNotIn("client-settings.json", self.fleet.state("docker-box"))
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "settings.json")["environmentIcon"], "mac")
+            self.assertEqual(self.fleet.get(host, "settings.json")["worktreesDirectory"], "/Users/ryanfoyle/worktrees")
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 13})
+
+        # An edit on docker-box syncs to all three Macs, while client-settings edits stay on Macs only.
+        self.fleet.edit("docker-box", "settings.json", T0 + 200, chatWidth=1100)
+        self.fleet.edit("max", "client-settings.json", T0 + 200, fontSizeCode=15)
+        rc, out = self.fleet.sync(local="docker-box")
+        self.assertEqual(rc, 0, out)
+        for host in self.FLEET_HOSTS:
+            self.assertEqual(self.fleet.get(host, "settings.json")["chatWidth"], 1100)
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 15})
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+
+    def test_offline_linux_host_does_not_block_macs_and_catches_up_later(self):
+        macs = ("max", "rex", "ace")
+        for host in self.FLEET_HOSTS:
+            self.fleet.put(host, "settings.json", {"chatWidth": 900}, T0)
+            if host in macs:
+                self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual((rc, changes(out)), (0, []))
+
+        self.fleet.down.add("docker-box")
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=16)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 1)
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 16})
+
+        self.fleet.down.clear()
+        rc, out = self.fleet.sync(local="docker-box")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("docker-box", "settings.json"), {"chatWidth": 1200})
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+
+    def test_local_host_uses_short_hostname_on_linux(self):
+        with patch.object(sync.sys, "platform", "linux"), \
+             patch.object(sync.socket, "gethostname", return_value="docker-box.local"):
+            self.assertEqual(sync.local_host(), "docker-box")
+
+    def test_install_on_linux_writes_systemd_units_without_client_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(sync.sys, "platform", "linux"), \
+                 patch.object(sync, "LOGS", Path(tmp) / "logs"), \
+                 patch.dict(os.environ, {
+                     "T3_SETTINGS_SYNC_SYSTEMD_DIR": tmp,
+                     "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
+                     "XDG_CONFIG_HOME": f"{tmp}/xdg",
+                 }):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = sync.install([])
+            self.assertEqual(rc, 0)
+            service = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.service").read_text()
+            path_unit = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.path").read_text()
+            timer = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.timer").read_text()
+            expected_exec = f"ExecStart=/usr/bin/python3 -I {sync.systemd_quote(str((HERE / 't3-settings-sync').resolve()))} --apply"
+            self.assertIn(expected_exec, service.splitlines())
+            self.assertIn(f"Environment={sync.systemd_quote(f'XDG_CONFIG_HOME={tmp}/xdg')}", service.splitlines())
+            self.assertIn("settings.json", path_unit)
+            self.assertIn("keybindings.json", path_unit)
+            self.assertIn(f"{tmp}/xdg/t3-pstack/models.md", path_unit)
+            self.assertNotIn("client-settings.json", path_unit)
+            self.assertIn("OnUnitActiveSec=900s", timer)
 
 
 if __name__ == "__main__":

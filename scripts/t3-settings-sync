@@ -1,29 +1,27 @@
 #!/usr/bin/env python3
-"""t3-settings-sync: keep T3 Code settings the same on every fleet host (max, rex, ace, docker-box).
+"""t3-settings-sync: keep T3 Code settings the same across the fleet (max, rex, ace, docker-box).
 
   t3-settings-sync [--apply] [HOST ...]   report what differs; --apply writes it (default peers: the other fleet hosts)
-  t3-settings-sync install [HOST ...]     LaunchAgent: run --apply when a settings file changes and every 15 minutes
-  t3-settings-sync uninstall              unload and remove the LaunchAgent
+  t3-settings-sync install [HOST ...]     LaunchAgent (macOS) or systemd --user units (Linux): run --apply on change and every 15 minutes
+  t3-settings-sync uninstall              unload and remove the LaunchAgent or systemd --user units
   t3-settings-sync status                 show whether it is loaded and the last run
 
-Any fleet host can change a setting and the newest change wins, per key. Keys are the top-level
-keys of settings.json (except workstation-local identity and directory keys in HOST_ONLY_KEYS) and
-client-settings.json, plus keybindings.json and
-~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Paths under each host's HOME
-inside providerInstances normalize to ~/ when syncing and expand back to that host's HOME on write.
-Project script and
-settings overrides sync per repository, matched across hosts by Git remote. Each host keeps
+Any host can change a setting and the newest change wins, per key. Keys are the top-level
+keys of settings.json (except workstation identity and OS path keys, which stay local) and
+client-settings.json (macOS desktop hosts only), plus keybindings.json and
+~/.config/t3-pstack/models.md (or $XDG_CONFIG_HOME) as whole files. Project script and
+settings overrides sync per repository, matched across Macs by Git remote. Each Mac keeps
 ~/.t3/userdata/fleet-sync-state.json: per key, the hash of its last synced value, a version
 number, and when that version was made. A value that differs from its hash is an edit. Of the
 values held unchanged, the one made last wins. An edit whose synced hash is that value was made
 on top of it, so it wins whatever the clocks say and becomes the next version. Any other edit
 did not see it, and wins only if saved after it was made. Times are file mtimes, corrected for
-each host's clock offset. A host with no state for a file, new or with
+each Mac's clock offset. A Mac with no state for a file, new or with
 ~/.t3 reset, is joining it: its values rank last, and nothing is written to that file until a
-host with state for it answers. A host whose project ID for a repository changed is joining that
+Mac with state for it answers. A Mac whose project ID for a repository changed is joining that
 repository's keys. A key that only joining or stale values could settle is left alone until a
-host holding its version answers. The very first run, when no host has state, waits for every
-fleet host and takes Max's value wherever they differ.
+Mac holding its version answers. The very first run, when no Mac has state, waits for all
+three fleet Macs and takes Max's value wherever they differ.
 Also reports T3 Code server-runtime.json version skew.
 
 Known limits:
@@ -63,9 +61,20 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "com.metisary.t3-settings-sync"
+SYSTEMD_UNIT = "t3-settings-sync"
 FLEET = ("max", "rex", "ace", "docker-box")  # also the last tie-break: on a tie the earlier host wins
 USERDATA = Path.home() / ".t3" / "userdata"
-LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", Path.home() / "Library/Logs/t3-settings-sync"))
+
+
+def default_logs_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Logs/t3-settings-sync"
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local/state"
+    return base / "t3-settings-sync"
+
+
+LOGS = Path(os.environ.get("T3_SETTINGS_SYNC_LOG_DIR", default_logs_dir()))
 INTERVAL_SECONDS = 900
 SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
@@ -76,17 +85,18 @@ FILES = ("settings.json", "client-settings.json", "keybindings.json", "models.md
 WHOLE_FILES = frozenset({"keybindings.json", "models.md"})
 # The desktop app reads this once and writes its whole in-memory copy back. Files T3 watches need no
 # stale-copy guard, and there it would revert a key Ryan sets back to its value before sync.
+# Headless Linux hosts have no desktop app, so DESKTOP_FILES are synced only across macOS hosts.
 DESKTOP_FILES = frozenset({"client-settings.json"})
 WHOLE = "(whole file)"
 PROJECT_GROUPS = frozenset({"projectScriptOverrides", "projectSettingsOverrides"})
-# Keys tied to one workstation's identity or OS directory layout that must stay local to each host.
+# Keys tied to one workstation's identity or OS paths that must stay local to each host.
 HOST_ONLY_KEYS: dict[str, frozenset[str]] = {
     "settings.json": frozenset({
         "environmentName",
         "environmentIcon",
+        "addProjectBaseDirectory",
         "worktreesDirectory",
         "previousWorktreesDirectories",
-        "addProjectBaseDirectory",
     }),
 }
 # Keys whose HOME-rooted paths translate via ~/ across macOS (/Users/...) and Linux (/home/...).
@@ -99,9 +109,9 @@ REDACTED_FLAG_KEYS: dict[str, frozenset[str]] = {
 }
 MISSING = object()  # a key or file that does not exist, distinct from a JSON null
 
-# Runs on each Mac (python3 -I - over ssh, or locally) with /usr/bin/python3 3.9, so no newer syntax.
+# Runs on each host (python3 -I - over ssh, or locally) with /usr/bin/python3 3.9+, so no newer syntax.
 HOST_SCRIPT = r'''
-import contextlib, fcntl, hashlib, json, os, pathlib, shutil, sqlite3, subprocess, tempfile, time
+import contextlib, fcntl, hashlib, json, os, pathlib, shutil, sqlite3, subprocess, sys, tempfile, time
 from stat import S_ISREG
 
 HOME = pathlib.Path.home()
@@ -192,9 +202,13 @@ def file_state(state, name):
 def read_host():
     """Files and state as one snapshot, plus this Mac's clock when the call started and as it returns."""
     start = time.time()
+    platform = os.environ.get("T3_SETTINGS_SYNC_PLATFORM", sys.platform)
     with host_lock():
         files = {}
         for name in FILES:
+            if name == "client-settings.json" and platform != "darwin":
+                files[name] = {"text": None, "rawHash": "missing", "mtime": start}
+                continue
             path = path_of(name)
             text = read_text(path)
             files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else start}
@@ -205,6 +219,7 @@ def read_host():
         "state": state,
         "projects": project_rows(),
         "runtime": read_runtime(),
+        "platform": platform,
         "start": start,
     }
     result["now"] = time.time()
@@ -487,12 +502,15 @@ class Host:
     now: float
     projects: dict[str, str]
     version: str | None
+    platform: str = "darwin"
     home: str = ""
 
     def value(self, file: str, key: str) -> object:
         return self.flat.get((file, key), MISSING)
 
     def addressable(self, file: str, key: str) -> bool:
+        if file in DESKTOP_FILES and self.platform != "darwin":
+            return False
         group, sep, canonical = key.partition("/")
         return not (file == "settings.json" and group in PROJECT_GROUPS and sep) or canonical in self.projects
 
@@ -525,8 +543,12 @@ class Host:
 
 
 def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
+    platform = str(raw.get("platform") or "darwin")
     docs: dict[str, object] = {}
     for file in FILES:
+        if file in DESKTOP_FILES and platform != "darwin":
+            docs[file] = MISSING
+            continue
         text = raw["files"][file]["text"]
         docs[file] = MISSING if text is None else text if file == "models.md" else json.loads(text)
         if file not in WHOLE_FILES and docs[file] is not MISSING and not isinstance(docs[file], dict):
@@ -541,7 +563,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
     unmapped: list[str] = []
     home = str(raw.get("home") or "")
     for file, doc in docs.items():
-        if doc is MISSING:
+        if doc is MISSING or (file in DESKTOP_FILES and platform != "darwin"):
             continue
         if file in WHOLE_FILES:
             flat[(file, WHOLE)] = doc
@@ -560,7 +582,9 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
                 continue
             for pid, entry in defined(doc, key).items():
                 if pid in reverse:
-                    flat[(file, f"{key}/{reverse[pid]}")] = entry
+                    flat[(file, f"{key}/{reverse[pid]}")] = (
+                        strip_redacted_flags(entry) if key == "projectSettingsOverrides" else entry
+                    )
                 else:
                     unmapped.append(f"{key}/{pid}")
     try:
@@ -576,7 +600,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
         state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
         wrote=raw["state"].get("_wrote") or {},
-        offset=offset, now=after, projects=projects, version=version, home=home,
+        offset=offset, now=after, projects=projects, version=version, platform=platform, home=home,
     )
 
 
@@ -616,8 +640,11 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
     """
     everyone = set(FLEET) <= {h.name for h in hosts}
     waiting, held_back = set(), set()
-    if hosts and not everyone:  # the very first run needs every fleet Mac
-        waiting = {file for file in FILES if all(h.joining(file) for h in hosts)}
+    if hosts and not everyone:  # the very first run needs every fleet host
+        waiting = {
+            file for file in FILES
+            if (fh := [h for h in hosts if h.addressable(file, "")]) and all(h.joining(file) for h in fh)
+        }
     universe = set()
     for host in hosts:
         universe |= host.flat.keys()
@@ -625,11 +652,12 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
             (file, key)
             for file, entries in host.state.items()
             for key in entries
-            if key not in HOST_ONLY_KEYS.get(file, frozenset())
+            if host.addressable(file, "") and key not in HOST_ONLY_KEYS.get(file, frozenset())
         }
     changes: dict[str, dict[str, dict[str, tuple[object, str]]]] = {h.name: {} for h in hosts}
     states: dict[str, dict[str, dict[str, dict]]] = {
-        h.name: {file: {} for file in FILES if h.joining(file) and file not in waiting} for h in hosts
+        h.name: {file: {} for file in FILES if h.addressable(file, "") and h.joining(file) and file not in waiting}
+        for h in hosts
     }
     for file, key in sorted(universe):
         parts = [h for h in hosts if h.addressable(file, key)]
@@ -700,8 +728,8 @@ def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str
             target.pop(key, None)
         else:
             rendered = expand_home_paths(value, host.home) if target is doc and key in home_keys else value
-            if target is doc and key in redacted_keys:
-                rendered = restore_redacted_flags(rendered, doc.get(key))
+            if (target is doc and key in redacted_keys) or (target is not doc and group == "projectSettingsOverrides"):
+                rendered = restore_redacted_flags(rendered, target.get(key))
             target[key] = rendered
     return json.dumps(doc, indent=2) + "\n"
 
@@ -730,12 +758,11 @@ def runtime_version(doc: object) -> str | None:
 
 
 def local_host() -> str:
-    """Local host name matching FLEET, stripping macOS Bonjour -2 style suffixes."""
-    try:
+    """Host name matching FLEET: LocalHostName without Bonjour -2 suffix on macOS, short hostname on Linux."""
+    if sys.platform == "darwin":
         name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, check=True).stdout.strip()
         return re.sub(r"-\d+$", "", name).lower()
-    except FileNotFoundError:
-        return socket.gethostname().split(".")[0].lower()
+    return socket.gethostname().split(".", 1)[0].lower()
 
 
 def sync(local: str, peers: list[str], apply: bool) -> int:
@@ -801,13 +828,93 @@ def plist_path() -> Path:
     return Path(os.environ.get("T3_SETTINGS_SYNC_LAUNCH_AGENTS", Path.home() / "Library/LaunchAgents")) / f"{LABEL}.plist"
 
 
+def systemd_dir() -> Path:
+    return Path(os.environ.get("T3_SETTINGS_SYNC_SYSTEMD_DIR", Path.home() / ".config/systemd/user"))
+
+
+def systemd_quote(arg: str) -> str:
+    escaped = arg.replace("%", "%%")
+    if any(ch.isspace() or ch in '"\\' for ch in escaped):
+        return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return escaped
+
+
+def systemd_value(val: str) -> str:
+    return val.replace("%", "%%")
+
+
+def watched_paths(platform: str) -> list[str]:
+    files = [name for name in FILES if name != "models.md" and (platform == "darwin" or name not in DESKTOP_FILES)]
+    return [*(str(USERDATA / name) for name in files), str(pstack_models_path())]
+
+
+def install_systemd(hosts: list[str]) -> int:
+    script = Path(__file__).resolve()
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log = str(LOGS / "sync.log")
+    unit_dir = systemd_dir()
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    exec_start = " ".join(systemd_quote(a) for a in ("/usr/bin/python3", "-I", str(script), "--apply", *hosts))
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    env_line = f"Environment={systemd_quote('XDG_CONFIG_HOME=' + str(Path(xdg).expanduser()))}\n" if xdg else ""
+    service_path = unit_dir / f"{SYSTEMD_UNIT}.service"
+    path_unit_path = unit_dir / f"{SYSTEMD_UNIT}.path"
+    timer_path = unit_dir / f"{SYSTEMD_UNIT}.timer"
+    service_path.write_text(
+        "[Unit]\n"
+        "Description=Sync T3 Code settings across the fleet\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "Nice=10\n"
+        "IOSchedulingClass=idle\n"
+        f"{env_line}"
+        f"ExecStart={exec_start}\n"
+        f"StandardOutput=append:{systemd_value(log)}\n"
+        f"StandardError=append:{systemd_value(log)}\n"
+    )
+    path_lines = "\n".join(f"PathChanged={systemd_value(p)}" for p in watched_paths("linux"))
+    path_unit_path.write_text(
+        "[Unit]\n"
+        "Description=Watch T3 Code settings files for fleet sync\n\n"
+        "[Path]\n"
+        f"{path_lines}\n"
+        f"Unit={SYSTEMD_UNIT}.service\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    timer_path.write_text(
+        "[Unit]\n"
+        "Description=Periodic T3 Code settings fleet sync\n\n"
+        "[Timer]\n"
+        "OnBootSec=1m\n"
+        f"OnUnitActiveSec={INTERVAL_SECONDS}s\n"
+        f"Unit={SYSTEMD_UNIT}.service\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    if os.environ.get("T3_SETTINGS_SYNC_NO_LAUNCHCTL"):
+        print(f"wrote {service_path} {path_unit_path} {timer_path}")
+        return 0
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", f"{SYSTEMD_UNIT}.path", f"{SYSTEMD_UNIT}.timer"], check=True)
+    subprocess.run(["systemctl", "--user", "start", "--no-block", f"{SYSTEMD_UNIT}.service"], check=True)
+    linger = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"], capture_output=True, text=True)
+    if linger.returncode == 0 and linger.stdout.strip() != "yes":
+        print("note: enable lingering (`sudo loginctl enable-linger`) so scheduled sync runs while logged out", file=sys.stderr)
+    peers = " ".join(hosts) or "the other fleet hosts"
+    print(f"installed {SYSTEMD_UNIT}: syncs with {peers} on change and every {INTERVAL_SECONDS // 60} min, log {log}")
+    return 0
+
+
 def install(hosts: list[str]) -> int:
+    if sys.platform != "darwin":
+        return install_systemd(hosts)
     script = Path(__file__).resolve()
     LOGS.mkdir(parents=True, exist_ok=True)
     log = str(LOGS / "launchd.log")
     plist = plist_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
-    watch_paths = [*(str(USERDATA / name) for name in FILES if name != "models.md"), str(pstack_models_path())]
+    watch_paths = watched_paths("darwin")
     plist_doc: dict[str, object] = {
         "Label": LABEL,
         "ProgramArguments": ["/usr/bin/python3", "-I", str(script), "--apply", *hosts],
@@ -830,7 +937,7 @@ def install(hosts: list[str]) -> int:
     domain = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
-    peers = " ".join(hosts) or "the other fleet Macs"
+    peers = " ".join(hosts) or "the other fleet hosts"
     print(f"installed {LABEL}: syncs with {peers} on change and every {INTERVAL_SECONDS // 60} min, log {log}")
     return 0
 
@@ -846,14 +953,28 @@ def main(argv: list[str]) -> int:
             return 2
         return install(argv[1:])
     if command == "uninstall":
+        if sys.platform != "darwin":
+            subprocess.run(["systemctl", "--user", "disable", "--now", f"{SYSTEMD_UNIT}.path", f"{SYSTEMD_UNIT}.timer"], capture_output=True)
+            unit_dir = systemd_dir()
+            for suffix in ("service", "path", "timer"):
+                (unit_dir / f"{SYSTEMD_UNIT}.{suffix}").unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            print(f"removed {SYSTEMD_UNIT}")
+            return 0
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         plist_path().unlink(missing_ok=True)
         print(f"removed {LABEL}")
         return 0
     if command == "status":
-        loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
-        print(f"{'loaded' if loaded else 'not loaded'}: {LABEL}")
-        log = LOGS / "launchd.log"
+        if sys.platform != "darwin":
+            path_active = subprocess.run(["systemctl", "--user", "is-active", f"{SYSTEMD_UNIT}.path"], capture_output=True).returncode == 0
+            timer_active = subprocess.run(["systemctl", "--user", "is-active", f"{SYSTEMD_UNIT}.timer"], capture_output=True).returncode == 0
+            print(f"{'loaded' if (path_active and timer_active) else 'not loaded'}: {SYSTEMD_UNIT}")
+            log = LOGS / "sync.log"
+        else:
+            loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
+            print(f"{'loaded' if loaded else 'not loaded'}: {LABEL}")
+            log = LOGS / "launchd.log"
         if log.exists():
             print(f"last log lines ({datetime.fromtimestamp(log.stat().st_mtime):%F %T}):")
             print("".join(log.read_text().splitlines(keepends=True)[-6:]), end="")

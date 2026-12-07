@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.27.0] - 2026-12-07
+
+### Features
+
+- **T3 Settings Sync**: Add docker-box Linux host, systemd units, and local path/icon exclusions ([#162](https://github.com/Artic0din/devkit/pull/162), [`e6309bbf`](https://github.com/Artic0din/devkit/commit/e6309bbf))
+
 ## [0.26.2] - 2026-12-07
 
 ### Fixes
