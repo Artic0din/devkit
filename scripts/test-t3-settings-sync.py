@@ -101,6 +101,7 @@ class Fleet:
         self.before_write = {}  # host -> callable run once, just before that host's next write call
         self.gates = {}  # host -> callable run before every write call to that host
         self.inject = {}  # (host, "read" | "write") -> code spliced into the host script
+        self.platforms = {}  # host -> sys.platform reported by read_host (defaults to "darwin")
         self.skews = {}  # host -> seconds its clock runs ahead, also when it orchestrates
         self.write_calls: list[str] = []
 
@@ -151,6 +152,9 @@ class Fleet:
                 self.before_write.pop(host)()
             if host in self.gates:
                 self.gates[host]()
+        if kind == "read":
+            platform = self.platforms.get(host, "darwin")
+            src = src.replace("\nprint(json.dumps(", f"\nsys.platform = {platform!r}\nprint(json.dumps(", 1)
         if (host, kind) in self.inject:
             src = src.replace("\nprint(json.dumps(", f"\n{self.inject[host, kind]}\nprint(json.dumps(", 1)
         home = self.home(host)
@@ -176,11 +180,16 @@ def changes(out: str) -> list[str]:
 
 
 class FleetTestCase(unittest.TestCase):
+    FLEET_HOSTS = ("max", "rex", "ace")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.fleet = Fleet(Path(self._tmp.name))
+        self._fleet_patch = patch.object(sync, "FLEET", self.FLEET_HOSTS)
+        self._fleet_patch.start()
 
     def tearDown(self):
+        self._fleet_patch.stop()
         self._tmp.cleanup()
 
     def restart(self):
@@ -932,12 +941,14 @@ def git(root, *args):
 
 class HelpersTest(unittest.TestCase):
     def test_a_bonjour_suffix_is_stripped_from_the_local_host_name(self):
-        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Rex-2\n", "")):
+        with patch.object(sync.sys, "platform", "darwin"), \
+             patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Rex-2\n", "")):
             self.assertEqual(sync.local_host(), "rex")
 
     def test_a_mac_outside_the_fleet_without_host_args_exits_with_an_error(self):
         err = io.StringIO()
-        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "MacBook-Pro\n", "")), \
+        with patch.object(sync.sys, "platform", "darwin"), \
+             patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "MacBook-Pro\n", "")), \
              patch.object(sync, "sync") as run_sync, patch("sys.stderr", err):
             self.assertEqual(sync.main([]), 2)
         run_sync.assert_not_called()
@@ -990,14 +1001,17 @@ class ReportAndInstallTest(FleetTestCase):
 
     def test_install_without_hosts_runs_apply_with_no_hosts_and_watches_every_synced_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {
-                **os.environ,
-                "T3_SETTINGS_SYNC_LAUNCH_AGENTS": tmp,
-                "T3_SETTINGS_SYNC_LOG_DIR": tmp,
-                "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
-                "XDG_CONFIG_HOME": f"{tmp}/xdg",
-            }
-            subprocess.run([sys.executable, "-I", str(HERE / "t3-settings-sync"), "install"], env=env, check=True, capture_output=True)
+            with patch.object(sync.sys, "platform", "darwin"), \
+                 patch.object(sync, "LOGS", Path(tmp) / "logs"), \
+                 patch.dict(os.environ, {
+                     "T3_SETTINGS_SYNC_LAUNCH_AGENTS": tmp,
+                     "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
+                     "XDG_CONFIG_HOME": f"{tmp}/xdg",
+                 }):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = sync.install([])
+            self.assertEqual(rc, 0)
             with (Path(tmp) / f"{sync.LABEL}.plist").open("rb") as handle:
                 plist = plistlib.load(handle)
             self.assertEqual(plist["ProgramArguments"][-1], "--apply")
@@ -1007,6 +1021,117 @@ class ReportAndInstallTest(FleetTestCase):
                 f"{tmp}/xdg/t3-pstack/models.md",
             ])
             self.assertEqual(plist["EnvironmentVariables"], {"XDG_CONFIG_HOME": f"{tmp}/xdg"})
+
+
+class LinuxFleetTest(FleetTestCase):
+    FLEET_HOSTS = ("max", "rex", "ace", "docker-box")
+
+    def setUp(self):
+        super().setUp()
+        self.fleet.platforms["docker-box"] = "linux"
+
+    def test_linux_host_joins_keeps_identity_and_paths_and_skips_client_settings(self):
+        macs = ("max", "rex", "ace")
+        for host in macs:
+            self.fleet.put(host, "settings.json", {
+                "environmentName": host.title(),
+                "environmentIcon": "mac",
+                "addProjectBaseDirectory": "/Users/ryanfoyle/Projects",
+                "worktreesDirectory": "/Users/ryanfoyle/worktrees",
+                "previousWorktreesDirectories": ["/Users/ryanfoyle/old"],
+                "chatWidth": 900,
+            }, T0)
+            self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+        # Establish the 3 Macs first, as in the real fleet before Io joined.
+        with patch.object(sync, "FLEET", macs):
+            rc, out = self.fleet.sync(local="max", peers=["rex", "ace"])
+            self.assertEqual((rc, changes(out)), (0, []))
+
+        # Now docker-box (Linux) joins with its own identity, Linux path, and no client-settings.json.
+        self.fleet.put("docker-box", "settings.json", {
+            "environmentName": "Io",
+            "environmentIcon": "linux",
+            "worktreesDirectory": "/home/ryan/worktrees",
+            "chatWidth": 700,
+        }, T0 + 10)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("docker-box", "settings.json"), {
+            "environmentName": "Io",
+            "environmentIcon": "linux",
+            "worktreesDirectory": "/home/ryan/worktrees",
+            "chatWidth": 900,
+        })
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+        self.assertNotIn("client-settings.json", self.fleet.state("docker-box"))
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "settings.json")["environmentIcon"], "mac")
+            self.assertEqual(self.fleet.get(host, "settings.json")["worktreesDirectory"], "/Users/ryanfoyle/worktrees")
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 13})
+
+        # An edit on docker-box syncs to all three Macs, while client-settings edits stay on Macs only.
+        self.fleet.edit("docker-box", "settings.json", T0 + 200, chatWidth=1100)
+        self.fleet.edit("max", "client-settings.json", T0 + 200, fontSizeCode=15)
+        rc, out = self.fleet.sync(local="docker-box")
+        self.assertEqual(rc, 0, out)
+        for host in self.FLEET_HOSTS:
+            self.assertEqual(self.fleet.get(host, "settings.json")["chatWidth"], 1100)
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 15})
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+
+    def test_offline_linux_host_does_not_block_macs_and_catches_up_later(self):
+        macs = ("max", "rex", "ace")
+        for host in self.FLEET_HOSTS:
+            self.fleet.put(host, "settings.json", {"chatWidth": 900}, T0)
+            if host in macs:
+                self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual((rc, changes(out)), (0, []))
+
+        self.fleet.down.add("docker-box")
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=16)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 1)
+        for host in macs:
+            self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
+            self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 16})
+
+        self.fleet.down.clear()
+        rc, out = self.fleet.sync(local="docker-box")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fleet.get("docker-box", "settings.json"), {"chatWidth": 1200})
+        self.assertIsNone(self.fleet.get("docker-box", "client-settings.json"))
+
+    def test_local_host_uses_short_hostname_on_linux(self):
+        with patch.object(sync.sys, "platform", "linux"), \
+             patch.object(sync.socket, "gethostname", return_value="docker-box.local"):
+            self.assertEqual(sync.local_host(), "docker-box")
+
+    def test_install_on_linux_writes_systemd_units_without_client_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(sync.sys, "platform", "linux"), \
+                 patch.object(sync, "LOGS", Path(tmp) / "logs"), \
+                 patch.dict(os.environ, {
+                     "T3_SETTINGS_SYNC_SYSTEMD_DIR": tmp,
+                     "T3_SETTINGS_SYNC_NO_LAUNCHCTL": "1",
+                     "XDG_CONFIG_HOME": f"{tmp}/xdg",
+                 }):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = sync.install([])
+            self.assertEqual(rc, 0)
+            service = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.service").read_text()
+            path_unit = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.path").read_text()
+            timer = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.timer").read_text()
+            self.assertIn("--apply", service)
+            self.assertIn(f"XDG_CONFIG_HOME={tmp}/xdg", service)
+            self.assertIn("settings.json", path_unit)
+            self.assertIn("keybindings.json", path_unit)
+            self.assertIn(f"{tmp}/xdg/t3-pstack/models.md", path_unit)
+            self.assertNotIn("client-settings.json", path_unit)
+            self.assertIn("OnUnitActiveSec=900s", timer)
 
 
 if __name__ == "__main__":
