@@ -1127,8 +1127,9 @@ class LinuxFleetTest(FleetTestCase):
             service = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.service").read_text()
             path_unit = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.path").read_text()
             timer = (Path(tmp) / f"{sync.SYSTEMD_UNIT}.timer").read_text()
-            self.assertIn("--apply", service)
-            self.assertIn(f"XDG_CONFIG_HOME={tmp}/xdg", service)
+            expected_exec = f"ExecStart=/usr/bin/python3 -I {sync.systemd_quote(str((HERE / 't3-settings-sync').resolve()))} --apply"
+            self.assertIn(expected_exec, service.splitlines())
+            self.assertIn(f"Environment={sync.systemd_quote(f'XDG_CONFIG_HOME={tmp}/xdg')}", service.splitlines())
             self.assertIn("settings.json", path_unit)
             self.assertIn("keybindings.json", path_unit)
             self.assertIn(f"{tmp}/xdg/t3-pstack/models.md", path_unit)

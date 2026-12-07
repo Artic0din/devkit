@@ -197,6 +197,9 @@ def read_host():
     with host_lock():
         files = {}
         for name in FILES:
+            if name == "client-settings.json" and sys.platform != "darwin":
+                files[name] = {"text": None, "rawHash": "missing", "mtime": start}
+                continue
             path = path_of(name)
             text = read_text(path)
             files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else start}
@@ -451,8 +454,12 @@ class Host:
 
 
 def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
+    platform = str(raw.get("platform") or "darwin")
     docs: dict[str, object] = {}
     for file in FILES:
+        if file in DESKTOP_FILES and platform != "darwin":
+            docs[file] = MISSING
+            continue
         text = raw["files"][file]["text"]
         docs[file] = MISSING if text is None else text if file == "models.md" else json.loads(text)
         if file not in WHOLE_FILES and docs[file] is not MISSING and not isinstance(docs[file], dict):
@@ -461,7 +468,6 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
             for group in PROJECT_GROUPS & docs[file].keys():
                 if not isinstance(docs[file][group], dict):
                     raise ValueError(f"settings.json {group} is not a JSON object")
-    platform = str(raw.get("platform") or "darwin")
     projects = resolve_project_keys(raw["projects"])
     reverse = {pid: canonical for canonical, pid in projects.items()}
     flat: dict[tuple[str, str], object] = {}
@@ -790,6 +796,9 @@ def install_systemd(hosts: list[str]) -> int:
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", "--now", f"{SYSTEMD_UNIT}.path", f"{SYSTEMD_UNIT}.timer"], check=True)
     subprocess.run(["systemctl", "--user", "start", "--no-block", f"{SYSTEMD_UNIT}.service"], check=True)
+    linger = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"], capture_output=True, text=True)
+    if linger.returncode == 0 and linger.stdout.strip() != "yes":
+        print("note: enable lingering (`sudo loginctl enable-linger`) so scheduled sync runs while logged out", file=sys.stderr)
     peers = " ".join(hosts) or "the other fleet hosts"
     print(f"installed {SYSTEMD_UNIT}: syncs with {peers} on change and every {INTERVAL_SECONDS // 60} min, log {log}")
     return 0
