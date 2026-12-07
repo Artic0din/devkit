@@ -319,6 +319,183 @@ class ConvergenceTest(FleetTestCase):
         self.assertEqual(self.fleet.get("rex", "settings.json"), {"environmentName": "Europa", "chatWidth": 1200})
         self.assertEqual(self.fleet.get("ace", "settings.json"), {"environmentName": "Ace", "chatWidth": 1200})
 
+    def test_provider_instance_home_paths_translate_across_hosts_without_churn(self):
+        self.seed_in_sync()
+        max_home = str(self.fleet.home("max"))
+        max_opencode = str(self.fleet.home("max") / ".t3/tools/opencode/node_modules/.bin/opencode")
+        self.fleet.edit("max", "settings.json", T0 + 100, providerInstances={
+            "airouter": {
+                "driver": "opencode",
+                "config": {"binaryPath": max_opencode},
+                "environment": [{"name": "OPENCODE_CONFIG_CONTENT", "value": "{}"}],
+            },
+            "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": "claude", "homePath": max_home}},
+        })
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        for host in sync.FLEET:
+            expected_home = str(self.fleet.home(host))
+            expected_bin = str(self.fleet.home(host) / ".t3/tools/opencode/node_modules/.bin/opencode")
+            doc = self.fleet.get(host, "settings.json")
+            self.assertEqual(doc["providerInstances"]["airouter"]["config"]["binaryPath"], expected_bin)
+            self.assertEqual(doc["providerInstances"]["claudeAgent"]["config"]["binaryPath"], "claude")
+            self.assertEqual(doc["providerInstances"]["claudeAgent"]["config"]["homePath"], expected_home)
+        self.fleet.write_calls.clear()
+        for local in sync.FLEET:
+            rc, out = self.fleet.sync(local=local)
+            self.assertEqual((rc, changes(out)), (0, []))
+        self.assertEqual(self.fleet.write_calls, [])
+
+    def test_redacted_secret_flags_stay_local_and_never_clobber_peers(self):
+        self.seed_in_sync()
+        kodus_stored = {
+            "kodus": {
+                "enabled": True,
+                "oauth": {"clientId": "cid", "clientSecret": "", "clientSecretRedacted": True},
+                "transport": {
+                    "type": "http",
+                    "url": "https://kodus.example/mcp",
+                    "headers": [
+                        {"name": "x-team-key", "value": "", "sensitive": True, "valueRedacted": True},
+                        {"name": "x-null-key", "value": None, "valueRedacted": True},
+                    ],
+                },
+            }
+        }
+        airouter_stored = {
+            "airouter": {
+                "driver": "opencode",
+                "environment": [{"name": "AIROUTER_API_KEY", "value": "", "sensitive": True, "valueRedacted": True}],
+            }
+        }
+        self.fleet.edit("max", "settings.json", T0 + 100, mcpServers=kodus_stored, providerInstances=airouter_stored)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["oauth"]["clientSecretRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1]["valueRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["providerInstances"]["airouter"]["environment"][0]["valueRedacted"])
+        self.assertNotIn("clientSecretRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["oauth"])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["providerInstances"]["airouter"]["environment"][0])
+
+        kodus_plus = {
+            **self.fleet.get("rex", "settings.json")["mcpServers"],
+            "sosumi": {"enabled": True, "transport": {"type": "http", "url": "https://sosumi.ai/mcp", "headers": []}},
+        }
+        self.fleet.edit("rex", "settings.json", T0 + 200, mcpServers=kodus_plus)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["oauth"]["clientSecretRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+        self.assertTrue(self.fleet.get("max", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][1]["valueRedacted"])
+        self.assertIn("sosumi", self.fleet.get("max", "settings.json")["mcpServers"])
+        self.assertNotIn("valueRedacted", self.fleet.get("rex", "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0])
+
+        rex_doc = self.fleet.get("rex", "settings.json")
+        rex_doc["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"] = True
+        self.fleet.put("rex", "settings.json", rex_doc, T0 + 300)
+        self.fleet.write_calls.clear()
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual((rc, changes(out)), (0, []))
+        self.assertEqual(self.fleet.write_calls, [])
+
+    def test_redacted_flags_restore_in_unnamed_and_duplicate_named_lists(self):
+        existing = {
+            "srv": {
+                "items": [
+                    {"value": "", "sensitive": True, "valueRedacted": True},
+                    {"value": "", "sensitive": True, "valueRedacted": False},
+                ],
+                "headers": [
+                    {"name": "x-key", "value": "", "sensitive": True, "valueRedacted": True},
+                    {"name": "x-key", "value": "", "sensitive": True, "valueRedacted": False},
+                ],
+            }
+        }
+        stripped = sync.strip_redacted_flags(existing)
+        restored = sync.restore_redacted_flags(stripped, existing)
+        self.assertEqual(restored, existing)
+
+    def test_removing_first_duplicate_header_keeps_surviving_headers_secret_flag(self):
+        existing = {
+            "srv": {
+                "headers": [
+                    {"name": "x-token", "value": "plain"},
+                    {"name": "x-token", "value": "", "sensitive": True, "valueRedacted": True},
+                ]
+            }
+        }
+        synced = {
+            "srv": {
+                "headers": [
+                    {"name": "x-token", "value": "", "sensitive": True},
+                ]
+            }
+        }
+        restored = sync.restore_redacted_flags(synced, existing)
+        self.assertEqual(
+            restored["srv"]["headers"],
+            [{"name": "x-token", "value": "", "sensitive": True, "valueRedacted": True}],
+        )
+
+    def test_legacy_shared_provider_path_from_later_fleet_host_migrates_to_portable_home(self):
+        ace_opencode = str(self.fleet.home("ace") / ".t3/tools/opencode/node_modules/.bin/opencode")
+        legacy_providers = {
+            "airouter": {
+                "driver": "opencode",
+                "config": {"binaryPath": ace_opencode},
+                "environment": [{"name": "AIROUTER_API_KEY", "value": "", "sensitive": True, "valueRedacted": True}],
+            }
+        }
+        legacy_hash = sync.digest(legacy_providers)
+        for host in sync.FLEET:
+            self.fleet.put(host, "settings.json", {"providerInstances": legacy_providers}, T0)
+            self.fleet.put(host, "client-settings.json", {"fontSizeCode": 13}, T0)
+            self.fleet.put(host, "fleet-sync-state.json", {
+                "settings.json": {"providerInstances": {"hash": legacy_hash, "v": 1, "at": float(T0)}},
+                "client-settings.json": {"fontSizeCode": {"hash": sync.digest(13), "v": 1, "at": float(T0)}},
+            }, T0)
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        for host in sync.FLEET:
+            expected = str(self.fleet.home(host) / ".t3/tools/opencode/node_modules/.bin/opencode")
+            doc = self.fleet.get(host, "settings.json")
+            self.assertEqual(doc["providerInstances"]["airouter"]["config"]["binaryPath"], expected)
+            self.assertTrue(doc["providerInstances"]["airouter"]["environment"][0]["valueRedacted"])
+
+    def test_upgrade_from_pre_normalization_state_hashes_does_not_overwrite_newer_peer_edit(self):
+        kodus_old = {
+            "kodus": {
+                "enabled": True,
+                "transport": {
+                    "type": "http",
+                    "url": "https://kodus.example/mcp",
+                    "headers": [{"name": "x-team-key", "value": "", "sensitive": True, "valueRedacted": True}],
+                },
+            }
+        }
+        kodus_new = {
+            **kodus_old,
+            "sosumi": {"enabled": True, "transport": {"type": "http", "url": "https://sosumi.ai/mcp", "headers": []}},
+        }
+        self.seed_in_sync({"mcpServers": kodus_old})
+        legacy_hash = sync.digest(kodus_old)
+        for host in sync.FLEET:
+            state_path = self.fleet.path(host, "fleet-sync-state.json")
+            state = json.loads(state_path.read_text())
+            state["settings.json"]["mcpServers"]["hash"] = legacy_hash
+            state_path.write_text(json.dumps(state))
+        # rex edits mcpServers earlier, while max's file mtime was bumped later without changing mcpServers.
+        self.fleet.edit("rex", "settings.json", T0 + 100, mcpServers=kodus_new)
+        self.fleet.edit("max", "settings.json", T0 + 200, environmentName="Metis")
+        rc, out = self.fleet.sync(local="max")
+        self.assertEqual(rc, 0, out)
+        for host in sync.FLEET:
+            self.assertIn("sosumi", self.fleet.get(host, "settings.json")["mcpServers"])
+            self.assertTrue(self.fleet.get(host, "settings.json")["mcpServers"]["kodus"]["transport"]["headers"][0]["valueRedacted"])
+
     def test_legacy_environment_name_in_sync_state_is_ignored_and_does_not_block_writes(self):
         self.seed_in_sync({"chatWidth": 900})
         names = {"max": "Max", "rex": "Rex", "ace": "Ace"}

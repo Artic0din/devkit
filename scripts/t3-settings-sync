@@ -99,6 +99,14 @@ HOST_ONLY_KEYS: dict[str, frozenset[str]] = {
         "previousWorktreesDirectories",
     }),
 }
+# Keys whose HOME-rooted paths translate via ~/ across macOS (/Users/...) and Linux (/home/...).
+HOME_PATH_KEYS: dict[str, frozenset[str]] = {
+    "settings.json": frozenset({"providerInstances"}),
+}
+# Keys containing per-host secret-presence flags (e.g. valueRedacted) that stay local to each host.
+REDACTED_FLAG_KEYS: dict[str, frozenset[str]] = {
+    "settings.json": frozenset({"mcpServers", "providerInstances"}),
+}
 MISSING = object()  # a key or file that does not exist, distinct from a JSON null
 
 # Runs on each host (python3 -I - over ssh, or locally) with /usr/bin/python3 3.9+, so no newer syntax.
@@ -206,6 +214,7 @@ def read_host():
             files[name] = {"text": text, "rawHash": raw_digest(text), "mtime": path.stat().st_mtime if text is not None else start}
         state = json.loads(read_text(STATE) or "{}")
     result = {
+        "home": str(HOME),
         "files": files,
         "state": state,
         "projects": project_rows(),
@@ -376,6 +385,112 @@ def resolve_project_keys(rows: list[tuple] | list[list]) -> dict[str, str]:
     return resolved
 
 
+def portable_home_paths(value: object, home: str) -> object:
+    prefix = home.rstrip("/")
+    if not prefix:
+        return value
+    if isinstance(value, str):
+        if value == prefix:
+            return "~"
+        if value.startswith(prefix + "/"):
+            return "~" + value[len(prefix):]
+        return value
+    if isinstance(value, list):
+        return [portable_home_paths(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {k: portable_home_paths(v, prefix) for k, v in value.items()}
+    return value
+
+
+def expand_home_paths(value: object, home: str) -> object:
+    prefix = home.rstrip("/")
+    if not prefix:
+        return value
+    if isinstance(value, str):
+        if value == "~":
+            return prefix
+        if value.startswith("~/"):
+            return prefix + value[1:]
+        return value
+    if isinstance(value, list):
+        return [expand_home_paths(item, prefix) for item in value]
+    if isinstance(value, dict):
+        return {k: expand_home_paths(v, prefix) for k, v in value.items()}
+    return value
+
+
+def has_portable_home_path(value: object) -> bool:
+    if isinstance(value, str):
+        return value == "~" or value.startswith("~/")
+    if isinstance(value, list):
+        return any(has_portable_home_path(item) for item in value)
+    if isinstance(value, dict):
+        return any(has_portable_home_path(v) for v in value.values())
+    return False
+
+
+def strip_redacted_flags(value: object) -> object:
+    if isinstance(value, list):
+        return [strip_redacted_flags(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: strip_redacted_flags(v)
+            for k, v in value.items()
+            if not (isinstance(v, bool) and k.endswith("Redacted"))
+        }
+    return value
+
+
+def restore_redacted_flags(synced: object, existing: object) -> object:
+    if isinstance(synced, dict):
+        out = {}
+        old = existing if isinstance(existing, dict) else {}
+        for k, v in synced.items():
+            out[k] = restore_redacted_flags(v, old.get(k))
+        for k, v in old.items():
+            if not (isinstance(v, bool) and k.endswith("Redacted")):
+                continue
+            if k == "valueRedacted":
+                if out.get("sensitive") is not False and out.get("value") in (None, ""):
+                    out[k] = v
+            else:
+                base = k[:-len("Redacted")]
+                if not out.get(base):
+                    out[k] = v
+        return out
+    if isinstance(synced, list):
+        old_list = existing if isinstance(existing, list) else []
+        used: set[int] = set()
+        matched: list[object | None] = [None] * len(synced)
+        old_by_exact: dict[str, list[int]] = {}
+        for idx, old_item in enumerate(old_list):
+            old_by_exact.setdefault(digest(strip_redacted_flags(old_item)), []).append(idx)
+        for s_idx, item in enumerate(synced):
+            for o_idx in old_by_exact.get(digest(item), ()):
+                if o_idx not in used:
+                    used.add(o_idx)
+                    matched[s_idx] = old_list[o_idx]
+                    break
+        old_by_name: dict[str, list[int]] = {}
+        for idx, old_item in enumerate(old_list):
+            if idx not in used and isinstance(old_item, dict) and isinstance(old_item.get("name"), str):
+                old_by_name.setdefault(old_item["name"], []).append(idx)
+        for s_idx, item in enumerate(synced):
+            if matched[s_idx] is not None:
+                continue
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                for o_idx in old_by_name.get(item["name"], ()):
+                    if o_idx not in used:
+                        used.add(o_idx)
+                        matched[s_idx] = old_list[o_idx]
+                        break
+            elif s_idx < len(old_list) and s_idx not in used:
+                used.add(s_idx)
+                matched[s_idx] = old_list[s_idx]
+        return [restore_redacted_flags(item, old_item) for item, old_item in zip(synced, matched)]
+    return synced
+
+
 def defined(settings: dict, group: str) -> dict:
     value = settings.get(group)
     return value if isinstance(value, dict) else {}
@@ -416,9 +531,18 @@ class Host:
     projects: dict[str, str]
     version: str | None
     platform: str = "darwin"
+    home: str = ""
+    raw_flat: dict[tuple[str, str], object] = None  # pre-normalization values for legacy state hashes
+
+    def __post_init__(self) -> None:
+        if self.raw_flat is None:
+            self.raw_flat = {}
 
     def value(self, file: str, key: str) -> object:
         return self.flat.get((file, key), MISSING)
+
+    def raw_value(self, file: str, key: str) -> object:
+        return self.raw_flat.get((file, key), MISSING)
 
     def addressable(self, file: str, key: str) -> bool:
         if file in DESKTOP_FILES and self.platform != "darwin":
@@ -438,8 +562,14 @@ class Host:
         return self.state.get(file, {}).get(key) or NEVER
 
     def holds(self, file: str, key: str) -> bool:
-        """Unchanged since sync: this Mac holds the version its entry records."""
-        return not self.joining(file, key) and digest(self.value(file, key)) == self.entry(file, key)["hash"]
+        """Unchanged since sync: this host holds the version its entry records."""
+        if self.joining(file, key):
+            return False
+        recorded = self.entry(file, key)["hash"]
+        if digest(self.value(file, key)) == recorded:
+            return True
+        raw_val = self.raw_value(file, key)
+        return raw_val is not MISSING and digest(raw_val) == recorded
 
     def demoted(self, file: str, key: str) -> bool:
         """A joining Mac, or a value sync replaced here coming back from T3's stale in-memory copy."""
@@ -472,7 +602,9 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
     projects = resolve_project_keys(raw["projects"])
     reverse = {pid: canonical for canonical, pid in projects.items()}
     flat: dict[tuple[str, str], object] = {}
+    raw_flat: dict[tuple[str, str], object] = {}
     unmapped: list[str] = []
+    home = str(raw.get("home") or "")
     for file, doc in docs.items():
         if doc is MISSING or (file in DESKTOP_FILES and platform != "darwin"):
             continue
@@ -480,15 +612,25 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
             flat[(file, WHOLE)] = doc
             continue
         excluded = HOST_ONLY_KEYS.get(file, frozenset())
+        home_keys = HOME_PATH_KEYS.get(file, frozenset())
+        redacted_keys = REDACTED_FLAG_KEYS.get(file, frozenset())
         for key, value in doc.items():
             if key in excluded:
                 continue
             if file != "settings.json" or key not in PROJECT_GROUPS:
-                flat[(file, key)] = value
+                normalized = portable_home_paths(value, home) if key in home_keys else value
+                if key in redacted_keys:
+                    normalized = strip_redacted_flags(normalized)
+                flat[(file, key)] = normalized
+                if normalized != value:
+                    raw_flat[(file, key)] = value
                 continue
             for pid, entry in defined(doc, key).items():
                 if pid in reverse:
-                    flat[(file, f"{key}/{reverse[pid]}")] = entry
+                    normalized = strip_redacted_flags(entry) if key == "projectSettingsOverrides" else entry
+                    flat[(file, f"{key}/{reverse[pid]}")] = normalized
+                    if normalized != entry:
+                        raw_flat[(file, f"{key}/{reverse[pid]}")] = entry
                 else:
                     unmapped.append(f"{key}/{pid}")
     try:
@@ -504,7 +646,7 @@ def parse_host(name: str, raw: dict, before: float, after: float) -> Host:
         raw_hashes={f: raw["files"][f]["rawHash"] for f in FILES},
         state={f: e for f, e in raw["state"].items() if f in FILES and isinstance(e, dict)},
         wrote=raw["state"].get("_wrote") or {},
-        offset=offset, now=after, projects=projects, version=version, platform=platform,
+        offset=offset, now=after, projects=projects, version=version, platform=platform, home=home, raw_flat=raw_flat,
     )
 
 
@@ -525,7 +667,11 @@ def rank(host: Host, file: str, key: str, top: str | None, made: dict) -> tuple:
     """
     entry = host.entry(file, key)
     if host.holds(file, key):
-        return (1, -made[entry["hash"]], fleet_rank(host.name))
+        prefer_portable = (
+            key in HOME_PATH_KEYS.get(file, frozenset())
+            and not has_portable_home_path(host.value(file, key))
+        )
+        return (1, -made[entry["hash"]], prefer_portable, fleet_rank(host.name))
     if host.demoted(file, key):
         return (3, host.value(file, key) is MISSING, fleet_rank(host.name))
     current = entry["hash"] == top or host.edited_at(file) > made.get(top, float("-inf"))
@@ -580,9 +726,14 @@ def reconcile(hosts: list[Host]) -> tuple[dict, dict, set[str]]:
             continue
         value = winner.value(file, key)
         synced = digest(value)
-        if winner.holds(file, key):  # Macs holding this value may have saved it apart: keep the latest
-            version = max(h.entry(file, key)["v"] for h in parts if h.holds(file, key) and h.entry(file, key)["hash"] == synced)
-            at = made[synced]
+        if winner.holds(file, key):  # Hosts holding this value may have saved it apart: keep the latest
+            winner_hash = winner.entry(file, key)["hash"]
+            holders = [
+                h for h in parts
+                if h.holds(file, key) and (digest(h.value(file, key)) == synced or h.entry(file, key)["hash"] == winner_hash)
+            ]
+            version = max(h.entry(file, key)["v"] for h in holders)
+            at = max(h.at(file, key) for h in holders)
         else:
             version, at = max(h.entry(file, key)["v"] for h in parts) + 1, winner.edited_at(file)
         for host in parts:
@@ -620,6 +771,8 @@ def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str
             return value
         return json.dumps(value, indent=2) + "\n"
     doc = {} if host.docs[file] is MISSING else dict(host.docs[file])
+    home_keys = HOME_PATH_KEYS.get(file, frozenset())
+    redacted_keys = REDACTED_FLAG_KEYS.get(file, frozenset())
     for key, (value, _) in changes.items():
         group, sep, canonical = key.partition("/")
         target = doc
@@ -629,7 +782,10 @@ def render(host: Host, file: str, changes: dict[str, tuple[object, str]]) -> str
         if value is MISSING:
             target.pop(key, None)
         else:
-            target[key] = value
+            rendered = expand_home_paths(value, host.home) if target is doc and key in home_keys else value
+            if (target is doc and key in redacted_keys) or (target is not doc and group == "projectSettingsOverrides"):
+                rendered = restore_redacted_flags(rendered, target.get(key))
+            target[key] = rendered
     return json.dumps(doc, indent=2) + "\n"
 
 
