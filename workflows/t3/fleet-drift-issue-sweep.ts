@@ -88,7 +88,9 @@ export interface HostProbe {
   readonly configDirtyCount: number;
   readonly sweepBlockedCount: number;
   readonly sweepTotalCount: number;
+  readonly sweepError?: string | null;
   readonly fleetSyncActive: boolean | null;
+  readonly fleetSyncError?: string | null;
   readonly t3ServiceHealthy: boolean | null;
   readonly t3CliVersion: string | null;
   readonly t3ServiceVersion: string | null;
@@ -580,7 +582,9 @@ out = {
     "configDirtyCount": 0,
     "sweepBlockedCount": 0,
     "sweepTotalCount": 0,
+    "sweepError": None,
     "fleetSyncActive": None,
+    "fleetSyncError": None,
     "t3ServiceHealthy": None,
     "t3CliVersion": None,
     "t3ServiceVersion": None,
@@ -639,8 +643,11 @@ if sweep.is_file():
                 blocked += 1
         out["sweepBlockedCount"] = blocked
         out["sweepTotalCount"] = total
-    except Exception:
-        pass
+        if res.returncode != 0:
+            err_msg = (res.stderr or res.stdout).strip().splitlines()[:1]
+            out["sweepError"] = f"exit {res.returncode}: {err_msg[0]}" if err_msg else f"exit {res.returncode}"
+    except Exception as exc:
+        out["sweepError"] = str(exc)[:180]
 
 rt = home / ".t3" / "userdata" / "server-runtime.json"
 rt_data = None
@@ -659,8 +666,11 @@ if sys.platform == "linux":
     try:
         r = subprocess.run(["systemctl", "--user", "is-active", "fleet-sync.timer"], capture_output=True, text=True, timeout=10)
         out["fleetSyncActive"] = r.returncode == 0 and r.stdout.strip() == "active"
-    except Exception:
-        pass
+        if r.returncode != 0 and "inactive" not in r.stdout.strip() and r.stderr.strip():
+            out["fleetSyncError"] = r.stderr.strip().splitlines()[0][:160]
+    except Exception as exc:
+        out["fleetSyncActive"] = False
+        out["fleetSyncError"] = str(exc)[:160]
     try:
         r = subprocess.run(["systemctl", "--user", "is-active", "t3code.service"], capture_output=True, text=True, timeout=10)
         out["t3ServiceHealthy"] = (r.returncode == 0 and r.stdout.strip() == "active") or rt_pid_alive
@@ -672,7 +682,13 @@ else:
         if r.returncode == 0:
             out["fleetSyncActive"] = "com.metisary.fleet-sync" in r.stdout
             out["t3ServiceHealthy"] = ("com.t3tools.t3code.service" in r.stdout) or rt_pid_alive
-    except Exception:
+        else:
+            out["fleetSyncActive"] = False
+            out["fleetSyncError"] = f"launchctl exit {r.returncode}"
+            out["t3ServiceHealthy"] = rt_pid_alive
+    except Exception as exc:
+        out["fleetSyncActive"] = False
+        out["fleetSyncError"] = str(exc)[:160]
         out["t3ServiceHealthy"] = rt_pid_alive
 
 if rt_pid_alive and isinstance(rt_data, dict):
@@ -723,8 +739,13 @@ function probeHost(host: DriftHostConfig): HostProbe {
       configDirtyCount: typeof parsed.configDirtyCount === "number" ? parsed.configDirtyCount : 0,
       sweepBlockedCount: typeof parsed.sweepBlockedCount === "number" ? parsed.sweepBlockedCount : 0,
       sweepTotalCount: typeof parsed.sweepTotalCount === "number" ? parsed.sweepTotalCount : 0,
+      sweepError: typeof parsed.sweepError === "string" && parsed.sweepError ? parsed.sweepError : null,
       fleetSyncActive:
         typeof parsed.fleetSyncActive === "boolean" ? parsed.fleetSyncActive : null,
+      fleetSyncError:
+        typeof parsed.fleetSyncError === "string" && parsed.fleetSyncError
+          ? parsed.fleetSyncError
+          : null,
       t3ServiceHealthy:
         typeof parsed.t3ServiceHealthy === "boolean" ? parsed.t3ServiceHealthy : null,
       t3CliVersion: normalizeT3Version(
@@ -788,14 +809,25 @@ export function evaluateHostHealth(
   if (probe.configDirtyCount > 0) {
     alerts.push(`~/Metisary/Enviroment/config dirty (${probe.configDirtyCount} file(s))`);
   }
+  if (probe.sweepError) {
+    alerts.push(`agent-sweep failed: ${probe.sweepError}`);
+  }
   if (probe.sweepBlockedCount > 0) {
     alerts.push(`agent-sweep reports ${probe.sweepBlockedCount} blocked leftover(s)`);
   }
-  if (probe.fleetSyncActive === false) {
-    alerts.push("fleet-sync scheduler is not active");
+  if (probe.fleetSyncActive === false || probe.fleetSyncError) {
+    alerts.push(
+      probe.fleetSyncError
+        ? `fleet-sync scheduler unavailable (${probe.fleetSyncError})`
+        : "fleet-sync scheduler is not active"
+    );
+  } else if (probe.fleetSyncActive === null) {
+    alerts.push("fleet-sync scheduler status could not be verified");
   }
   if (probe.t3ServiceHealthy === false) {
     alerts.push("T3 Code service is not running");
+  } else if (probe.t3ServiceHealthy === null) {
+    alerts.push("T3 Code service health could not be verified");
   }
   const cliVer = normalizeT3Version(probe.t3CliVersion);
   const svcVer = normalizeT3Version(probe.t3ServiceVersion);
@@ -817,6 +849,9 @@ export function computeDriftFingerprint(
 ): string {
   const canonical = {
     untriaged: issues.untriaged.map((i) => i.url).sort(),
+    readyForAgentByRepo: Object.entries(issues.readyForAgentByRepo).sort((a, b) =>
+      a[0].localeCompare(b[0])
+    ),
     coverageWarnings: [...issues.coverageWarnings].sort(),
     hosts: hosts
       .map((h) => ({
@@ -874,6 +909,13 @@ export function formatDriftMarkdown(
   }
 
   return lines.join("\n");
+}
+
+function localDateString(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 const fleetDriftIssueSweepWorkflow = workflow(
@@ -948,46 +990,81 @@ const fleetDriftIssueSweepWorkflow = workflow(
 
     const fingerprint = computeDriftFingerprint(issueSummary, hostEvals);
     const totalAlerts = hostEvals.reduce((acc, h) => acc + h.alerts.length, 0);
-
-    yield* step(
-      "save-state",
-      { returns: Schema.Void },
-      lastDriftStateEntry.set({
-        fingerprint,
-        recordedAt: new Date().toISOString(),
-        diskByHost: nextDiskByHost,
-      })
+    const totalReadyForAgent = Object.values(issueSummary.readyForAgentByRepo).reduce(
+      (acc, count) => acc + count,
+      0
     );
 
     if (!input.forceReport) {
+      if (prevFingerprint === fingerprint) {
+        yield* step(
+          "save-disk-baseline",
+          { returns: Schema.Void },
+          lastDriftStateEntry.set({
+            fingerprint,
+            recordedAt: new Date().toISOString(),
+            diskByHost: nextDiskByHost,
+          })
+        );
+        return yield* skip("no new fleet drift or untriaged issue changes since last sweep");
+      }
       if (
         issueSummary.untriaged.length === 0 &&
         issueSummary.coverageWarnings.length === 0 &&
-        totalAlerts === 0
+        totalAlerts === 0 &&
+        totalReadyForAgent === 0 &&
+        prevFingerprint === null
       ) {
+        yield* step(
+          "save-state",
+          { returns: Schema.Void },
+          lastDriftStateEntry.set({
+            fingerprint,
+            recordedAt: new Date().toISOString(),
+            diskByHost: nextDiskByHost,
+          })
+        );
         return yield* skip(`fleet healthy across ${hostEvals.length} host(s), 0 untriaged issues`);
-      }
-      if (prevFingerprint === fingerprint) {
-        return yield* skip("no new fleet drift or untriaged issue changes since last sweep");
       }
     }
 
     const summary = formatDriftMarkdown(issueSummary, hostEvals, runCfg.maxItemsPerGroup);
     yield* title(
-      `Fleet Drift: ${totalAlerts} host alert(s), ${issueSummary.untriaged.length} untriaged issue(s)`
+      `Fleet Drift: ${totalAlerts} host alert(s), ${issueSummary.untriaged.length} untriaged, ${totalReadyForAgent} ready-for-agent`
     );
 
     if (input.skipAsk) {
+      yield* step(
+        "save-state",
+        { returns: Schema.Void },
+        lastDriftStateEntry.set({
+          fingerprint,
+          recordedAt: new Date().toISOString(),
+          diskByHost: nextDiskByHost,
+        })
+      );
       return { fingerprint, summary, issueSummary, hostEvals };
     }
 
-    yield* ask("review-drift", {
+    const answer = yield* ask("review-drift", {
       kind: "driftDigest",
-      title: `Fleet Drift & Issue Queue (${totalAlerts} alert(s), ${issueSummary.untriaged.length} untriaged)`,
+      title: `Fleet Drift & Issue Queue (${totalAlerts} alert(s), ${issueSummary.untriaged.length} untriaged, ${totalReadyForAgent} ready)`,
       choices: ["acknowledge"],
       timeout: "18 hours",
       data: { summary, issueSummary, hostEvals },
     });
+
+    if (!Option.isNone(answer)) {
+      yield* step(
+        "save-state",
+        { returns: Schema.Void },
+        lastDriftStateEntry.set({
+          fingerprint,
+          recordedAt: new Date().toISOString(),
+          diskByHost: nextDiskByHost,
+        })
+      );
+    }
 
     return { fingerprint, summary, issueSummary, hostEvals };
   })
@@ -1002,7 +1079,8 @@ const dailyFleetDriftIssueSweepWorkflow = workflow(
     concurrency: 1,
   },
   Effect.fn(function* (tick, run) {
-    yield* title(`Fleet drift check ${tick.scheduledAt.slice(0, 10)}`);
+    const localDay = localDateString(new Date(tick.scheduledAt));
+    yield* title(`Fleet drift check ${localDay}`);
     yield* tags(["fleet", "drift", "daily"]);
 
     const configured = yield* step(
@@ -1018,7 +1096,7 @@ const dailyFleetDriftIssueSweepWorkflow = workflow(
       "start-drift-sweep",
       { returns: Schema.Struct({ runId: Schema.String, reused: Schema.Boolean }) },
       Effect.gen(function* () {
-        const dayPrefix = `fleet-drift-issue-sweep/${tick.scheduledAt.slice(0, 10)}/`;
+        const dayPrefix = `fleet-drift-issue-sweep/${localDay}/`;
         const existing = yield* runs({
           workflow: fleetDriftIssueSweepWorkflow,
           keyPrefix: dayPrefix,

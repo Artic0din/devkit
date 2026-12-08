@@ -129,7 +129,7 @@ const SweepInputSchema = Schema.Struct({
 
 const EscalationOptionSchema = Schema.Struct({
   id: Schema.String,
-  value: Schema.Union(Schema.String, Schema.Boolean),
+  value: Schema.Union([Schema.String, Schema.Boolean]),
 });
 
 const EscalationModelSchema = Schema.Struct({
@@ -515,10 +515,11 @@ function parseCheckNodes(contextNodes: ReadonlyArray<Record<string, unknown>>): 
       });
     } else if (ctx.__typename === "StatusContext") {
       const st = String(ctx.state ?? "").toUpperCase();
+      const isPending = st === "PENDING" || st === "EXPECTED";
       checks.push({
         name: String(ctx.context ?? ""),
-        status: st === "PENDING" ? "IN_PROGRESS" : "COMPLETED",
-        conclusion: st === "SUCCESS" ? "SUCCESS" : st === "PENDING" ? null : st,
+        status: isPending ? "IN_PROGRESS" : "COMPLETED",
+        conclusion: st === "SUCCESS" ? "SUCCESS" : isPending ? null : st,
         appSlug: null,
         databaseId: null,
       });
@@ -692,11 +693,18 @@ export function fetchOpenPrsForOwners(
               nodes?: Array<{ isResolved?: boolean }>;
             }
           | undefined;
-        let unresolvedThreadCount = (threadsConn?.nodes ?? []).filter(
-          (t) => t && t.isResolved === false
-        ).length;
+        let unresolvedThreadCount = 0;
         let incompleteCoverage = false;
         const notes: string[] = [];
+
+        if (!threadsConn || !Array.isArray(threadsConn.nodes)) {
+          incompleteCoverage = true;
+          notes.push("reviewThreads missing in GraphQL response");
+        } else {
+          unresolvedThreadCount = threadsConn.nodes.filter(
+            (t) => t && t.isResolved === false
+          ).length;
+        }
 
         if (threadsConn?.pageInfo?.hasNextPage) {
           if (threadsConn.pageInfo.endCursor) {
@@ -727,13 +735,22 @@ export function fetchOpenPrsForOwners(
                       pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
                       nodes?: Array<Record<string, unknown>>;
                     };
-                  };
+                  } | null;
                 };
               }>;
             }
           )?.nodes ?? [];
-        const contextsConn = commitNodes[0]?.commit?.statusCheckRollup?.contexts;
-        const checks = parseCheckNodes(contextsConn?.nodes ?? []);
+        const latestCommit = commitNodes[0]?.commit;
+        const rollup = latestCommit?.statusCheckRollup;
+        const contextsConn = rollup?.contexts;
+        const checks =
+          contextsConn && Array.isArray(contextsConn.nodes)
+            ? parseCheckNodes(contextsConn.nodes)
+            : [];
+        if (!latestCommit || (rollup !== null && rollup !== undefined && (!contextsConn || !Array.isArray(contextsConn.nodes)))) {
+          incompleteCoverage = true;
+          notes.push("statusCheckRollup missing in GraphQL response");
+        }
 
         if (contextsConn?.pageInfo?.hasNextPage) {
           const headOid = String(node.headRefOid ?? "");
@@ -796,6 +813,7 @@ export function fetchOpenPrsForOwners(
 
 const FAILING_CONCLUSIONS = new Set([
   "FAILURE",
+  "CANCELLED",
   "TIMED_OUT",
   "STARTUP_FAILURE",
   "ACTION_REQUIRED",
@@ -921,11 +939,12 @@ export function classifyPullRequests(
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
   for (const pr of nonDraft) {
-    const activeFailing = pr.checks.filter(
-      (c) =>
-        c.conclusion !== null &&
-        FAILING_CONCLUSIONS.has(c.conclusion) &&
-        !isIgnoredCheck(pr.repository, c.name, cfg)
+    // Evaluate security failures before ignored-check filtering so ignore lists can never silence P0 security alerts.
+    const allFailing = pr.checks.filter(
+      (c) => c.conclusion !== null && FAILING_CONCLUSIONS.has(c.conclusion)
+    );
+    const activeFailing = allFailing.filter(
+      (c) => !isIgnoredCheck(pr.repository, c.name, cfg)
     );
     const pendingChecks = pr.checks.filter(
       (c) =>
@@ -944,7 +963,12 @@ export function classifyPullRequests(
         !billingHaltedCheckKeys.has(billingCheckKey(pr.repository, c.databaseId))
     );
 
-    const securityFails = realFails.filter((c) => isSecurityCheck(c.name, cfg));
+    const securityFails = allFailing.filter(
+      (c) =>
+        isSecurityCheck(c.name, cfg) &&
+        (c.databaseId === null ||
+          !billingHaltedCheckKeys.has(billingCheckKey(pr.repository, c.databaseId)))
+    );
 
     const baseItem = (failingChecks: readonly string[], reason: string): ClassifiedPrItem => ({
       repository: pr.repository,
@@ -989,15 +1013,19 @@ export function classifyPullRequests(
       continue;
     }
 
-    if (pr.unresolvedThreadCount > 0 || pr.reviewDecision === "CHANGES_REQUESTED") {
-      reviewWaiting.push(
-        baseItem(
-          [],
-          pr.unresolvedThreadCount > 0
-            ? `${pr.unresolvedThreadCount} unresolved review thread(s)${billingFails.length > 0 ? " (Actions billing halted)" : ""}`
-            : `Changes requested${billingFails.length > 0 ? " (Actions billing halted)" : ""}`
-        )
-      );
+    if (
+      pr.unresolvedThreadCount > 0 ||
+      pr.reviewDecision === "CHANGES_REQUESTED" ||
+      pr.reviewDecision === "REVIEW_REQUIRED"
+    ) {
+      const suffix = billingFails.length > 0 ? " (Actions billing halted)" : "";
+      const reviewReason =
+        pr.unresolvedThreadCount > 0
+          ? `${pr.unresolvedThreadCount} unresolved review thread(s)${suffix}`
+          : pr.reviewDecision === "CHANGES_REQUESTED"
+            ? `Changes requested${suffix}`
+            : `Review approval required${suffix}`;
+      reviewWaiting.push(baseItem([], reviewReason));
       continue;
     }
 
@@ -1107,6 +1135,7 @@ export function formatDigestMarkdown(digest: SweepDigest, maxPerGroup: number): 
   };
 
   pushGroup("P0 Security Failures", digest.securityFailures);
+  pushGroup("GitHub Actions Billing Halted", digest.billingHaltedPrs);
   pushGroup("Failing CI", digest.failingCi);
   pushGroup("Review Feedback Waiting", digest.reviewWaiting);
   pushGroup("Ready to Merge", digest.readyToMerge);
@@ -1139,6 +1168,13 @@ function buildInvestigationBrief(topFailure: ClassifiedPrItem): string {
     "",
     "Return the exact root cause and a single concrete next fix action.",
   ].join("\n");
+}
+
+function localDateString(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 const morningPrCiSweepWorkflow = workflow(
@@ -1209,18 +1245,17 @@ const morningPrCiSweepWorkflow = workflow(
 
     const fingerprint = computeDigestFingerprint(digest);
 
-    yield* step(
-      "save-snapshot",
-      { returns: Schema.Void },
-      lastSnapshotEntry.set({
-        fingerprint,
-        recordedAt: new Date().toISOString(),
-        totalOpenNonDraft: digest.totalOpenNonDraft,
-      })
-    );
-
     if (!input.forceReport) {
       if (!hasActionableItems(digest)) {
+        yield* step(
+          "save-snapshot",
+          { returns: Schema.Void },
+          lastSnapshotEntry.set({
+            fingerprint,
+            recordedAt: new Date().toISOString(),
+            totalOpenNonDraft: digest.totalOpenNonDraft,
+          })
+        );
         return yield* skip(`0 actionable PRs out of ${digest.totalOpenNonDraft} scanned`);
       }
       if (prevFingerprint === fingerprint) {
@@ -1234,6 +1269,15 @@ const morningPrCiSweepWorkflow = workflow(
     );
 
     if (input.skipAsk) {
+      yield* step(
+        "save-snapshot",
+        { returns: Schema.Void },
+        lastSnapshotEntry.set({
+          fingerprint,
+          recordedAt: new Date().toISOString(),
+          totalOpenNonDraft: digest.totalOpenNonDraft,
+        })
+      );
       return { fingerprint, summary, digest };
     }
 
@@ -1250,6 +1294,18 @@ const morningPrCiSweepWorkflow = workflow(
       timeout: "18 hours",
       data: { summary, digest },
     });
+
+    if (!Option.isNone(answer)) {
+      yield* step(
+        "save-snapshot",
+        { returns: Schema.Void },
+        lastSnapshotEntry.set({
+          fingerprint,
+          recordedAt: new Date().toISOString(),
+          totalOpenNonDraft: digest.totalOpenNonDraft,
+        })
+      );
+    }
 
     if (Option.isNone(answer) || answer.value.choice !== "investigate-top-failure" || !topFailure) {
       return { fingerprint, summary, escalated: false };
@@ -1281,7 +1337,8 @@ const dailyMorningPrCiSweepWorkflow = workflow(
     concurrency: 1,
   },
   Effect.fn(function* (tick, run) {
-    yield* title(`Morning PR sweep ${tick.scheduledAt.slice(0, 10)}`);
+    const localDay = localDateString(new Date(tick.scheduledAt));
+    yield* title(`Morning PR sweep ${localDay}`);
     yield* tags(["github", "prs", "daily"]);
 
     const configured = yield* step(
@@ -1297,7 +1354,7 @@ const dailyMorningPrCiSweepWorkflow = workflow(
       "start-sweep",
       { returns: Schema.Struct({ runId: Schema.String, reused: Schema.Boolean }) },
       Effect.gen(function* () {
-        const dayPrefix = `morning-pr-ci-sweep/${tick.scheduledAt.slice(0, 10)}/`;
+        const dayPrefix = `morning-pr-ci-sweep/${localDay}/`;
         const existing = yield* runs({ workflow: morningPrCiSweepWorkflow, keyPrefix: dayPrefix });
         const active = existing.find(
           (r) => r.status === "running" || r.status === "waiting" || r.status === "paused"

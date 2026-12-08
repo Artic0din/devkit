@@ -17,7 +17,12 @@ globalThis.Schema = {
   NullOr: (inner) => ({ _kind: "NullOr", inner }),
   optional: (inner) => ({ _kind: "optional", inner }),
   Record: (k, v) => ({ _kind: "Record", k, v }),
-  Union: (...members) => ({ _kind: "Union", members }),
+  Union: (members) => {
+    if (!Array.isArray(members)) {
+      throw new TypeError("Schema.Union requires an array of schemas");
+    }
+    return { _kind: "Union", members };
+  },
 };
 
 const makeEff = (tag, payload = {}) => {
@@ -89,6 +94,7 @@ globalThis.Effect = {
 };
 globalThis.Option = {
   isNone: (x) => x == null || x._tag === "None",
+  isSome: (x) => x != null && x._tag === "Some",
   getOrUndefined: (x) => (x && x._tag === "Some" ? x.value : undefined),
 };
 globalThis.Duration = {};
@@ -371,6 +377,69 @@ const silo = await import(pathToFileURL(path.join(repoRoot, "workflows/t3/silo-c
     "different billing-halted PRs in same repo must produce distinct fingerprints"
   );
 
+  const md = prSweep.formatDigestMarkdown(billingOnlyA, 5);
+  assert.match(md, /GitHub Actions Billing Halted/);
+  assert.match(md, /OwnerA\/app#50/);
+
+  // Security checks cannot be silenced by ignoredCheckNames; REVIEW_REQUIRED, EXPECTED, CANCELLED handled properly
+  const edgeCfg = prSweep.parseSweepConfig({
+    owners: ["OwnerA"],
+    ignoredCheckNames: ["Secret scan"],
+  });
+  const edgeDigest = prSweep.classifyPullRequests(
+    [
+      {
+        repository: "OwnerA/sec",
+        number: 1,
+        title: "Ignored security check must still be P0",
+        url: "https://github.com/OwnerA/sec/pull/1",
+        author: "OwnerA",
+        isDraft: false,
+        updatedAt: "2026-12-06T00:00:00Z",
+        headRefOid: "s1",
+        mergeStateStatus: "UNSTABLE",
+        reviewDecision: null,
+        unresolvedThreadCount: 0,
+        checks: [{ name: "Secret scan", status: "COMPLETED", conclusion: "FAILURE", appSlug: "github-actions", databaseId: 1 }],
+      },
+      {
+        repository: "OwnerA/rev",
+        number: 2,
+        title: "Needs required approval",
+        url: "https://github.com/OwnerA/rev/pull/2",
+        author: "OwnerA",
+        isDraft: false,
+        updatedAt: "2026-12-06T00:00:00Z",
+        headRefOid: "s2",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "REVIEW_REQUIRED",
+        unresolvedThreadCount: 0,
+        checks: [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions", databaseId: 2 }],
+      },
+      {
+        repository: "OwnerA/can",
+        number: 3,
+        title: "Cancelled job",
+        url: "https://github.com/OwnerA/can/pull/3",
+        author: "OwnerA",
+        isDraft: false,
+        updatedAt: "2026-12-06T00:00:00Z",
+        headRefOid: "s3",
+        mergeStateStatus: "UNSTABLE",
+        reviewDecision: null,
+        unresolvedThreadCount: 0,
+        checks: [{ name: "Build", status: "COMPLETED", conclusion: "CANCELLED", appSlug: "github-actions", databaseId: 3 }],
+      },
+    ],
+    edgeCfg
+  );
+  assert.equal(edgeDigest.securityFailures.length, 1);
+  assert.equal(edgeDigest.reviewWaiting.length, 1);
+  assert.equal(edgeDigest.reviewWaiting[0].number, 2);
+  assert.equal(edgeDigest.failingCi.length, 1);
+  assert.equal(edgeDigest.failingCi[0].number, 3);
+  assert.equal(edgeDigest.readyToMerge.length, 0);
+
   // Brief frames untrusted PR metadata strictly as JSON data
   const brief = prSweep.buildInvestigationBrief(digest.failingCi[0]);
   assert.match(brief, /```json/);
@@ -619,6 +688,42 @@ const silo = await import(pathToFileURL(path.join(repoRoot, "workflows/t3/silo-c
       }),
     /must start with an alphanumeric/
   );
+
+  // readyForAgentByRepo changes must alter the drift fingerprint, and sweepError/null service health must alert
+  const fpQueue0 = driftSweep.computeDriftFingerprint(
+    { scannedCount: 0, untriaged: [], readyForAgentByRepo: {}, coverageWarnings: [] },
+    []
+  );
+  const fpQueue1 = driftSweep.computeDriftFingerprint(
+    { scannedCount: 1, untriaged: [], readyForAgentByRepo: { "OwnerA/app": 1 }, coverageWarnings: [] },
+    []
+  );
+  assert.notEqual(fpQueue0, fpQueue1, "ready-for-agent queue changes must change drift fingerprint");
+
+  const errEval = driftSweep.evaluateHostHealth(
+    {
+      key: "io",
+      label: "Io",
+      reachable: true,
+      error: null,
+      diskFreeGb: 200,
+      sqliteMb: 100,
+      configBranch: "main",
+      configDirtyCount: 0,
+      sweepBlockedCount: 0,
+      sweepTotalCount: 0,
+      sweepError: "timeout after 30s",
+      fleetSyncActive: null,
+      t3ServiceHealthy: null,
+      t3CliVersion: null,
+      t3ServiceVersion: null,
+    },
+    null,
+    { key: "io", label: "Io", sshAlias: null, os: "linux", diskFreeWarnGb: 15, diskDropWarnGb: 20, sqliteWarnMb: 2048 }
+  );
+  assert.ok(errEval.alerts.some((a) => a.includes("agent-sweep failed")));
+  assert.ok(errEval.alerts.some((a) => a.includes("fleet-sync scheduler status")));
+  assert.ok(errEval.alerts.some((a) => a.includes("T3 Code service health")));
 }
 
 // 4. Configured workflow execution in step-scope-enforcing harness (morning-pr-ci-sweep & fleet-drift-issue-sweep)
@@ -758,6 +863,16 @@ const silo = await import(pathToFileURL(path.join(repoRoot, "workflows/t3/silo-c
         tvosServerRepo: "~/Projects/silo-server",
       }),
     /destination-host absolute path/
+  );
+  assert.throws(
+    () =>
+      silo.parseSiloConfig({
+        siloServerRepo: "~/server",
+        augerTvosRepo: "~/tvos",
+        augerTizenRepo: "~/tizen",
+        tvosEnvironmentId: "env-1",
+      }),
+    /requires both "tvosProject" and "tvosServerRepo"/
   );
   const validSilo = silo.parseSiloConfig({
     siloServerRepo: "~/server",

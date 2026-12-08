@@ -214,7 +214,12 @@ globalThis.Schema = {
   NullOr: (inner) => ({ _kind: "NullOr", inner }),
   optional: (inner) => ({ _kind: "optional", inner }),
   Record: (k, v) => ({ _kind: "Record", k, v }),
-  Union: (...members) => ({ _kind: "Union", members }),
+  Union: (members) => {
+    if (!Array.isArray(members)) {
+      throw new TypeError("Schema.Union requires an array of schemas");
+    }
+    return { _kind: "Union", members };
+  },
 };
 
 const makeEff = (tag, payload = {}) => {

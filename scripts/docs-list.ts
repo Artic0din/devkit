@@ -11,6 +11,73 @@ const DOCS_DIR = join(repoDir, 'docs');
 
 const EXCLUDED_DIRS = new Set(['archive', 'research']);
 
+function parseYamlScalar(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner.length > 0 ? inner : null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === '~') {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseYamlFlowList(inline: string): { items: string[]; hasInvalid: boolean } {
+  const inner = inline.slice(1, -1).trim();
+  if (!inner) return { items: [], hasInvalid: false };
+  const rawItems: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote === '"') {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && quote === null) {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === quote) {
+      quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && quote === null) {
+      rawItems.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  rawItems.push(cur);
+  const items: string[] = [];
+  let hasInvalid = quote !== null;
+  for (const part of rawItems) {
+    const parsed = parseYamlScalar(part);
+    if (parsed === null) {
+      hasInvalid = true;
+    } else {
+      items.push(parsed);
+    }
+  }
+  return { items, hasInvalid };
+}
+
 function walkMarkdownFiles(dir: string, base: string = dir): string[] {
   const entries = readdirSync(dir, { withFileTypes: true });
   const files: string[] = [];
@@ -72,31 +139,18 @@ function extractMetadata(fullPath: string): {
       collectingField = 'read_when';
       const inline = rawLine.slice('read_when:'.length).trim();
       if (inline.startsWith('[') && inline.endsWith(']')) {
-        try {
-          const parsed = JSON.parse(inline.replace(/'/g, '"')) as unknown;
-          if (Array.isArray(parsed)) {
-            for (const value of parsed) {
-              if (value === null || value === undefined || String(value).trim() === '') {
-                hasEmptyReadWhen = true;
-              } else {
-                readWhen.push(String(value).trim());
-              }
-            }
-          }
-        } catch {
-          // ignore malformed inline arrays
+        const parsed = parseYamlFlowList(inline);
+        if (parsed.hasInvalid) {
+          hasEmptyReadWhen = true;
         }
+        readWhen.push(...parsed.items);
       }
       continue;
     }
 
     if (collectingField === 'read_when') {
       if (trimmed === '-' || trimmed.startsWith('- ')) {
-        const hint = trimmed
-          .slice(1)
-          .trim()
-          .replace(/^(['"])(.*)\1$/, '$2')
-          .trim();
+        const hint = parseYamlScalar(trimmed.slice(1));
         if (hint) {
           readWhen.push(hint);
         } else {
