@@ -53,6 +53,11 @@ def resolve_call(tool_name: str, tool_input: object) -> tuple[str, dict] | None:
             inner_name = inner_name.strip()
             if inner_name in TARGET_TOOLS:
                 inner_args = tool_input.get("arguments")
+                if isinstance(inner_args, str):
+                    try:
+                        inner_args = json.loads(inner_args)
+                    except ValueError:
+                        inner_args = None
                 return inner_name, inner_args if isinstance(inner_args, dict) else {}
     return None
 

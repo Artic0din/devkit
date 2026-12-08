@@ -80,10 +80,18 @@ esac\n`, { mode: 0o755 });
     composerCommand: [Bun.which("node"), adapter, "example/project", instance, name, display] };
   const env = { ...process.env, HOME: home, FLEET_CHROME: process.env.FLEET_CHROME || Bun.which("google-chrome")
       || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" };
-  // Seed a nested broken symlink + wrong-OS path and a real git repo to exercise inspectHygiene & inspectConfigRepo
+  // Seed a nested broken symlink + wrong-OS path, skill-attribution fixtures, and a real git repo
   const wrongPrefix = process.platform === "linux" ? "/Users/other" : "/home/other";
   await mkdir(join(home, ".agents/skills/nested-pkg/sub"), { recursive: true });
   await symlink(join(wrongPrefix, "missing-target"), join(home, ".agents/skills/nested-pkg/sub/broken"));
+  await mkdir(join(home, ".agents/skills/attr-bare"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/attr-bare/SKILL.md"), "Post comment:\nCreated with Claude.\n");
+  await mkdir(join(home, ".agents/skills/attr-fenced"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/attr-fenced/SKILL.md"), "```md\n> responding on behalf of user\n```\n");
+  await mkdir(join(home, ".agents/skills/attr-negated"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/attr-negated/SKILL.md"), "Never post a line saying responding on behalf of anyone.\n");
+  await mkdir(join(home, ".claude/skills"), { recursive: true });
+  await symlink("../../.agents/skills/attr-bare", join(home, ".claude/skills/attr-bare"));
   const repoDir = join(home, "config-repo");
   await mkdir(repoDir, { recursive: true });
   const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
@@ -113,6 +121,10 @@ esac\n`, { mode: 0o755 });
     inserted: name, insertedLabel: display, provider: instance, workspace });
   assert.equal(snapshot.hygiene.brokenSymlinks.length, 1);
   assert.equal(snapshot.hygiene.wrongOsHomePaths.length, 1);
+  assert.deepEqual(snapshot.hygiene.skillAttributionViolations, [
+    "attr-bare/SKILL.md",
+    "attr-fenced/SKILL.md",
+  ]);
   assert.equal(snapshot.configRepo.head, headSha);
   assert.equal(snapshot.configRepo.branch, "main");
   assert.equal(snapshot.configRepo.dirty, false);

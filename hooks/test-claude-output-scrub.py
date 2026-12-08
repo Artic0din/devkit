@@ -88,16 +88,44 @@ class ClaudeOutputScrubTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "")
 
+    def test_mixed_stdout_and_extra_fields_are_all_redacted(self) -> None:
+        fake_gh = "ghp_" + "M1n2O3p4Q5r6S7t8U9v0W1x2Y3z4A5b6C7d8"
+        fake_key = "sk-ant-" + "zyxwvutsrqponmlkjihgfedcba654321"
+        res = run_hook({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_response": {
+                "stdout": "clean stdout\n",
+                "stderr": "",
+                "output": f"token={fake_gh}",
+                "content": [{"text": f"key={fake_key}"}],
+            },
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        updated = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertNotIn(fake_gh, updated["output"])
+        self.assertIn("[REDACTED_", updated["output"])
+        self.assertNotIn(fake_key, updated["content"][0]["text"])
+        self.assertIn("[REDACTED_", updated["content"][0]["text"])
+
     def test_malformed_payload_replaces_output_with_placeholder(self) -> None:
-        for bad in ("not-json", {"tool_name": "Bash", "tool_response": {"stdout": 123, "stderr": ""}}):
-            res = run_hook(bad)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            out = json.loads(res.stdout)
-            self.assertEqual(out["decision"], "block")
-            self.assertEqual(
-                out["hookSpecificOutput"]["updatedToolOutput"],
-                {"stdout": "[REDACTED_OUTPUT]", "stderr": "", "interrupted": False},
-            )
+        for bad in (
+            "not-json",
+            {"tool_name": "Bash", "tool_response": {"stdout": 123, "stderr": ""}},
+            {"tool_name": ["Bash"], "tool_response": {"stdout": "secret", "stderr": ""}},
+            {"tool_name": None, "tool_response": {"stdout": "secret", "stderr": ""}},
+            {"tool_response": {"stdout": "secret", "stderr": ""}},
+        ):
+            with self.subTest(bad=bad):
+                res = run_hook(bad)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out = json.loads(res.stdout)
+                self.assertEqual(out["decision"], "block")
+                self.assertEqual(
+                    out["hookSpecificOutput"]["updatedToolOutput"],
+                    {"stdout": "[REDACTED_OUTPUT]", "stderr": "", "interrupted": False},
+                )
 
 
 if __name__ == "__main__":

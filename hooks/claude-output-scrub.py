@@ -19,6 +19,28 @@ def _load_scrub_module():
     return mod
 
 
+def _redact_value(value: object, scrub) -> tuple[object, bool]:
+    if isinstance(value, str):
+        return scrub.redact(value)
+    if isinstance(value, dict):
+        redacted = {}
+        changed = False
+        for k, v in value.items():
+            clean_v, item_changed = _redact_value(v, scrub)
+            redacted[k] = clean_v
+            changed = changed or item_changed
+        return redacted, changed
+    if isinstance(value, list):
+        redacted_list = []
+        changed = False
+        for item in value:
+            clean_item, item_changed = _redact_value(item, scrub)
+            redacted_list.append(clean_item)
+            changed = changed or item_changed
+        return redacted_list, changed
+    return value, False
+
+
 def _redact_response(response: object, scrub) -> tuple[object, bool, str, str]:
     """Return (updated_tool_output, changed, clean_stdout, clean_stderr) preserving response shape."""
     if isinstance(response, str):
@@ -30,22 +52,19 @@ def _redact_response(response: object, scrub) -> tuple[object, bool, str, str]:
             stderr = response.get("stderr", "")
             if not isinstance(stdout, str) or not isinstance(stderr, str):
                 raise ValueError("Bash stdout/stderr fields must be strings")
-            (clean_stdout, out_changed), (clean_stderr, err_changed) = (
-                scrub.redact(stdout),
-                scrub.redact(stderr),
-            )
-            updated = dict(response)
-            if "stdout" in response:
-                updated["stdout"] = clean_stdout
-            if "stderr" in response:
-                updated["stderr"] = clean_stderr
-            return updated, (out_changed or err_changed), clean_stdout, clean_stderr
+            updated, changed = _redact_value(response, scrub)
+            assert isinstance(updated, dict)
+            clean_stdout = updated.get("stdout", "") if "stdout" in updated else ""
+            clean_stderr = updated.get("stderr", "") if "stderr" in updated else ""
+            return updated, changed, clean_stdout, clean_stderr
         if "output" in response and isinstance(response["output"], str):
-            clean, changed = scrub.redact(response["output"])
-            return {**response, "output": clean}, changed, clean, ""
+            updated, changed = _redact_value(response, scrub)
+            assert isinstance(updated, dict)
+            return updated, changed, updated["output"], ""
         if "content" in response and isinstance(response["content"], str):
-            clean, changed = scrub.redact(response["content"])
-            return {**response, "content": clean}, changed, clean, ""
+            updated, changed = _redact_value(response, scrub)
+            assert isinstance(updated, dict)
+            return updated, changed, updated["content"], ""
     raise ValueError("Unsupported Claude Code Bash tool_response shape")
 
 
@@ -86,8 +105,10 @@ def main() -> int:
         raw_event = payload.get("hook_event_name")
         if raw_event in ("PostToolUse", "PostToolUseFailure"):
             event_name = raw_event
-        tool_name = str(payload.get("tool_name", ""))
-        if tool_name and tool_name != "Bash":
+        tool_name = payload.get("tool_name")
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValueError("Hook payload tool_name must be a non-empty string")
+        if tool_name != "Bash":
             return 0
         if event_name == "PostToolUseFailure":
             raw_err = payload.get("error")

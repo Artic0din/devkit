@@ -52,8 +52,12 @@ class T3FleetHostHookTest(unittest.TestCase):
         self.assert_blocked(run(deferred_call("delegate_task", {"task": "x", "target": {"model": "m"}})))
         self.assert_blocked(run(deferred_call("delegate_task", None)))
         self.assert_allowed(run(deferred_call("delegate_task", {"task": "x", "target": {"environmentId": HOST}})))
+        self.assert_allowed(run(deferred_call("delegate_task", json.dumps({"task": "x", "target": {"environmentId": HOST}}))))
+        self.assert_blocked(run(deferred_call("delegate_task", json.dumps({"task": "x"}))))
+        self.assert_blocked(run(deferred_call("delegate_task", "{not-json")))
         self.assert_blocked(run(deferred_call("t3_thread_launch", {"title": "x"})))
         self.assert_allowed(run(deferred_call("t3_thread_launch", {"title": "x", "environmentId": HOST})))
+        self.assert_allowed(run(deferred_call("t3_thread_launch", json.dumps({"title": "x", "environmentId": HOST}))))
         self.assert_allowed(run(deferred_call("t3_thread_read", {"threadId": "x"})))
         self.assert_allowed(run(deferred_call("create_threads", {"threads": [{"prompt": "x"}]})))
         # Non-string deferred tool names must not crash with TypeError

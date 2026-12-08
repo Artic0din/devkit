@@ -148,6 +148,10 @@ jobs:
           def has_nonempty_eli5(text):
               visible = html_comment.sub("", strip_fenced_blocks(text))
               for match in eli5.finditer(visible):
+                  same_line_match = re.search(r"\bELI5\b(.*)", match.group(0), re.IGNORECASE)
+                  same_line = same_line_match.group(1).lstrip(" \t:-#").strip() if same_line_match else ""
+                  if same_line and not issue_ref_line.match(same_line):
+                      return True
                   rest = visible[match.end():]
                   stops = []
                   m_atx = heading.search(rest)
