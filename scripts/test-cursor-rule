@@ -6,10 +6,10 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/config"
 cp "$src" "$tmp/scripts/cursor-rule"
 rule="$tmp/config/cursor.rules.mdc"
-printf '# Rules\nfirst\n' > "$tmp/AGENTS.MD"
+printf '# Rules\nfirst [guide](docs/agent-operations.md#t3-code-fleet)\n' > "$tmp/AGENTS.MD"
 
 "$tmp/scripts/cursor-rule"
-grep -q '^alwaysApply: true$' "$rule" && grep -q '^first$' "$rule" || { echo "FAIL: write"; exit 1; }
+grep -q '^alwaysApply: true$' "$rule" && grep -q '^first \[guide\](\.\./docs/agent-operations\.md#t3-code-fleet)$' "$rule" || { echo "FAIL: write or relative docs link rebase"; exit 1; }
 "$tmp/scripts/cursor-rule" --check >/dev/null || { echo "FAIL: check on current copy"; exit 1; }
 
 printf 'second\n' >> "$tmp/AGENTS.MD"
