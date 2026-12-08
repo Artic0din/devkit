@@ -404,8 +404,23 @@ class FleetSyncSyntheticTests(unittest.TestCase):
     def test_real_manifest_is_valid_and_has_no_private_skills(self) -> None:
         data = json.loads(MANIFEST_PATH.read_text())
         self.assertEqual(data["schemaVersion"], 1)
-        self.assertGreater(len(data["skills"]["crossOs"]), 100)
+        self.assertGreater(len(data["skills"]["crossOs"]), 80)
         self.assertEqual(len(data["skills"]["macosOnly"]), 11)
+        firecrawl_active = sorted(s for s in data["skills"]["crossOs"] if s.startswith("firecrawl"))
+        self.assertEqual(firecrawl_active, ["firecrawl", "firecrawl-crawl", "firecrawl-scrape", "firecrawl-search"])
+        expected_pruned_firecrawl = {
+            "firecrawl-agent", "firecrawl-alexandria", "firecrawl-business-contacts",
+            "firecrawl-company-directories", "firecrawl-competitive-intel", "firecrawl-dashboard-reporting",
+            "firecrawl-deep-research", "firecrawl-demo-walkthrough", "firecrawl-developer-index",
+            "firecrawl-download", "firecrawl-fantasy-sports", "firecrawl-interact",
+            "firecrawl-job-postings", "firecrawl-knowledge-base", "firecrawl-knowledge-ingest",
+            "firecrawl-lead-gen", "firecrawl-lead-research", "firecrawl-map",
+            "firecrawl-market-research", "firecrawl-monitor", "firecrawl-parse",
+            "firecrawl-qa", "firecrawl-research-index", "firecrawl-research-papers",
+            "firecrawl-seo-audit", "firecrawl-shop", "firecrawl-website-design-clone",
+            "firecrawl-workflows",
+        }
+        self.assertTrue(expected_pruned_firecrawl.issubset(set(data["skills"]["removed"])))
         all_names = set(data["skills"]["crossOs"]) | set(data["skills"]["macosOnly"]) | set(data["skills"]["removed"])
         self.assertNotIn("deploy-molt-nas", all_names)
         self.assertNotIn("s95c-tv", all_names)
@@ -706,6 +721,43 @@ class FleetSyncSyntheticTests(unittest.TestCase):
         res2 = self._run_sync("docker-box", "--apply")
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(res2.stdout.strip(), "", res2.stdout)
+
+    def test_agent_locations_reconciles_drifted_claude_hooks(self) -> None:
+        h_io = self.hosts["docker-box"][0]
+        # Seed config repo scripts/agent-locations and hooks/ inside the synthetic host home
+        cfg_root = h_io / "Metisary/Enviroment/config"
+        (cfg_root / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(__file__).with_name("agent-locations"), cfg_root / "scripts/agent-locations")
+        shutil.copy2(Path(__file__).with_name("canonical-paths.sh"), cfg_root / "scripts/canonical-paths.sh")
+        shutil.copytree(Path(__file__).resolve().parent.parent / "hooks", cfg_root / "hooks")
+        # Seed a drifted ~/.claude/settings.json lacking DevKit hooks
+        (h_io / ".claude").mkdir(parents=True, exist_ok=True)
+        (h_io / ".claude/settings.json").write_text(json.dumps({"model": "sonnet"}) + "\n", encoding="utf-8")
+        # Enable agentLocations in the synthetic manifest
+        manifest_data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest_data["agentLocations"] = {"enabled": True}
+        self.manifest.write_text(json.dumps(manifest_data) + "\n", encoding="utf-8")
+
+        plan = self._run_sync("docker-box", "--json")
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        plan_obj = json.loads(plan.stdout)
+        al_actions = [a for a in plan_obj["actions"] if a["kind"] == "run_agent_locations"]
+        self.assertEqual(len(al_actions), 1, plan_obj["actions"])
+        self.assertTrue(al_actions[0]["destructive"])
+
+        apply_res = self._run_sync("docker-box", "--apply")
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        settings_after = json.loads((h_io / ".claude/settings.json").read_text(encoding="utf-8"))
+        serialized = json.dumps(settings_after)
+        self.assertIn("t3-fleet-host.py", serialized)
+        self.assertIn("claude-output-scrub.py", serialized)
+        self.assertEqual(settings_after.get("model"), "sonnet")
+
+        # Subsequent plan should have 0 run_agent_locations actions
+        plan2 = self._run_sync("docker-box", "--json")
+        self.assertEqual(plan2.returncode, 0, plan2.stdout + plan2.stderr)
+        plan2_obj = json.loads(plan2.stdout)
+        self.assertEqual([a for a in plan2_obj["actions"] if a["kind"] == "run_agent_locations"], [])
 
 
 if __name__ == "__main__":

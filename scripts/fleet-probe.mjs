@@ -1,6 +1,6 @@
 // Invoked with Bun or Node 22+ on the host being measured. Only catalog identifiers leave the host.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -126,7 +126,68 @@ function inspectHygiene() {
     }
   }
 
-  return { brokenSymlinks: brokenSymlinks.sort(), wrongOsHomePaths: wrongOsHomePaths.sort() };
+  const skillAttributionViolations = [];
+  const attrRe = /\b(?:responding on behalf of|Created with (?:Claude|GPT|Gemini|Codex)|Generated with \[(?:Claude|Codex|ChatGPT|OpenAI|Gemini|Copilot|Cursor|Devin|Antigravity|AI)\b)/ig;
+  // Only a negation within the 5-word window immediately before the attribution phrase suppresses it.
+  const banPrefixRe = /\b(?:no|not|never|without|don't|ban\w*|forbid\w*|free of|strip|remove|avoid)\b(?:\W+\w+){0,4}\W*$/i;
+  const seenSkillFiles = new Set();
+  const skillScanDirs = [".agents/skills", ".claude/skills", ".codex/skills", ".gemini/config/skills"];
+  for (const relDir of skillScanDirs) {
+    const dirPath = join(home, relDir);
+    if (!existsSync(dirPath)) continue;
+    let entries;
+    try {
+      entries = readdirSync(dirPath).sort();
+    } catch {
+      skillAttributionViolations.push(`${relDir} (unreadable)`);
+      continue;
+    }
+    for (const name of entries) {
+      if (name.startsWith(".")) continue;
+      const skillMd = join(dirPath, name, "SKILL.md");
+      if (!existsSync(skillMd)) continue;
+      let canonical;
+      try {
+        canonical = realpathSync(skillMd);
+      } catch {
+        skillAttributionViolations.push(`${relDir}/${name}/SKILL.md (unreadable)`);
+        continue;
+      }
+      if (seenSkillFiles.has(canonical)) continue;
+      seenSkillFiles.add(canonical);
+      let rawText;
+      try {
+        rawText = readFileSync(skillMd, "utf8");
+      } catch {
+        skillAttributionViolations.push(`${relDir}/${name}/SKILL.md (unreadable)`);
+        continue;
+      }
+      // Strip backtick delimiters while preserving code-formatted banner instructions inside skills.
+      const text = rawText.replace(/`/g, "");
+      let flagged = false;
+      for (const line of text.split(/\r?\n/)) {
+        attrRe.lastIndex = 0;
+        let m;
+        while ((m = attrRe.exec(line)) !== null) {
+          const before = line.slice(0, m.index).split(/[.;:!?]/).pop() ?? "";
+          if (!banPrefixRe.test(before)) {
+            flagged = true;
+            break;
+          }
+        }
+        if (flagged) {
+          skillAttributionViolations.push(`${name}/SKILL.md`);
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    brokenSymlinks: brokenSymlinks.sort(),
+    wrongOsHomePaths: wrongOsHomePaths.sort(),
+    skillAttributionViolations: skillAttributionViolations.sort(),
+  };
 }
 
 function inspectConfigRepo(spec) {

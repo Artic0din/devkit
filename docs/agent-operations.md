@@ -63,18 +63,20 @@ hard rules and links here; tool-specific items migrate into the owning skill ove
 - Agent page reading, extraction and DOM interaction: prefer `obscura` MCP tools where that agent or project has them installed; see `tools.md#obscura`. Use Chrome for existing logins, local apps, visual acceptance and Chrome-specific compatibility. T3's managed browser is unchanged.
 - Ryan's Chrome: use available browser or computer-use tools; when mcporter is available, prefer its daemon-backed `chrome-devtools` relay and reuse one long-lived connection per task. Never open raw CDP/WebSocket connections or ad-hoc Puppeteer/CDP clients.
 - Private/history: local archives first; current question needs freshness check.
-- Secrets/API keys/live creds: `$keychain`.
+- Secrets/API keys/live creds: on macOS, read scoped items from Keychain via `security find-generic-password` (exact account + service, checking exit status and non-empty output); on headless Linux, use mode-`0600` token files or T3 Code `request_secret` (`delivery: "file"`). Never pass secrets on command lines or commit them.
 - macOS app profile/test: sign local bundle with matching Developer ID before launch. Never unsigned/ad-hoc against saved Keychain items.
-- New API key: store immediately in the macOS Keychain via `$keychain`. Temp file/env copies only current task.
+- New API key: store immediately in macOS Keychain (on macOS) or a mode-`0600` local credential file (on Linux). Temp file/env copies only current task.
+- Provider quota exhaustion: record reset windows with `scripts/provider-quota-cooldown set <provider> --until <ISO8601>` and check with `scripts/provider-quota-cooldown check <provider>` before dispatching a review or worker so agents do not repeatedly hit exhausted providers.
 - User-owned Gmail service login: pre-approved; use saved creds, no ask. Account creation, keys, permissions, other persistent access = separate actions.
 
 ### T3 Code fleet
 
-Max, Rex and Ace each run T3 Code and link to the other two with full access.
-T3's client load balancing (`loadBalancingEnabled`, per-host `loadBalancingWeights`) places only the threads Ryan starts from the composer, so any Mac can be the home host: the Mac running the parent thread.
+Metis (`max`), Europa (`rex`), Callisto (`ace`), and Io (`docker-box`, always-on headless Linux x64) each run T3 Code and link to the others with full access.
+T3's client load balancing (`loadBalancingEnabled`, per-host `loadBalancingWeights`) places only the threads Ryan starts from the composer, so any host can be the home host: the machine running the parent thread.
 An agent's `delegate_task` or `t3_thread_launch` call without an `environmentId` runs on the home host, whatever its load, and `create_threads` always runs there.
 Spread every thread you start across the fleet by load, so the home host keeps headroom for the parent and interactive work.
-`/Users/ryanfoyle/Metisary/Enviroment/config/hooks/t3-fleet-host.py`, installed by `/Users/ryanfoyle/Metisary/Enviroment/config/scripts/agent-locations install`, blocks Claude Code's `delegate_task` and `t3_thread_launch` calls until they name a host.
+`~/Metisary/Enviroment/config/hooks/t3-fleet-host.py`, installed by `~/Metisary/Enviroment/config/scripts/agent-locations install`, blocks Claude Code's direct and deferred (`mcp__t3-code__tool_call`) `delegate_task` and `t3_thread_launch` calls until they name a host.
+Run always-on T3 Code durable workflows and Linux/Docker workloads on Io (`docker-box`), dispatching macOS/Xcode/Simulator jobs to a linked Mac (`max`, `rex`, or `ace`).
 
 - Use the T3 tool for each job:
   - fleet capacity: `t3_environment_links`, then `t3_environment_read` per host;
@@ -122,7 +124,7 @@ Spread every thread you start across the fleet by load, so the home host keeps h
 - UI change PR: include before/after pictures. Sanitize first; no secrets, personal/private data, internal-only identifiers, or other sensitive content. Unsafe capture: state blocker; never upload.
 - PR/issue images and video: upload with the `gh` token, never a browser, computer use or a session cookie; uploads are permanent and inherit the repository's visibility.
   With `gh` 2.99.0 or later and push access to the repository, pass `--attach <file>` to `gh pr create|edit|comment` or `gh issue create|edit|comment`.
-  For any other body, such as a T3 `pull_request_*` call, a review or a release, run `/Users/ryanfoyle/Metisary/Enviroment/config/scripts/gh-upload -R <owner>/<repo> <file>...` with the target repository and paste the lines it prints: images as Markdown, and each video URL on its own line with a blank line before and after, so GitHub renders a player.
+  For any other body, such as a T3 `pull_request_*` call, a review or a release, run `~/Metisary/Enviroment/config/scripts/gh-upload -R <owner>/<repo> <file>...` with the target repository and paste the lines it prints: images as Markdown, and each video URL on its own line with a blank line before and after, so GitHub renders a player.
   Other file types, or an upload that still fails: a prerelease asset or the repository's approved artifact store.
   Never install or use the cookie-based `gh attach` extension (`sudosubin/gh-attach`).
 - Explicit land of own draft PR: ignore draft; mark ready if needed; continue.
@@ -155,7 +157,7 @@ Spread every thread you start across the fleet by load, so the home host keeps h
 - Where Kodus is configured, run `kodus review --prompt-only`; for a task-backed change, also `kodus pr business-validation` with the task ID or URL ([Kodus AI Agents guide](https://docs.kodus.io/en/how_to_use/cli/ai_agents)).
 - Reference the task so Kody can check the PR against it ([Kody business logic validation](https://docs.kodus.io/en/how_to_use/code_review/business_logic_validation), [feedback on suggestions](https://docs.kodus.io/en/how_to_use/code_review/learning/kody_learning)).
 - If `kodus` is still at "Checking authentication" after 15 seconds, stop it, use another reviewer, and record the gap.
-- When dispatching a read-only review subagent against a linked git worktree, export `git diff HEAD` (covering both staged and unstaged changes) plus non-secret untracked task files—excluding credentials, `.env`/key files, and redacting any secrets—to a unique per-review file under `/Users/ryanfoyle/Metisary/Enviroment/scratch/<tool>/<review-id>.diff` and pass that path; sandboxed subagents cannot follow a linked worktree's `.git` pointer outside the workspace.
+- When dispatching a read-only review subagent against a linked git worktree, export `git diff HEAD` (covering both staged and unstaged changes) plus non-secret untracked task files—excluding credentials, `.env`/key files, and redacting any secrets—to a unique per-review file under `~/Metisary/Enviroment/scratch/<tool>/<review-id>.diff` and pass that path; sandboxed subagents cannot follow a linked worktree's `.git` pointer outside the workspace.
 
 ## GitHub Actions quota fallback
 
@@ -196,7 +198,7 @@ Build and smoke-test that image on an appropriate available host instead of aski
 - Public GitHub body: never inline double-quoted text containing backticks, `$`, shell snippet, env name, or user text. Temp file + `cat <<'EOF'` + inspect + `--body-file`.
 - Secrets: never normal-shell `env`, `set`, `export -p`, broad secret regex dump. Query exact name only; redact value.
 - After secret/env handling, public `gh` write: unset token env where possible: `env -u GITHUB_TOKEN -u GH_TOKEN -u HOMEBREW_GITHUB_API_TOKEN ...`.
-- `security`: load `$keychain` first, always. Never hand-roll. Scope each read to an exact account and service; check `security`'s own exit status and require a non-empty value, because a locked keychain or missing item returns empty rather than failing. Never automate `unlock-keychain` or pass a keychain password on the command line.
+- `security` (macOS Keychain): scope each read to an exact account and service (`security find-generic-password -a <account> -s <service> -w`); check `security`'s own exit status and require a non-empty value, because a locked keychain or missing item returns empty rather than failing. Never automate `unlock-keychain` or pass a keychain password on the command line. On headless Linux or when macOS Keychain is locked over SSH, use a mode-`0600` credential file or T3 Code `request_secret` (`delivery: "file"`).
 
 ## Git
 

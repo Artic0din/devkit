@@ -177,17 +177,26 @@ def compare(policy: dict, snapshots: dict, *, notes: list[str] | None = None) ->
 
         if policy.get("checkHygiene"):
             hygiene = object_or_empty(s.get("hygiene"))
-            if "brokenSymlinks" not in hygiene or "wrongOsHomePaths" not in hygiene:
+            if (
+                "brokenSymlinks" not in hygiene
+                or "wrongOsHomePaths" not in hygiene
+                or "skillAttributionViolations" not in hygiene
+            ):
                 problems.append(f"UNVERIFIED {host} filesystem hygiene")
             else:
                 broken = hygiene.get("brokenSymlinks")
                 wrong_os = hygiene.get("wrongOsHomePaths")
+                attr_violations = hygiene.get("skillAttributionViolations")
                 if not isinstance(broken, list) or not isinstance(wrong_os, list):
                     raise ValueError("hygiene fields must be lists")
+                if not isinstance(attr_violations, list):
+                    raise ValueError("hygiene skillAttributionViolations must be a list")
                 if broken:
                     problems.append(f"DIFFERENT {host} broken symlinks: {broken}")
                 if wrong_os:
                     problems.append(f"DIFFERENT {host} wrong-OS home paths: {wrong_os}")
+                if attr_violations:
+                    problems.append(f"DIFFERENT {host} skill attribution violations: {attr_violations}")
 
         if "configRepo" in policy:
             repo_spec = policy["configRepo"]

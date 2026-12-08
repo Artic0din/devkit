@@ -171,7 +171,7 @@ class FourHostCrossOsFleetVerifier(unittest.TestCase):
                 "home": "/home/ryan" if is_linux else "/Users/ryanfoyle",
                 "hostname": name,
                 "workspace": ws,
-                "hygiene": {"brokenSymlinks": [], "wrongOsHomePaths": []},
+                "hygiene": {"brokenSymlinks": [], "wrongOsHomePaths": [], "skillAttributionViolations": []},
                 "configRepo": {"head": "abc1234", "branch": "main", "dirty": False, "originHead": "abc1234"},
                 "cli": {
                     "claudeAgent": "2.1.337 (Claude Code)",
@@ -289,6 +289,18 @@ class FourHostCrossOsFleetVerifier(unittest.TestCase):
         res = self.run_cli()
         self.assertEqual(res.returncode, 1)
         self.assertIn("platform for macosOnly skills", res.stdout)
+
+    def test_skill_attribution_violation_fails(self) -> None:
+        self.data["docker-box"]["hygiene"]["skillAttributionViolations"] = ["bad-skill/SKILL.md"]
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("docker-box skill attribution violations: ['bad-skill/SKILL.md']", res.stdout)
+
+    def test_missing_skill_attribution_key_marks_unverified(self) -> None:
+        del self.data["docker-box"]["hygiene"]["skillAttributionViolations"]
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("UNVERIFIED docker-box filesystem hygiene", res.stdout)
 
 
 if __name__ == "__main__":

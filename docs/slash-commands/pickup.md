@@ -8,9 +8,9 @@ read_when:
 Purpose: rehydrate context quickly when you start work.
 
 Steps:
-1) Read AGENTS.MD pointer + relevant docs (run `pnpm run docs:list` if present).
+1) Read AGENTS.MD pointer + relevant docs (run `bun scripts/docs-list.ts` in DevKit, or `pnpm run docs:list` if present).
 2) Repo state: `git status -sb`; check for local commits; confirm current branch/PR.
-3) CI/PR: `gh pr view <num> --comments --files` (or derive PR from branch) and note failing checks.
+3) CI/PR: `gh pr view <num> --json state,headRefOid,statusCheckRollup,reviewDecision,mergeStateStatus,comments,files` (or derive PR from branch) and note failing checks.
 4) tmux/processes: list sessions and attach if needed:
    - `tmux list-sessions`
    - If sessions exist: `tmux attach -t codex-shell` or `tmux capture-pane -p -J -t codex-shell:0.0 -S -200`
