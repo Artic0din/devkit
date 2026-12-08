@@ -958,4 +958,75 @@ const silo = await import(pathToFileURL(path.join(repoRoot, "workflows/t3/silo-c
   }
 }
 
+// 11. morning-pr-ci-sweep GraphQL search page size stays bounded, preserves 1000-PR cap, and classifies transient errors
+{
+  const src = fs.readFileSync(path.join(repoRoot, "workflows/t3/morning-pr-ci-sweep.ts"), "utf8");
+  const searchFirst = src.match(/search\(query:\s*\$searchQuery,\s*type:\s*ISSUE,\s*first:\s*(\d+)/);
+  assert.ok(searchFirst, "PR_SEARCH_QUERY must declare search(first: N)");
+  assert.ok(Number(searchFirst[1]) <= 25, `search(first: ${searchFirst[1]}) is too large for GitHub GraphQL`);
+  const threadsFirst = src.match(/reviewThreads\(first:\s*(\d+)\)/);
+  assert.ok(threadsFirst && Number(threadsFirst[1]) <= 50, "nested reviewThreads page size must be <= 50");
+  const contextsFirst = src.match(/contexts\(first:\s*(\d+)\)/);
+  assert.ok(contextsFirst && Number(contextsFirst[1]) <= 50, "nested contexts page size must be <= 50");
+
+  assert.equal(prSweep.isTransientGhError({ stderr: "gh: HTTP 502" }), true);
+  assert.equal(prSweep.isTransientGhError({ stderr: "gh: HTTP 503" }), true);
+  assert.equal(prSweep.isTransientGhError({ stderr: "gh: HTTP 504" }), true);
+  assert.equal(prSweep.isTransientGhError({ code: "ETIMEDOUT", stderr: "" }), true);
+  assert.equal(prSweep.isTransientGhError({ stderr: "gh: HTTP 403" }), false);
+
+  // Verify 501-PR search paginates past page 25 (preserves 1000-PR coverage at 20 PRs/page)
+  let pageCalls = 0;
+  const pagedRes = prSweep.fetchOpenPrsForOwners(["Artic0din"], (args) => {
+    pageCalls += 1;
+    const cursorArg = args.find((a) => a.startsWith("cursor="));
+    const pageIndex = cursorArg ? Number(cursorArg.slice("cursor=".length)) : 0;
+    const startNum = pageIndex * 20 + 1;
+    const count = pageIndex === 25 ? 1 : 20;
+    const nodes = Array.from({ length: count }, (_, idx) => {
+      const num = startNum + idx;
+      return {
+        number: num,
+        title: `PR ${num}`,
+        url: `https://github.com/Artic0din/demo/pull/${num}`,
+        isDraft: false,
+        updatedAt: "2026-12-08T00:00:00Z",
+        headRefOid: `sha${num}`,
+        mergeStateStatus: "CLEAN",
+        reviewDecision: null,
+        author: { login: "Artic0din" },
+        repository: { nameWithOwner: "Artic0din/demo" },
+        reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                },
+              },
+            },
+          ],
+        },
+      };
+    });
+    return JSON.stringify({
+      data: {
+        search: {
+          issueCount: 501,
+          pageInfo: {
+            hasNextPage: pageIndex < 25,
+            endCursor: pageIndex < 25 ? String(pageIndex + 1) : null,
+          },
+          nodes,
+        },
+      },
+    });
+  });
+  assert.equal(pageCalls, 26);
+  assert.equal(pagedRes.prs.length, 501);
+  assert.equal(pagedRes.prs[500].number, 501);
+  assert.deepEqual(pagedRes.coverageWarnings, []);
+}
+
 console.log("ok - wave1 workflow unit tests passed");
