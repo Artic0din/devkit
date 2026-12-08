@@ -5,7 +5,7 @@ alwaysApply: true
 
 # AGENTS.md — Canonical Agent Instructions
 
-> **Canonical file.** path: `/Users/ryanfoyle/Metisary/Enviroment/config/AGENTS.MD`.
+> **Canonical file.** path: `~/Metisary/Enviroment/config/AGENTS.MD` (macOS `/Users/ryanfoyle/...`, Linux `/home/ryan/...`).
 > If loaded as `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`, those are symlinks to this file.
 > Edit this file, never a symlink path. If a Write to a symlink path is blocked, resolve with `readlink -f <path>` and write the resolved target.
 
@@ -42,13 +42,13 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 
 ## Parallel Agents
 
-- Isolate every parallel subagent from the main worktree and staged changes: persistent worktrees belong in `/Users/ryanfoyle/Metisary/Enviroment/worktrees/<tool>/`; scratch files go in `/Users/ryanfoyle/Metisary/Enviroment/scratch/<tool>/`, never `/tmp`.
+- Isolate every parallel subagent from the main worktree and staged changes: persistent worktrees belong in `~/Metisary/Enviroment/worktrees/<tool>/`; scratch files go in `~/Metisary/Enviroment/scratch/<tool>/`, never `/tmp`.
 - Never let agents write to a shared inventory file or to staged files. Each returns its result; the parent merges.
 - Maintain an expected-response roster; require findings, an explicit no-findings result, or a precise blocker from every scope, retry one failed response, and do not synthesize until coverage is complete.
 - In T3 Code, every `delegate_task` and `t3_thread_launch` call names its host.
-  First read `t3_environment_read` for Max, Rex and Ace, then pass the least-loaded host that has the project as `environmentId`.
-  Leaving out `environmentId` runs the thread on your own Mac, and `create_threads` always does; T3's load balancing only places threads Ryan starts from the composer.
-  Details: [agent-operations.md#t3-code-fleet](/Users/ryanfoyle/Metisary/Enviroment/config/docs/agent-operations.md#t3-code-fleet).
+  First read `t3_environment_read` for Metis, Europa, Callisto and Io, then pass the least-loaded host that has the project as `environmentId`.
+  Leaving out `environmentId` runs the thread on your own host, and `create_threads` always does; T3's load balancing only places threads Ryan starts from the composer.
+  Details: [agent-operations.md#t3-code-fleet](../docs/agent-operations.md#t3-code-fleet).
 
 ## Workspace hygiene
 
@@ -68,7 +68,7 @@ Home Assistant power user: Tesla solar/Powerwall/EVs, GloBird Energy, Daikin HVA
 ## Code
 
 - Dates: never UTC-derived local dates. JS: local component extraction. Python: `datetime.now(tz=ZoneInfo("Australia/Melbourne"))`. Swift: `Calendar.current`.
-- The shell is zsh: pass multi-word arguments as arrays or run them with `bash -c`; never name a variable `status`.
+- The shell is zsh on macOS and bash on Linux: pass multi-word arguments as arrays or run them with `bash -c`; never name a variable `status`.
 
 ## Tests
 
