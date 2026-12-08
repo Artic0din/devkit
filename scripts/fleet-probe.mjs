@@ -162,9 +162,8 @@ function inspectHygiene() {
         skillAttributionViolations.push(`${relDir}/${name}/SKILL.md (unreadable)`);
         continue;
       }
-      const text = rawText
-        .replace(/```[\s\S]*?```/g, "")
-        .replace(/`[^`\n]*`/g, "");
+      // Strip backtick delimiters while preserving code-formatted banner instructions inside skills.
+      const text = rawText.replace(/`/g, "");
       let flagged = false;
       for (const line of text.split(/\r?\n/)) {
         attrRe.lastIndex = 0;
