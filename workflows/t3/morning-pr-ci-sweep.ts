@@ -20,7 +20,7 @@ const {
 } = T3;
 
 const CONFIG_FILE_NAME = "morning-pr-ci-sweep.json";
-const MAX_SEARCH_PAGES = 10;
+const MAX_SEARCH_PAGES = 50;
 const MAX_NESTED_PAGES = 20;
 
 const DEFAULT_SECURITY_PATTERNS: readonly string[] = [
@@ -366,7 +366,7 @@ const GH_BIN = findBin(["/opt/homebrew/bin/gh", "/usr/bin/gh", "/usr/local/bin/g
 
 const PR_SEARCH_QUERY = `
 query($searchQuery: String!, $cursor: String) {
-  search(query: $searchQuery, type: ISSUE, first: 100, after: $cursor) {
+  search(query: $searchQuery, type: ISSUE, first: 20, after: $cursor) {
     issueCount
     pageInfo {
       hasNextPage
@@ -388,7 +388,7 @@ query($searchQuery: String!, $cursor: String) {
         repository {
           nameWithOwner
         }
-        reviewThreads(first: 100) {
+        reviewThreads(first: 50) {
           pageInfo {
             hasNextPage
             endCursor
@@ -401,7 +401,7 @@ query($searchQuery: String!, $cursor: String) {
           nodes {
             commit {
               statusCheckRollup {
-                contexts(first: 100) {
+                contexts(first: 50) {
                   pageInfo {
                     hasNextPage
                     endCursor
@@ -492,12 +492,36 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $cursor: String!) {
 
 export type GhRunner = (args: readonly string[]) => string;
 
+function sleepSync(ms: number): void {
+  const buf = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(buf), 0, 0, ms);
+}
+
+export function isTransientGhError(err: unknown): boolean {
+  const e = err as { code?: string; stderr?: Buffer | string; message?: string } | null;
+  if (e?.code === "ETIMEDOUT") return true;
+  const text = `${typeof e?.stderr === "string" ? e.stderr : e?.stderr?.toString("utf8") ?? ""}\n${e?.message ?? ""}`;
+  return /\bHTTP\s+50[234]\b/i.test(text);
+}
+
 function runGh(args: readonly string[]): string {
-  return execFileSync(GH_BIN, [...args], {
-    encoding: "utf8",
-    timeout: 60_000,
-    maxBuffer: 20 * 1024 * 1024,
-  });
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(GH_BIN, [...args], {
+        encoding: "utf8",
+        timeout: 60_000,
+        maxBuffer: 20 * 1024 * 1024,
+      });
+    } catch (err) {
+      if (attempt < maxAttempts && isTransientGhError(err)) {
+        sleepSync(1500 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("gh failed after retries");
 }
 
 function parseCheckNodes(contextNodes: ReadonlyArray<Record<string, unknown>>): RawCheckContext[] {
