@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.30.1] - 2026-12-08
+
+### Fixes
+
+- **Workflows**: Bound morning-pr-ci-sweep GraphQL page size and retry transient errors ([#172](https://github.com/Artic0din/devkit/pull/172), [`01368a61`](https://github.com/Artic0din/devkit/commit/01368a61))
+
 ## [0.30.0] - 2026-12-08
 
 ### Features
