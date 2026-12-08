@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.29.0] - 2026-12-08
+
+### Features
+
+- **Workflows**: Add deterministic sweep workflows, Linux portability, and test-all ([#166](https://github.com/Artic0din/devkit/pull/166), [`0b3b938e`](https://github.com/Artic0din/devkit/commit/0b3b938e))
+
 ## [0.28.0] - 2026-12-08
 
 ### Features
