@@ -818,10 +818,17 @@ const silo = await import(pathToFileURL(path.join(repoRoot, "workflows/t3/silo-c
       }),
       "probe-fleet-hosts": () => [{ key: "io", label: "Io", diskFreeGb: 180.5, alerts: [] }],
     };
+    nextAskAnswer = { _tag: "None" };
+    const driftTimeoutRes = await driftSweep.fleetDriftIssueSweepWorkflow.body({ forceReport: false, skipAsk: false }, { id: "r3-timeout" });
+    assert.match(driftTimeoutRes.summary, /OwnerA\/app#1/);
+    assert.equal(storeState.get("fleet-drift-issue-sweep/last-state").diskByHost.io, 180.5, "timeout must still persist disk baseline");
+    assert.equal(storeState.get("fleet-drift-issue-sweep/last-state").fingerprint, null, "timeout must leave fingerprint unadvanced");
+
     nextAskAnswer = { _tag: "Some", value: { choice: "acknowledge" } };
     const driftRes = await driftSweep.fleetDriftIssueSweepWorkflow.body({ forceReport: false, skipAsk: false }, { id: "r3" });
     assert.match(driftRes.summary, /OwnerA\/app#1/);
     assert.equal(storeState.get("fleet-drift-issue-sweep/last-state").diskByHost.io, 180.5);
+    assert.equal(storeState.get("fleet-drift-issue-sweep/last-state").fingerprint, driftRes.fingerprint);
   } finally {
     stepOverrides = {};
     if (prevEnv === undefined) delete process.env.T3CODE_WORKFLOWS;

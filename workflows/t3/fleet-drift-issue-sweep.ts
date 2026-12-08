@@ -134,7 +134,7 @@ const HostEvalSchema = Schema.Struct({
 });
 
 const DriftSnapshotSchema = Schema.Struct({
-  fingerprint: Schema.String,
+  fingerprint: Schema.NullOr(Schema.String),
   recordedAt: Schema.String,
   diskByHost: Schema.Record(Schema.String, Schema.Number),
 });
@@ -1054,17 +1054,16 @@ const fleetDriftIssueSweepWorkflow = workflow(
       data: { summary, issueSummary, hostEvals },
     });
 
-    if (!Option.isNone(answer)) {
-      yield* step(
-        "save-state",
-        { returns: Schema.Void },
-        lastDriftStateEntry.set({
-          fingerprint,
-          recordedAt: new Date().toISOString(),
-          diskByHost: nextDiskByHost,
-        })
-      );
-    }
+    // Always persist the fresh per-host disk baseline; advance the digest fingerprint only when acknowledged.
+    yield* step(
+      "save-state",
+      { returns: Schema.Void },
+      lastDriftStateEntry.set({
+        fingerprint: !Option.isNone(answer) ? fingerprint : prevFingerprint,
+        recordedAt: new Date().toISOString(),
+        diskByHost: nextDiskByHost,
+      })
+    );
 
     return { fingerprint, summary, issueSummary, hostEvals };
   })
