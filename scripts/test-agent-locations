@@ -9,12 +9,28 @@ wt="$HOME/Metisary/Enviroment/worktrees" scratch="$HOME/Metisary/Enviroment/scra
 mkdir -p "$HOME/.cursor/worktrees/repo/a" "$HOME/.codex" "$HOME/.t3/scratch/job" "$HOME/.claude" "$HOME/Metisary/Enviroment/config/hooks"
 echo x > "$HOME/.cursor/worktrees/repo/a/file"
 echo x > "$HOME/.t3/scratch/job/out"
-touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py" "$HOME/Metisary/Enviroment/config/hooks/pr-closeout-guard.py"
+touch "$HOME/Metisary/Enviroment/config/hooks/claude-worktree.py" "$HOME/Metisary/Enviroment/config/hooks/claude-session-env.sh" "$HOME/Metisary/Enviroment/config/hooks/t3-fleet-host.py" "$HOME/Metisary/Enviroment/config/hooks/pr-closeout-guard.py" "$HOME/Metisary/Enviroment/config/hooks/claude-output-scrub.py"
 echo '{"model": "opus", "env": {"KEEP": "1"}, "hooks": {"Stop": [{"hooks": []}], "SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "pre-mine"}]}, {"matcher": "old", "hooks": [{"type": "command", "command": "python3 /old/t3-fleet-host.py"}, {"type": "command", "command": "audit-mine"}]}]}}' > "$HOME/.claude/settings.json"
+chmod 600 "$HOME/.claude/settings.json"
+cat > "$HOME/.gitconfig" <<'EOF'
+[user]
+  name = "ArticOdin"
+  email = "a@example.com"
+EOF
 
 ! "$here/agent-locations" status >/dev/null || fail "status passed before install"
 "$here/agent-locations" install >/dev/null
 "$here/agent-locations" install >/dev/null  # idempotent
+python3 -I - "$HOME/.claude/settings.json" <<'PY' || fail "settings mode not preserved"
+import os, stat, sys
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
+PY
+status_out="$("$here/agent-locations" status)"
+echo "$status_out" | grep -q "letter-O typo" || fail "quoted ArticOdin typo not flagged: $status_out"
+rm "$HOME/.codex/worktrees"; ln -s "$tmp/external" "$HOME/.codex/worktrees"
+"$here/agent-locations" status --hooks-only >/dev/null || fail "--hooks-only failed on foreign link"
+"$here/agent-locations" install --hooks-only >/dev/null || fail "install --hooks-only failed on foreign link"
+rm "$HOME/.codex/worktrees"; ln -s "$wt/codex" "$HOME/.codex/worktrees"
 [[ "$(readlink "$HOME/.cursor/worktrees")" == "$wt/cursor" ]] || fail "cursor not linked"
 [[ "$(readlink "$HOME/.codex/worktrees")" == "$wt/codex" ]] || fail "codex not linked"
 [[ "$(readlink "$HOME/.t3/scratch")" == "$scratch/t3" ]] || fail "t3 scratch not linked"
@@ -33,8 +49,11 @@ assert len(pre) == 3 and pre[0]["hooks"][0]["command"] == "pre-mine", d  # user'
 assert pre[1] == {"matcher": "old", "hooks": [{"type": "command", "command": "audit-mine"}]}, d  # group-mate survives
 fleet = pre[2]
 assert fleet["hooks"][0]["command"].endswith("Enviroment/config/hooks/t3-fleet-host.py"), d
-assert re.search(fleet["matcher"], "mcp__t3-code__delegate_task") and re.search(fleet["matcher"], "mcp__t3-code__t3_thread_launch"), d
+assert re.search(fleet["matcher"], "mcp__t3-code__delegate_task") and re.search(fleet["matcher"], "mcp__t3-code__t3_thread_launch") and re.search(fleet["matcher"], "mcp__t3-code__tool_call"), d
 assert not re.search(fleet["matcher"], "mcp__t3-code__create_threads") and not re.search(fleet["matcher"], "mcp__t3-code__t3_thread_read"), d
+post = d["hooks"]["PostToolUse"]
+assert len(post) == 1 and post[0]["matcher"] == "^Bash$", d
+assert post[0]["hooks"][0]["command"].endswith("Enviroment/config/hooks/claude-output-scrub.py"), d
 stops = d["hooks"]["Stop"]
 assert len(stops) == 2 and stops[0] == {"hooks": []}, d
 assert stops[1]["hooks"][0]["command"].endswith("Enviroment/config/hooks/pr-closeout-guard.py"), d

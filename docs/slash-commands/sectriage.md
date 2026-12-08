@@ -10,7 +10,7 @@ Use after discussion. When you say “update this on GitHub via gh” (or you ty
 
 ## Intent
 
-Default intent: land the fix on `main` directly (commit + push; no PR), update `CHANGELOG.md`, and keep the GHSA in a “ready to publish later” state. No separate/private PR workflow unless you explicitly ask.
+Default intent: land the fix through a feature branch and PR (or directly on `main` only when the user explicitly overrides `AGENTS.MD` Hard Rule #3 for an urgent embargoed fix), update `CHANGELOG.md`, and keep the GHSA in a “ready to publish later” state.
 
 ## Invocation Format (you paste, optional)
 
@@ -49,9 +49,7 @@ Prefer minimal. If you only give `ghsa` (or URL), I will derive the rest from th
      - set `patched_versions` to that planned version even if npm publish hasn’t happened yet
      - this keeps the advisory ready so the only follow-up action is “Publish” after npm is out
 3. Local verify (required):
-   - `pnpm check`
-   - `pnpm exec vitest run --config vitest.gateway.config.ts`
-   - `pnpm test:fast`
+   - Run the repository's configured check and test suite (for example `scripts/test-all`, `pnpm check && pnpm test`, or the repo's documented CI commands).
 4. Changelog:
    - ensure `CHANGELOG.md` has `## Unreleased` + `### Fixes` entry
    - no GHSA id mention
@@ -65,15 +63,15 @@ Prefer minimal. If you only give `ghsa` (or URL), I will derive the rest from th
    - list obvious path-join/resolve callsites
    - if I find a credible escape bug: stop and report (do not “surprise-fix” during /sectriage)
 7. GHSA patch (remote write; invocation is consent):
-   - write `/tmp/ghsa.desc.md` from `description_md`
+   - write `~/Metisary/Enviroment/scratch/<tool>/ghsa.desc.md` from `description_md`
    - required in `description_md`:
      - explicit versions (latest published + affected ranges)
      - fix provenance using only release version or patched-version field; no raw SHAs, PR titles/numbers, or fix-mechanism summary in public text
      - “Release Process Note”: patched version is pre-set to the planned next release; once npm release is out, just publish the advisory
-   - write `/tmp/ghsa.patch.json` with `summary`, `severity`, `description`, and `vulnerabilities[]`:
+   - write `~/Metisary/Enviroment/scratch/<tool>/ghsa.patch.json` with `summary`, `severity`, `description`, and `vulnerabilities[]`:
      - `vulnerable_version_range` uses latest published npm version (usually `<=<npmVersion>`)
      - `patched_versions` uses the planned next release version (from changelog/package.json)
-   - `gh api -X PATCH … --input /tmp/ghsa.patch.json`
+   - `gh api -X PATCH … --input ~/Metisary/Enviroment/scratch/<tool>/ghsa.patch.json`
    - if `cvss` provided: patch `cvss_vector_string`
 8. Verify:
    - re-fetch advisory, print `html_url`, `state`, `vulnerabilities`, `cvss`, `updated_at`
@@ -82,8 +80,8 @@ Prefer minimal. If you only give `ghsa` (or URL), I will derive the rest from th
 ## Implementation Notes (hard rules)
 
 - Avoid JSON quoting footguns:
-  - `description_md` goes to `/tmp/ghsa.desc.md`
-  - build JSON via `jq -n --rawfile desc /tmp/ghsa.desc.md …`
+  - `description_md` goes to `~/Metisary/Enviroment/scratch/<tool>/ghsa.desc.md`
+  - build JSON via `jq -n --rawfile desc ~/Metisary/Enviroment/scratch/<tool>/ghsa.desc.md …`
 - Advisory comments endpoint may not exist via REST; update via `description` + structured fields.
 - State transitions (accept/publish) likely UI/Publisher-only; do not attempt unless you explicitly ask.
 - For public advisory text, avoid “Fixed by” / “Fix Commit(s)” sections, raw commit hashes, PR titles/numbers, and implementation summaries. Keep exact SHAs and PRs in internal notes.

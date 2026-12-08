@@ -1033,6 +1033,21 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
                 want_rel = f"../../Metisary/Enviroment/config/workflows/t3/{src.name}"
                 _plan_symlink(actions, home, dest, want_rel, f"link T3 workflow {src.name}")
 
+    # 7. Agent locations & Claude Code hooks (idempotent via scripts/agent-locations --hooks-only)
+    if manifest.get("agentLocations", {}).get("enabled"):
+        al_script = home / "Metisary/Enviroment/config/scripts/agent-locations"
+        hooks_dir = home / "Metisary/Enviroment/config/hooks"
+        if al_script.is_file() and hooks_dir.is_dir() and (home / ".claude").is_dir():
+            env = {**os.environ, "HOME": str(home)}
+            st = subprocess.run(["bash", str(al_script), "status", "--hooks-only"], capture_output=True, text=True, env=env, timeout=15)
+            if st.returncode != 0:
+                actions.append(SyncAction(
+                    kind="run_agent_locations",
+                    target=".claude/settings.json",
+                    detail="reconcile Claude Code hooks via agent-locations --hooks-only",
+                    meta={"script": str(al_script)},
+                ))
+
     return actions, warnings
 
 
@@ -1280,6 +1295,12 @@ def execute_actions(ctx: HostContext, manifest: dict, actions: list[SyncAction])
                 subprocess.run(
                     [claude_bin, "plugin", "enable", str(act.meta["plugin"])],
                     capture_output=True, text=True, check=True, timeout=60,
+                    env={**os.environ, "HOME": str(ctx.home)},
+                )
+            elif act.kind == "run_agent_locations":
+                subprocess.run(
+                    ["bash", str(act.meta["script"]), "install", "--hooks-only"],
+                    capture_output=True, text=True, check=True, timeout=30,
                     env={**os.environ, "HOME": str(ctx.home)},
                 )
             applied.append(act)

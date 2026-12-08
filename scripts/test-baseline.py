@@ -146,7 +146,12 @@ class PullRequestHygieneTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "checkout"
         self.root.mkdir()
-        job = (ROOT / ".github/workflows/baseline.yml").read_text().partition("\n  pr-hygiene:\n")[2]
+        job = (
+            (ROOT / ".github/workflows/baseline.yml")
+            .read_text()
+            .partition("\n  pr-hygiene:\n")[2]
+            .partition("\n  secret-scan:\n")[0]
+        )
         self.assertEqual(job.count("        run: |\n"), 1)
         self.script = textwrap.dedent(job.partition("        run: |\n")[2])
         self.git("init", "-q", "-b", "main")
@@ -328,7 +333,20 @@ class PullRequestHygieneTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD")
         result = self.run_step(head=self.base, BODY="## What changed\nA thing.")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Pull request body has no ELI5 section", result.stderr)
+        self.assertIn("Pull request body has no non-empty ELI5 section", result.stderr)
+        for empty_body in (
+            "## What changed\nA thing.\n\n## ELI5\n",
+            "## What changed\nA thing.\n\n## ELI5\n<!-- placeholder only -->\n\n## Next\nText",
+            "## What changed\n```md\n## ELI5\nExample inside fence\n```",
+            "## What changed\n```md\n## ELI5\nClosed with longer fence\n````",
+            "## What changed\n```md\n## ELI5\nUnclosed fence to EOF",
+            "## What changed\n<!-- ## ELI5\nHidden inside comment\n-->",
+            "## What changed\n\n## ELI5\n<!--\n# Heading inside comment\n-->",
+        ):
+            with self.subTest(body=empty_body):
+                empty_res = self.run_step(head=self.base, BODY=empty_body)
+                self.assertNotEqual(empty_res.returncode, 0)
+                self.assertIn("Pull request body has no non-empty ELI5 section", empty_res.stderr)
         self.assertEqual(self.run_step(head=self.base, BODY="## What changed\nA thing.\n\n  ## ELI5\nIt works.").returncode, 0)
         self.assertEqual(self.run_step(head=self.base, BODY="", AUTHOR="renovate[bot]", TITLE="Update x").returncode, 0)
 

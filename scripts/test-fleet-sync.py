@@ -404,8 +404,11 @@ class FleetSyncSyntheticTests(unittest.TestCase):
     def test_real_manifest_is_valid_and_has_no_private_skills(self) -> None:
         data = json.loads(MANIFEST_PATH.read_text())
         self.assertEqual(data["schemaVersion"], 1)
-        self.assertGreater(len(data["skills"]["crossOs"]), 100)
+        self.assertGreater(len(data["skills"]["crossOs"]), 80)
         self.assertEqual(len(data["skills"]["macosOnly"]), 11)
+        firecrawl_active = sorted(s for s in data["skills"]["crossOs"] if s.startswith("firecrawl"))
+        self.assertEqual(firecrawl_active, ["firecrawl", "firecrawl-crawl", "firecrawl-scrape", "firecrawl-search"])
+        self.assertIn("firecrawl-fantasy-sports", data["skills"]["removed"])
         all_names = set(data["skills"]["crossOs"]) | set(data["skills"]["macosOnly"]) | set(data["skills"]["removed"])
         self.assertNotIn("deploy-molt-nas", all_names)
         self.assertNotIn("s95c-tv", all_names)

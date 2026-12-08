@@ -126,7 +126,47 @@ function inspectHygiene() {
     }
   }
 
-  return { brokenSymlinks: brokenSymlinks.sort(), wrongOsHomePaths: wrongOsHomePaths.sort() };
+  const skillAttributionViolations = [];
+  const skillsDir = join(home, ".agents/skills");
+  if (existsSync(skillsDir)) {
+    const attrRe = /\b(?:responding on behalf of|Created with (?:Claude|GPT|Gemini|Codex)|Generated with \[)/ig;
+    // Only a negation within the 5-word window immediately before the attribution phrase suppresses it.
+    const banPrefixRe = /\b(?:no|not|never|without|don't|ban\w*|forbid\w*|free of|strip|remove|avoid)\b(?:\W+\w+){0,4}\W*$/i;
+    try {
+      for (const name of readdirSync(skillsDir).sort()) {
+        if (name.startsWith(".")) continue;
+        const skillMd = join(skillsDir, name, "SKILL.md");
+        if (!existsSync(skillMd)) continue;
+        try {
+          const text = readFileSync(skillMd, "utf8")
+            .replace(/```[\s\S]*?```/g, "")
+            .replace(/`[^`\n]*`/g, "");
+          let flagged = false;
+          for (const line of text.split(/\r?\n/)) {
+            attrRe.lastIndex = 0;
+            let m;
+            while ((m = attrRe.exec(line)) !== null) {
+              const before = line.slice(0, m.index).split(/[.;:!?]/).pop() ?? "";
+              if (!banPrefixRe.test(before)) {
+                flagged = true;
+                break;
+              }
+            }
+            if (flagged) {
+              skillAttributionViolations.push(`${name}/SKILL.md`);
+              break;
+            }
+          }
+        } catch { /* ignore unreadable */ }
+      }
+    } catch { /* ignore unreadable */ }
+  }
+
+  return {
+    brokenSymlinks: brokenSymlinks.sort(),
+    wrongOsHomePaths: wrongOsHomePaths.sort(),
+    skillAttributionViolations: skillAttributionViolations.sort(),
+  };
 }
 
 function inspectConfigRepo(spec) {

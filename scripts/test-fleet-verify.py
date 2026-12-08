@@ -290,6 +290,12 @@ class FourHostCrossOsFleetVerifier(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("platform for macosOnly skills", res.stdout)
 
+    def test_skill_attribution_violation_fails(self) -> None:
+        self.data["docker-box"]["hygiene"]["skillAttributionViolations"] = ["bad-skill/SKILL.md"]
+        res = self.run_cli()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("docker-box skill attribution violations: ['bad-skill/SKILL.md']", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
