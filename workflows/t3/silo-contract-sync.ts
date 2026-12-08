@@ -36,6 +36,12 @@ interface SiloContractSyncConfig {
   siloServerBranch: string;
   augerTvosRepo: string;
   augerTizenRepo: string;
+  tvosEnvironmentId: string | null;
+  tvosProject: string | null;
+  tvosServerRepo: string | null;
+  tizenEnvironmentId: string | null;
+  tizenProject: string | null;
+  tizenServerRepo: string | null;
 }
 
 const ClientKeySchema = Schema.Literals(["tvos", "tizen"]);
@@ -59,6 +65,24 @@ const DriftReportSchema = Schema.Struct({
   siloServerRepo: Schema.String,
   augerTvosRepo: Schema.String,
   augerTizenRepo: Schema.String,
+  targetSha: Schema.String,
+  shortTargetSha: Schema.String,
+  tvos: ClientDriftSchema,
+  tizen: ClientDriftSchema,
+});
+
+const DriftReportV5Schema = Schema.Struct({
+  siloServerRepo: Schema.String,
+  siloServerRemote: Schema.String,
+  siloServerBranch: Schema.String,
+  augerTvosRepo: Schema.String,
+  augerTizenRepo: Schema.String,
+  tvosEnvironmentId: Schema.NullOr(Schema.String),
+  tvosProject: Schema.String,
+  tvosServerRepo: Schema.String,
+  tizenEnvironmentId: Schema.NullOr(Schema.String),
+  tizenProject: Schema.String,
+  tizenServerRepo: Schema.String,
   targetSha: Schema.String,
   shortTargetSha: Schema.String,
   tvos: ClientDriftSchema,
@@ -112,14 +136,58 @@ function requireNonEmptyString(obj: Record<string, unknown>, key: string): strin
   return value.trim();
 }
 
-function loadConfigOptional(): SiloContractSyncConfig | null {
-  const file = configPath();
-  if (!fs.existsSync(file)) return null;
-  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+function optionalNonEmptyString(obj: Record<string, unknown>, key: string): string | null {
+  const value = obj[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(`Invalid silo-contract-sync config: "${key}" must be a non-empty string when set`);
+  }
+  return value.trim();
+}
+
+function optionalRemoteProject(obj: Record<string, unknown>, key: string): string | null {
+  const val = optionalNonEmptyString(obj, key);
+  if (val !== null && val.startsWith("~")) {
+    throw new Error(
+      `Invalid silo-contract-sync config: "${key}" must be a destination-host absolute path or a T3 project ID, not a tilde path`
+    );
+  }
+  return val;
+}
+
+function optionalAbsolutePath(obj: Record<string, unknown>, key: string): string | null {
+  const val = optionalNonEmptyString(obj, key);
+  if (val !== null && !val.startsWith("/")) {
+    throw new Error(
+      `Invalid silo-contract-sync config: "${key}" must be a destination-host absolute path (starting with "/")`
+    );
+  }
+  return val;
+}
+
+export function parseSiloConfig(raw: unknown): SiloContractSyncConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`Invalid JSON object in ${file}`);
+    throw new Error("Invalid silo-contract-sync config: expected JSON object");
   }
   const obj = raw as Record<string, unknown>;
+  const tvosEnvironmentId = optionalNonEmptyString(obj, "tvosEnvironmentId");
+  const tvosProject = optionalRemoteProject(obj, "tvosProject");
+  const tvosServerRepo = optionalAbsolutePath(obj, "tvosServerRepo");
+  const tizenEnvironmentId = optionalNonEmptyString(obj, "tizenEnvironmentId");
+  const tizenProject = optionalRemoteProject(obj, "tizenProject");
+  const tizenServerRepo = optionalAbsolutePath(obj, "tizenServerRepo");
+
+  if (tvosEnvironmentId && (!tvosProject || !tvosServerRepo)) {
+    throw new Error(
+      'Invalid silo-contract-sync config: "tvosEnvironmentId" requires both "tvosProject" and "tvosServerRepo" so remote dispatch never receives local host paths'
+    );
+  }
+  if (tizenEnvironmentId && (!tizenProject || !tizenServerRepo)) {
+    throw new Error(
+      'Invalid silo-contract-sync config: "tizenEnvironmentId" requires both "tizenProject" and "tizenServerRepo" so remote dispatch never receives local host paths'
+    );
+  }
+
   return {
     siloServerRepo: expandHome(requireNonEmptyString(obj, "siloServerRepo")),
     siloServerRemote:
@@ -132,7 +200,20 @@ function loadConfigOptional(): SiloContractSyncConfig | null {
         : "main",
     augerTvosRepo: expandHome(requireNonEmptyString(obj, "augerTvosRepo")),
     augerTizenRepo: expandHome(requireNonEmptyString(obj, "augerTizenRepo")),
+    tvosEnvironmentId,
+    tvosProject,
+    tvosServerRepo,
+    tizenEnvironmentId,
+    tizenProject,
+    tizenServerRepo,
   };
+}
+
+function loadConfigOptional(): SiloContractSyncConfig | null {
+  const file = configPath();
+  if (!fs.existsSync(file)) return null;
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  return parseSiloConfig(raw);
 }
 
 function requireConfig(): SiloContractSyncConfig {
@@ -571,15 +652,23 @@ function buildTvosBrief(
     changedFiles: readonly string[];
     settingsChangedFiles: readonly string[];
     commits: readonly string[];
-  }
+  },
+  remoteFetch?: { remote: string; branch: string }
 ): string {
   const branch = `chore/sync-silo-contracts-${shortSha}`;
   const quotedServerRepo = shellQuote(siloServerRepo);
+  const fetchStep = remoteFetch
+    ? [
+        `3. Ensure commit ${targetSha} exists in the server checkout without changing its working tree or checked-out branch:`,
+        `   git -C ${quotedServerRepo} cat-file -e ${targetSha}^{commit} || git -C ${quotedServerRepo} fetch ${shellQuote(remoteFetch.remote)} ${shellQuote(remoteFetch.branch)}`,
+        `4. If APIv2 or DiagnosticsContract changed, run:`,
+      ]
+    : [`3. If APIv2 or DiagnosticsContract changed, run:`];
   return [
     `Sync Auger-tvOS vendored Silo Server contract fixtures to silo-server commit ${targetSha} (${shortSha}).`,
     ``,
     `Context:`,
-    `- Server checkout (READ-ONLY — never edit or checkout branches in it): ${siloServerRepo}`,
+    `- Server checkout (READ-ONLY working tree — never edit files or checkout branches in it): ${siloServerRepo}`,
     `- Current APIv2/Diagnostics pin: ${drift.pinnedSha ?? "unknown"}`,
     `- Current SettingsContract pin: ${drift.secondaryPinnedSha ?? "unknown"}`,
     `- Consumed APIv2/Diagnostics changed files (${drift.changedFiles.length}):`,
@@ -595,13 +684,13 @@ function buildTvosBrief(
     `2. Retry/idempotency check FIRST: inspect \`gh pr list --head ${branch} --state open\` and \`git ls-remote --heads origin ${branch}\`.`,
     `   - If an open PR for \`${branch}\` already exists from a prior interrupted attempt and already reflects ${targetSha} with passing tests, verify it and return status "pr_opened" with that PR URL instead of failing or opening a duplicate.`,
     `   - If the remote branch exists without a PR or is incomplete, fetch/check it out and finish the sync on it.`,
-    `3. If APIv2 or DiagnosticsContract changed, run:`,
+    ...fetchStep,
     `   SILO_SERVER_REPO=${quotedServerRepo} scripts/sync-apiv2-fixtures.sh ${targetSha}`,
     `   If the script refuses because an AUTHORED fixture is now published by the server, move that fixture from AUTHORED to SELECTED in scripts/sync-apiv2-fixtures.sh and re-run.`,
-    `4. If SettingsContract changed, re-vendor manifest.json and conformance.json with \`git -C ${quotedServerRepo} show ${targetSha}:contracts/settings/v1/<file>\`, update iosApp/Tests/Fixtures/SettingsContract/SOURCE, and regenerate iosApp/iosApp/Networking/SettingKeys.generated.swift using the server's cmd/settingsgen at ${targetSha}.`,
-    `5. Regenerate the Xcode project (\`cd iosApp && xcodegen generate\`) and run unit tests (\`scripts/apple-test.sh Auger\`) to verify fixture/settings conformance.`,
-    `6. If tests pass and there are real changes: commit cleanly on \`${branch}\`, push, and open (or update) a ready-for-review PR titled "chore(contracts): sync silo-server contracts to ${shortSha}".`,
-    `7. If tests fail because of breaking contract changes that require non-trivial Swift decoder or UI work: do NOT force hacks or push broken code. Return status "blocked" with exact failing tests and contract diffs.`,
+    `5. If SettingsContract changed, re-vendor manifest.json and conformance.json with \`git -C ${quotedServerRepo} show ${targetSha}:contracts/settings/v1/<file>\`, update iosApp/Tests/Fixtures/SettingsContract/SOURCE, and regenerate iosApp/iosApp/Networking/SettingKeys.generated.swift using the server's cmd/settingsgen at ${targetSha}.`,
+    `6. Regenerate the Xcode project (\`cd iosApp && xcodegen generate\`) and run unit tests (\`scripts/apple-test.sh Auger\`) to verify fixture/settings conformance.`,
+    `7. If tests pass and there are real changes: commit cleanly on \`${branch}\`, push, and open (or update) a ready-for-review PR titled "chore(contracts): sync silo-server contracts to ${shortSha}".`,
+    `8. If tests fail because of breaking contract changes that require non-trivial Swift decoder or UI work: do NOT force hacks or push broken code. Return status "blocked" with exact failing tests and contract diffs.`,
   ].join("\n");
 }
 
@@ -614,15 +703,25 @@ function buildTizenBrief(
     changedFiles: readonly string[];
     settingsChangedFiles: readonly string[];
     commits: readonly string[];
-  }
+  },
+  remoteFetch?: { remote: string; branch: string }
 ): string {
   const branch = `chore/sync-silo-contracts-${shortSha}`;
   const quotedServerRepo = shellQuote(siloServerRepo);
+  const fetchStep = remoteFetch
+    ? [
+        `3. Ensure commit ${targetSha} exists in the server checkout without changing its working tree or checked-out branch:`,
+        `   git -C ${quotedServerRepo} cat-file -e ${targetSha}^{commit} || git -C ${quotedServerRepo} fetch ${shellQuote(remoteFetch.remote)} ${shellQuote(remoteFetch.branch)}`,
+        `4. Run the repo's vendoring script (which re-vendors SELECTED fixtures, regenerates settings_contract_ok.json and settings_rows_216.json from contracts/settings/v1/manifest.json, preserves KEPT entries, and rewrites src/contracts/v2/SOURCE):`,
+      ]
+    : [
+        `3. Run the repo's vendoring script (which re-vendors SELECTED fixtures, regenerates settings_contract_ok.json and settings_rows_216.json from contracts/settings/v1/manifest.json, preserves KEPT entries, and rewrites src/contracts/v2/SOURCE):`,
+      ];
   return [
     `Sync Auger-Tizen vendored Silo Server /api/v2 contracts to silo-server commit ${targetSha} (${shortSha}).`,
     ``,
     `Context:`,
-    `- Server checkout (READ-ONLY — never edit or checkout branches in it): ${siloServerRepo}`,
+    `- Server checkout (READ-ONLY working tree — never edit files or checkout branches in it): ${siloServerRepo}`,
     `- Current src/contracts/v2/SOURCE pin: ${drift.pinnedSha ?? "unknown"}`,
     `- Consumed fixture/playback schema changes (${drift.changedFiles.length}):`,
     ...drift.changedFiles.slice(0, 35).map((f) => `  - ${f}`),
@@ -633,21 +732,37 @@ function buildTizenBrief(
       : []),
     ``,
     `Instructions:`,
-    `1. Read AGENTS.md and src/contracts/v2/README.md first and follow every rule (never touch silo-server, no draft PRs, no AI attribution, run \`gitleaks protect --staged\` before commit).`,
+    `1. Read AGENTS.md and src/contracts/v2/README.md first and follow every rule (never touch silo-server working tree, no draft PRs, no AI attribution, run \`gitleaks protect --staged\` before commit).`,
     `2. Retry/idempotency check FIRST: inspect \`gh pr list --head ${branch} --state open\` and \`git ls-remote --heads origin ${branch}\`.`,
     `   - If an open PR for \`${branch}\` already exists from a prior interrupted attempt and already reflects ${targetSha} with passing tests, verify it and return status "pr_opened" with that PR URL instead of failing or opening a duplicate.`,
     `   - If the remote branch exists without a PR or is incomplete, fetch/check it out and finish the sync on it.`,
-    `3. Run the repo's vendoring script (which re-vendors SELECTED fixtures, regenerates settings_contract_ok.json and settings_rows_216.json from contracts/settings/v1/manifest.json, preserves KEPT entries, and rewrites src/contracts/v2/SOURCE):`,
+    ...fetchStep,
     `   SILO_SERVER_REPO=${quotedServerRepo} scripts/sync-apiv2-fixtures.sh ${targetSha}`,
     `   If a KEPT fixture is now published at ${targetSha} and README.md instructs promoting it into SELECTED, follow README.md.`,
-    `4. Update the Settings manifest revision and SHA-256 in src/contracts/v2/README.md if the script prints new values, and re-check the three audio-ordinal server files listed in README.md (internal/catalog/detail.go, internal/apiv2/catalog_items.go, internal/api/handlers/playback_v3.go) at ${targetSha}.`,
-    `5. Run \`npm run typecheck\`, \`npm run test:native\`, and \`bash scripts/sync-apiv2-fixtures.test.sh\`.`,
-    `6. If everything passes and there are real changes: verify \`gitleaks protect --staged\`, commit cleanly on \`${branch}\`, push, and open (or update) a ready-for-review PR titled "chore(contracts): sync silo-server contracts to ${shortSha}".`,
-    `7. If contract changes break existing decoders or need new client UI/behavior: do NOT force hacks. Return status "blocked" with exact contract diffs and failing tests.`,
+    `5. Update the Settings manifest revision and SHA-256 in src/contracts/v2/README.md if the script prints new values, and re-check the three audio-ordinal server files listed in README.md (internal/catalog/detail.go, internal/apiv2/catalog_items.go, internal/api/handlers/playback_v3.go) at ${targetSha}.`,
+    `6. Run \`npm run typecheck\`, \`npm run test:native\`, and \`bash scripts/sync-apiv2-fixtures.test.sh\`.`,
+    `7. If everything passes and there are real changes: verify \`gitleaks protect --staged\`, commit cleanly on \`${branch}\`, push, and open (or update) a ready-for-review PR titled "chore(contracts): sync silo-server contracts to ${shortSha}".`,
+    `8. If contract changes break existing decoders or need new client UI/behavior: do NOT force hacks. Return status "blocked" with exact contract diffs and failing tests.`,
   ].join("\n");
 }
 
-const siloContractSyncWorkflow = workflow(
+function inspectAllDriftWithRouting(cfg: SiloContractSyncConfig, targetRef?: string) {
+  const base = inspectAllDrift(cfg, targetRef);
+  return {
+    ...base,
+    siloServerRemote: cfg.siloServerRemote,
+    siloServerBranch: cfg.siloServerBranch,
+    tvosEnvironmentId: cfg.tvosEnvironmentId,
+    tvosProject: cfg.tvosProject ?? base.augerTvosRepo,
+    tvosServerRepo: cfg.tvosServerRepo ?? base.siloServerRepo,
+    tizenEnvironmentId: cfg.tizenEnvironmentId,
+    tizenProject: cfg.tizenProject ?? base.augerTizenRepo,
+    tizenServerRepo: cfg.tizenServerRepo ?? base.siloServerRepo,
+  };
+}
+
+// Retain v4 for unfinished runs started prior to durable cross-host routing.
+const siloContractSyncWorkflowV4 = workflow(
   "silo-contract-sync",
   {
     version: 4,
@@ -826,6 +941,203 @@ const siloContractSyncWorkflow = workflow(
   })
 );
 
+const siloContractSyncWorkflow = workflow(
+  "silo-contract-sync",
+  {
+    version: 5,
+    payload: SyncInputSchema,
+    asks: { contractSync: "Sync Silo server contracts" },
+    concurrency: 1,
+  },
+  Effect.fn(function* (input) {
+    yield* tags(["silo", "contracts", "auger"]);
+
+    const drift = yield* step(
+      "inspect-drift",
+      {
+        returns: DriftReportV5Schema,
+        retry: { times: 2, schedule: Schedule.exponential("5 seconds") },
+      },
+      Effect.sync(() => inspectAllDriftWithRouting(requireConfig(), input.targetRef))
+    );
+
+    yield* title(`Silo contract sync → ${drift.shortTargetSha}`);
+
+    const requestedSet = new Set(input.clients ?? ["tvos", "tizen"]);
+    const tvosEligible = requestedSet.has("tvos") && drift.tvos.drifted;
+    const tizenEligible = requestedSet.has("tizen") && drift.tizen.drifted;
+
+    if (!tvosEligible && !tizenEligible) {
+      yield* step(
+        "record-clean-cursors",
+        { returns: Schema.Void },
+        store.transaction(
+          Effect.gen(function* () {
+            if (requestedSet.has("tvos") && !drift.tvos.drifted) {
+              yield* tvosHandledShaEntry.set(drift.targetSha);
+            }
+            if (requestedSet.has("tizen") && !drift.tizen.drifted) {
+              yield* tizenHandledShaEntry.set(drift.targetSha);
+            }
+          })
+        )
+      );
+      return yield* skip(`no contract changes for selected clients at ${drift.shortTargetSha}`);
+    }
+
+    let runTvos = tvosEligible;
+    let runTizen = tizenEligible;
+
+    if (input.skipApproval === false) {
+      const choices: string[] =
+        tvosEligible && tizenEligible
+          ? ["sync-both", "sync-tvos-only", "sync-tizen-only", "skip"]
+          : tvosEligible
+            ? ["sync-tvos-only", "skip"]
+            : ["sync-tizen-only", "skip"];
+
+      const tvosCount = drift.tvos.changedFiles.length + drift.tvos.settingsChangedFiles.length;
+      const tizenCount = drift.tizen.changedFiles.length + drift.tizen.settingsChangedFiles.length;
+
+      const answer = yield* ask("approve-sync", {
+        kind: "contractSync",
+        title: `Silo Server contract changes at ${drift.shortTargetSha} (tvOS: ${tvosCount} files, Tizen: ${tizenCount} files)`,
+        choices,
+        timeout: "2 days",
+        data: {
+          targetSha: drift.targetSha,
+          tvos: drift.tvos,
+          tizen: drift.tizen,
+        },
+      });
+
+      if (Option.isNone(answer)) {
+        return yield* stop("contract sync approval timed out");
+      }
+
+      const choice = answer.value.choice;
+      if (choice === "skip") {
+        yield* step(
+          "record-skipped-cursors",
+          { returns: Schema.Void },
+          store.transaction(
+            Effect.gen(function* () {
+              if (tvosEligible) yield* tvosHandledShaEntry.set(drift.targetSha);
+              if (tizenEligible) yield* tizenHandledShaEntry.set(drift.targetSha);
+            })
+          )
+        );
+        return yield* stop(`contract sync skipped for ${drift.shortTargetSha}`);
+      }
+      if (choice === "sync-tvos-only") {
+        runTvos = true;
+        runTizen = false;
+      } else if (choice === "sync-tizen-only") {
+        runTvos = false;
+        runTizen = true;
+      }
+    }
+
+    type ClientOutcome =
+      | {
+          outcome: "done";
+          value: {
+            client: "tvos" | "tizen";
+            status: "pr_opened" | "no_changes" | "blocked";
+            branch: string | null;
+            prUrl: string | null;
+            issueUrl: string | null;
+            testsRun: string;
+            summary: string;
+          };
+          thread: string;
+        }
+      | { outcome: "failed"; reason: string; thread?: string };
+
+    const jobSpecs: Array<{ client: "tvos" | "tizen"; run: Effect.Effect<ClientOutcome, never, never> }> = [];
+
+    if (runTvos) {
+      jobSpecs.push({
+        client: "tvos",
+        run: agent.try("sync-tvos", {
+          ...(drift.tvosEnvironmentId ? { environment: drift.tvosEnvironmentId } : {}),
+          project: drift.tvosProject,
+          title: `Sync Auger-tvOS contracts → ${drift.shortTargetSha}`,
+          workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+          timeout: "45 minutes",
+          returns: ClientSyncResultSchema,
+          brief: buildTvosBrief(
+            drift.tvosServerRepo,
+            drift.targetSha,
+            drift.shortTargetSha,
+            drift.tvos,
+            drift.tvosEnvironmentId
+              ? { remote: drift.siloServerRemote, branch: drift.siloServerBranch }
+              : undefined
+          ),
+        }) as unknown as Effect.Effect<ClientOutcome, never, never>,
+      });
+    }
+
+    if (runTizen) {
+      jobSpecs.push({
+        client: "tizen",
+        run: agent.try("sync-tizen", {
+          ...(drift.tizenEnvironmentId ? { environment: drift.tizenEnvironmentId } : {}),
+          project: drift.tizenProject,
+          title: `Sync Auger-Tizen contracts → ${drift.shortTargetSha}`,
+          workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+          timeout: "45 minutes",
+          returns: ClientSyncResultSchema,
+          brief: buildTizenBrief(
+            drift.tizenServerRepo,
+            drift.targetSha,
+            drift.shortTargetSha,
+            drift.tizen,
+            drift.tizenEnvironmentId
+              ? { remote: drift.siloServerRemote, branch: drift.siloServerBranch }
+              : undefined
+          ),
+        }) as unknown as Effect.Effect<ClientOutcome, never, never>,
+      });
+    }
+
+    const rawOutcomes = yield* Effect.all(
+      jobSpecs.map((j) => j.run),
+      { concurrency: 2 }
+    );
+
+    const markTvosHandled = jobSpecs.some((spec, idx) => {
+      if (spec.client !== "tvos") return false;
+      const out = rawOutcomes[idx];
+      return out?.outcome === "done" && (out.value.status === "pr_opened" || out.value.status === "no_changes");
+    });
+    const markTizenHandled = jobSpecs.some((spec, idx) => {
+      if (spec.client !== "tizen") return false;
+      const out = rawOutcomes[idx];
+      return out?.outcome === "done" && (out.value.status === "pr_opened" || out.value.status === "no_changes");
+    });
+
+    if (markTvosHandled || markTizenHandled) {
+      yield* step(
+        "record-handled-cursors",
+        { returns: Schema.Void },
+        store.transaction(
+          Effect.gen(function* () {
+            if (markTvosHandled) yield* tvosHandledShaEntry.set(drift.targetSha);
+            if (markTizenHandled) yield* tizenHandledShaEntry.set(drift.targetSha);
+          })
+        )
+      );
+    }
+
+    return {
+      targetSha: drift.targetSha,
+      outcomes: rawOutcomes,
+    };
+  })
+);
+
 const dailySiloContractSyncWorkflow = workflow(
   "silo-contract-sync-daily",
   {
@@ -912,8 +1224,9 @@ const dailySiloContractSyncWorkflow = workflow(
       { returns: Schema.Struct({ runId: Schema.String, targetSha: Schema.String, reused: Schema.Boolean }) },
       Effect.gen(function* () {
         const prefix = `silo-contract-sync-${check.targetSha}/`;
-        const existing = yield* runs({ workflow: siloContractSyncWorkflow, keyPrefix: prefix });
-        const active = existing.find(
+        const existingV5 = yield* runs({ workflow: siloContractSyncWorkflow, keyPrefix: prefix });
+        const existingV4 = yield* runs({ workflow: siloContractSyncWorkflowV4, keyPrefix: prefix });
+        const active = [...existingV5, ...existingV4].find(
           (r) => r.status === "running" || r.status === "waiting" || r.status === "paused"
         );
         if (active) {
@@ -937,5 +1250,10 @@ const dailySiloContractSyncWorkflow = workflow(
   })
 );
 
-export { siloContractSyncWorkflow, dailySiloContractSyncWorkflow, parseBashArray };
+export {
+  siloContractSyncWorkflow,
+  siloContractSyncWorkflowV4,
+  dailySiloContractSyncWorkflow,
+  parseBashArray,
+};
 export default siloContractSyncWorkflow;

@@ -22,6 +22,7 @@ TEST_SCRIPT = Path(__file__).resolve()
 WORKFLOWS_DIR = REPO_ROOT / "workflows" / "t3"
 DOCS_FILE = REPO_ROOT / "docs" / "t3-workflows.md"
 READY_FOR_AGENT_TESTS = REPO_ROOT / "scripts" / "test-ready-for-agent-worker.mjs"
+WAVE1_WORKFLOW_TESTS = REPO_ROOT / "scripts" / "test-wave1-workflows.mjs"
 
 
 def make_git_repo(root: Path, files: dict[str, tuple[str, int]]) -> Path:
@@ -147,10 +148,26 @@ class T3WorkflowsInstallerTest(unittest.TestCase):
             self.assertEqual(mode, 0o755)
 
 
+def ts_runner_cmd() -> list[str]:
+    bun = shutil.which("bun")
+    if bun:
+        return [bun]
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("bun or node must be installed to validate TS workflows")
+    ver = subprocess.run([node, "-p", "process.versions.node"], capture_output=True, text=True, check=True).stdout.strip()
+    parts = [int(p) for p in ver.split(".")[:2]]
+    if parts[0] > 23 or (parts[0] == 23 and parts[1] >= 6) or (parts[0] == 22 and parts[1] >= 18):
+        return [node]
+    if (parts[0] == 23 and parts[1] < 6) or (parts[0] == 22 and parts[1] >= 6):
+        return [node, "--experimental-strip-types"]
+    raise AssertionError(f"Node {ver} does not support running TypeScript workflows; install bun or Node >= 22.6")
+
+
 class T3WorkflowDefinitionsTest(unittest.TestCase):
     def test_no_private_host_data_in_public_files(self) -> None:
-        files = [*sorted(WORKFLOWS_DIR.glob("*.ts")), DOCS_FILE, SCRIPT, TEST_SCRIPT, READY_FOR_AGENT_TESTS]
-        self.assertGreaterEqual(len(files), 7)
+        files = [*sorted(WORKFLOWS_DIR.glob("*.ts")), DOCS_FILE, SCRIPT, TEST_SCRIPT, READY_FOR_AGENT_TESTS, WAVE1_WORKFLOW_TESTS]
+        self.assertGreaterEqual(len(files), 9)
 
         forbidden_patterns = [
             (r"/" + "Users/[A-Za-z0-9._-]+", "hardcoded macOS user path"),
@@ -176,8 +193,7 @@ class T3WorkflowDefinitionsTest(unittest.TestCase):
                 )
 
     def test_workflows_register_and_handle_absent_config_and_tilde_env(self) -> None:
-        runner = shutil.which("bun") or shutil.which("node")
-        self.assertIsNotNone(runner, "bun or node must be installed to validate TS workflows")
+        runner_cmd = ts_runner_cmd()
 
         harness = r"""
 import path from "node:path";
@@ -198,6 +214,12 @@ globalThis.Schema = {
   NullOr: (inner) => ({ _kind: "NullOr", inner }),
   optional: (inner) => ({ _kind: "optional", inner }),
   Record: (k, v) => ({ _kind: "Record", k, v }),
+  Union: (members) => {
+    if (!Array.isArray(members)) {
+      throw new TypeError("Schema.Union requires an array of schemas");
+    }
+    return { _kind: "Union", members };
+  },
 };
 
 const makeEff = (tag, payload = {}) => {
@@ -218,13 +240,27 @@ const runGen = async (genFn) => {
   return stepRes.value;
 };
 
+let stepDepth = 0;
 const resolveEff = async (eff) => {
   if (!eff || typeof eff !== "object") return eff;
   if (eff._tag === "gen") return runGen(eff.f);
   if (eff._tag === "sync") return eff.f();
   if (eff._tag === "tryPromise") return eff.f();
   if (eff._tag === "skip") throw { _skipped: true, reason: eff.reason };
-  if (eff._tag === "step") return resolveEff(eff.eff);
+  if (eff._tag === "store") {
+    if (stepDepth <= 0) {
+      throw new Error(`T3.store.${eff.op} called outside a step()`);
+    }
+    return eff.f();
+  }
+  if (eff._tag === "step") {
+    stepDepth += 1;
+    try {
+      return await resolveEff(eff.eff);
+    } finally {
+      stepDepth -= 1;
+    }
+  }
   if (eff._tag === "noop") return undefined;
   return eff;
 };
@@ -283,12 +319,12 @@ globalThis.T3 = {
     entry: (key, schema) => ({
       key,
       schema,
-      get: makeEff("sync", { f: () => ({ _tag: "None" }) }),
-      set: () => makeEff("noop"),
-      delete: makeEff("noop"),
+      get: makeEff("store", { op: "get", f: () => ({ _tag: "None" }) }),
+      set: () => makeEff("store", { op: "set", f: () => undefined }),
+      delete: makeEff("store", { op: "delete", f: () => undefined }),
     }),
-    entries: () => makeEff("sync", { f: () => [] }),
-    transaction: (eff) => eff,
+    entries: () => makeEff("store", { op: "entries", f: () => [] }),
+    transaction: (eff) => makeEff("store", { op: "transaction", f: () => resolveEff(eff) }),
   },
   every: (interval) => ({ _trigger: "every", interval }),
   daily: (time, opts) => ({ _trigger: "daily", time, opts }),
@@ -322,10 +358,16 @@ helpers.bashArray = modules["silo-contract-sync"].parseBashArray(
   "SELECTED"
 );
 
-const byName = new Map(registered.map((r) => [r.name, r]));
+const byName = new Map();
+for (const entry of registered) {
+  const prev = byName.get(entry.name);
+  if (!prev || entry.version > prev.version) {
+    byName.set(entry.name, entry);
+  }
+}
 const results = {};
 
-for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner"]) {
+for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner", "morning-pr-ci-sweep-daily", "fleet-drift-issue-sweep-daily"]) {
   try {
     await byName.get(pollName).body({ scheduledAt: "2026-11-29T09:00:00Z" }, { id: "run-1" });
     results[pollName] = { skipped: false };
@@ -338,7 +380,7 @@ for (const pollName of ["dockhand-git-deploy-poll", "silo-contract-sync-daily", 
   }
 }
 
-for (const manualName of ["dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker"]) {
+for (const manualName of ["dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker", "morning-pr-ci-sweep", "fleet-drift-issue-sweep"]) {
   try {
     await byName.get(manualName).body({}, { id: "run-2" });
     results[manualName] = { threw: false };
@@ -378,7 +420,7 @@ console.log(
             env["DELETE_ROOT"] = str(delete_root)
 
             res = subprocess.run(
-                [runner, str(harness_path), *wf_files],
+                [*runner_cmd, str(harness_path), *wf_files],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -392,13 +434,18 @@ console.log(
             self.assertIn(("dockhand-git-deploy", 1), names)
             self.assertIn(("dockhand-git-deploy-poll", 1), names)
             self.assertIn(("silo-contract-sync", 4), names)
+            self.assertIn(("silo-contract-sync", 5), names)
             self.assertIn(("silo-contract-sync-daily", 4), names)
             self.assertIn(("ready-for-agent-worker", 2), names)
             self.assertIn(("ready-for-agent-scanner", 2), names)
+            self.assertIn(("morning-pr-ci-sweep", 1), names)
+            self.assertIn(("morning-pr-ci-sweep-daily", 1), names)
+            self.assertIn(("fleet-drift-issue-sweep", 1), names)
+            self.assertIn(("fleet-drift-issue-sweep-daily", 1), names)
 
             # Both polls skip cleanly when config is missing, and tilde in T3CODE_WORKFLOWS expanded
             expected_expanded = str(fake_home / "custom-t3-workflows" / ".config")
-            for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner"):
+            for poll_name in ("dockhand-git-deploy-poll", "silo-contract-sync-daily", "ready-for-agent-scanner", "morning-pr-ci-sweep-daily", "fleet-drift-issue-sweep-daily"):
                 self.assertTrue(payload["results"][poll_name]["skipped"], poll_name)
                 self.assertIn(expected_expanded, payload["results"][poll_name]["reason"])
 
@@ -420,14 +467,19 @@ console.log(
             self.assertTrue((delete_root / "bar" / "__pycache__" / "a.pyc").exists())
             self.assertFalse((delete_root / "bar" / "b.py").exists())
 
-            for manual_name in ("dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker"):
+            for manual_name in ("dockhand-git-deploy", "silo-contract-sync", "ready-for-agent-worker", "morning-pr-ci-sweep", "fleet-drift-issue-sweep"):
                 self.assertTrue(payload["results"][manual_name]["threw"], manual_name)
                 self.assertIn(expected_expanded, payload["results"][manual_name]["message"])
 
     def test_ready_for_agent_worker_unit_tests(self) -> None:
-        runner = shutil.which("bun") or shutil.which("node")
-        self.assertIsNotNone(runner, "bun or node must be installed to validate TS workflows")
-        res = subprocess.run([runner, str(READY_FOR_AGENT_TESTS)], capture_output=True, text=True, check=False)
+        runner_cmd = ts_runner_cmd()
+        res = subprocess.run([*runner_cmd, str(READY_FOR_AGENT_TESTS)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        self.assertNotIn("not ok", res.stdout + res.stderr)
+
+    def test_wave1_workflow_unit_tests(self) -> None:
+        runner_cmd = ts_runner_cmd()
+        res = subprocess.run([*runner_cmd, str(WAVE1_WORKFLOW_TESTS)], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertNotIn("not ok", res.stdout + res.stderr)
 
