@@ -342,12 +342,18 @@ class PullRequestHygieneTests(unittest.TestCase):
             "## What changed\n```md\n## ELI5\nUnclosed fence to EOF",
             "## What changed\n<!-- ## ELI5\nHidden inside comment\n-->",
             "## What changed\n\n## ELI5\n<!--\n# Heading inside comment\n-->",
+            "## What changed\n\n## ELI5\n<!-- Unclosed comment hides everything",
+            "## What changed\n\n##ELI5\nMissing space after hashes",
+            "## What changed\n\n####### ELI5\nToo many hashes",
+            "## What changed\n\n## ELI5\nFixes #42\n",
+            "## What changed\n\n## ELI5\n\nNext section\n------------\nBody text",
         ):
             with self.subTest(body=empty_body):
                 empty_res = self.run_step(head=self.base, BODY=empty_body)
                 self.assertNotEqual(empty_res.returncode, 0)
                 self.assertIn("Pull request body has no non-empty ELI5 section", empty_res.stderr)
         self.assertEqual(self.run_step(head=self.base, BODY="## What changed\nA thing.\n\n  ## ELI5\nIt works.").returncode, 0)
+        self.assertEqual(self.run_step(head=self.base, BODY="## ELI5\n\n## ELI5\nLater non-empty section.").returncode, 0)
         self.assertEqual(self.run_step(head=self.base, BODY="", AUTHOR="renovate[bot]", TITLE="Update x").returncode, 0)
 
     def test_rejects_forbidden_paths_added_or_modified_at_any_depth(self) -> None:

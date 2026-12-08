@@ -1041,10 +1041,14 @@ def plan_sync(ctx: HostContext, manifest: dict, source_catalog: dict) -> tuple[l
             env = {**os.environ, "HOME": str(home)}
             st = subprocess.run(["bash", str(al_script), "status", "--hooks-only"], capture_output=True, text=True, env=env, timeout=15)
             if st.returncode != 0:
+                settings_p = home / ".claude/settings.json"
+                has_settings = settings_p.is_file() and not settings_p.is_symlink()
                 actions.append(SyncAction(
                     kind="run_agent_locations",
                     target=".claude/settings.json",
                     detail="reconcile Claude Code hooks via agent-locations --hooks-only",
+                    destructive=has_settings,
+                    backup_paths=[".claude/settings.json"] if has_settings else [],
                     meta={"script": str(al_script)},
                 ))
 

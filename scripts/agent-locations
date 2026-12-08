@@ -49,9 +49,10 @@ case "${1:-}" in
       for pair in "${links[@]}"; do link_into "${pair%%=*}" "${pair#*=}"; done
     fi
     mkdir -p "$(dirname "$settings")"
-    python3 -I - "$settings" "$hook" "$wt" "$scratch/claude" "$session_hook" "$fleet_hook" "$closeout_hook" "$scrub_hook" <<'PY'
+    python3 -I - "$settings" "$hook" "$wt" "$scratch/claude" "$session_hook" "$fleet_hook" "$closeout_hook" "$scrub_hook" "$hooks_only" <<'PY'
 import json, os, shlex, stat, sys, tempfile
-path, hook, wt, tmp, session_hook, fleet_hook, closeout_hook, scrub_hook = sys.argv[1:]
+path, hook, wt, tmp, session_hook, fleet_hook, closeout_hook, scrub_hook, hooks_only_raw = sys.argv[1:]
+hooks_only = hooks_only_raw == "1"
 existed = os.path.exists(path)
 existing_mode = stat.S_IMODE(os.stat(path).st_mode) if existed else 0o600
 data = json.load(open(path)) if existed else {}
@@ -60,8 +61,12 @@ cmd = f"AGENT_WORKTREES_ROOT={shlex.quote(wt)} python3 {shlex.quote(hook)}"
 hooks = data.setdefault("hooks", {})
 for event, verb in (("WorktreeCreate", "create"), ("WorktreeRemove", "remove")):
     want = [{"hooks": [{"type": "command", "command": f"{cmd} {verb}"}]}]
-    if hooks.get(event) not in (None, want):
-        print(f"replacing existing {event} hook: {json.dumps(hooks[event])}", file=sys.stderr)
+    current = hooks.get(event)
+    if current not in (None, want):
+        if hooks_only and "claude-worktree.py" not in json.dumps(current):
+            print(f"preserving custom {event} hook in --hooks-only mode: {json.dumps(current)}", file=sys.stderr)
+            continue
+        print(f"replacing existing {event} hook: {json.dumps(current)}", file=sys.stderr)
     hooks[event] = want
 # SessionStart keeps the user's other entries; ours is added once.
 starts = hooks.setdefault("SessionStart", [])
@@ -77,15 +82,16 @@ for group in hooks.get("PreToolUse", []):
     if kept or not group.get("hooks"):
         pre.append({**group, "hooks": kept})
 hooks["PreToolUse"] = pre + [fleet]
-# PostToolUse keeps the user's other entries; ours replaces any older copy of itself.
+# PostToolUse and PostToolUseFailure keep the user's other entries; ours replaces any older copy of itself.
 scrub = {"matcher": "^Bash$",
          "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(scrub_hook)} ] || python3 {shlex.quote(scrub_hook)}"}]}
-post = []
-for group in hooks.get("PostToolUse", []):
-    kept = [h for h in group.get("hooks", []) if "claude-output-scrub.py" not in str(h.get("command", ""))]
-    if kept or not group.get("hooks"):
-        post.append({**group, "hooks": kept})
-hooks["PostToolUse"] = post + [scrub]
+for post_event in ("PostToolUse", "PostToolUseFailure"):
+    post = []
+    for group in hooks.get(post_event, []):
+        kept = [h for h in group.get("hooks", []) if "claude-output-scrub.py" not in str(h.get("command", ""))]
+        if kept or not group.get("hooks"):
+            post.append({**group, "hooks": kept})
+    hooks[post_event] = post + [scrub]
 # Stop keeps the user's other entries; ours replaces any older copy of itself.
 closeout = {"hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(closeout_hook)} ] || python3 {shlex.quote(closeout_hook)}"}]}
 stops = []
@@ -121,22 +127,31 @@ PY
         if [[ -L "$src" && "$(readlink "$src")" == "$dst" ]]; then echo "ok    $src -> $dst"; else echo "DRIFT $src is not a link to $dst"; ok=1; fi
       done
     fi
-    python3 -I - "$settings" "$scratch/claude" "$fleet_hook" "$closeout_hook" "$scrub_hook" "$HOME/.gitconfig" <<'PY' || ok=1
+    python3 -I - "$settings" "$scratch/claude" "$fleet_hook" "$closeout_hook" "$scrub_hook" "$HOME/.gitconfig" "$hooks_only" <<'PY' || ok=1
 import json, os, shlex, subprocess, sys
-path, tmp, fleet_hook, closeout_hook, scrub_hook, gitconfig = sys.argv[1:]
+path, tmp, fleet_hook, closeout_hook, scrub_hook, gitconfig, hooks_only_raw = sys.argv[1:]
+hooks_only = hooks_only_raw == "1"
 try:
     data = json.load(open(path))
 except (OSError, ValueError):
     data = {}
 good = data.get("env", {}).get("CLAUDE_CODE_TMPDIR") == tmp
-hooks = all("claude-worktree.py" in json.dumps(data.get("hooks", {}).get(e, [])) for e in ("WorktreeCreate", "WorktreeRemove"))
+def wt_ok(event: str) -> bool:
+    val = data.get("hooks", {}).get(event, [])
+    if "claude-worktree.py" in json.dumps(val):
+        return True
+    return hooks_only and isinstance(val, list) and len(val) > 0
+hooks = wt_ok("WorktreeCreate") and wt_ok("WorktreeRemove")
 hooks = hooks and "claude-session-env.sh" in json.dumps(data.get("hooks", {}).get("SessionStart", []))
 fleet = {"matcher": "^mcp__t3-code__(delegate_task|t3_thread_launch|tool_call)$",
          "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(fleet_hook)} ] || python3 {shlex.quote(fleet_hook)}"}]}
 fleet = fleet in data.get("hooks", {}).get("PreToolUse", [])
-scrub = {"matcher": "^Bash$",
-         "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(scrub_hook)} ] || python3 {shlex.quote(scrub_hook)}"}]}
-scrub = scrub in data.get("hooks", {}).get("PostToolUse", [])
+scrub_entry = {"matcher": "^Bash$",
+               "hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(scrub_hook)} ] || python3 {shlex.quote(scrub_hook)}"}]}
+scrub = (
+    scrub_entry in data.get("hooks", {}).get("PostToolUse", [])
+    and scrub_entry in data.get("hooks", {}).get("PostToolUseFailure", [])
+)
 closeout = {"hooks": [{"type": "command", "command": f"[ ! -f {shlex.quote(closeout_hook)} ] || python3 {shlex.quote(closeout_hook)}"}]}
 closeout = closeout in data.get("hooks", {}).get("Stop", [])
 git_msg = "n/a   ~/.gitconfig (not present)"

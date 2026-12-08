@@ -54,6 +54,9 @@ assert not re.search(fleet["matcher"], "mcp__t3-code__create_threads") and not r
 post = d["hooks"]["PostToolUse"]
 assert len(post) == 1 and post[0]["matcher"] == "^Bash$", d
 assert post[0]["hooks"][0]["command"].endswith("Enviroment/config/hooks/claude-output-scrub.py"), d
+post_fail = d["hooks"]["PostToolUseFailure"]
+assert len(post_fail) == 1 and post_fail[0]["matcher"] == "^Bash$", d
+assert post_fail[0]["hooks"][0]["command"].endswith("Enviroment/config/hooks/claude-output-scrub.py"), d
 stops = d["hooks"]["Stop"]
 assert len(stops) == 2 and stops[0] == {"hooks": []}, d
 assert stops[1]["hooks"][0]["command"].endswith("Enviroment/config/hooks/pr-closeout-guard.py"), d

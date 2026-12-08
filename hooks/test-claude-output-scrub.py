@@ -65,6 +65,20 @@ class ClaudeOutputScrubTest(unittest.TestCase):
                     self.assertNotIn(fake_key, updated[check_field])
                     self.assertIn("[REDACTED_", updated[check_field])
 
+    def test_post_tool_use_failure_redacts_secret_in_error(self) -> None:
+        fake_gh = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+        res = run_hook({
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "error": f"curl failed with token={fake_gh}",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PostToolUseFailure")
+        self.assertNotIn(fake_gh, hso["additionalContext"])
+        self.assertIn("[REDACTED_", hso["additionalContext"])
+
     def test_non_bash_tool_is_ignored(self) -> None:
         res = run_hook({
             "hook_event_name": "PostToolUse",

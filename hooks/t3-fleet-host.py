@@ -49,9 +49,11 @@ def resolve_call(tool_name: str, tool_input: object) -> tuple[str, dict] | None:
         return match.group(1), tool_input
     if tool_name == DEFERRED_TOOL:
         inner_name = tool_input.get("name")
-        if isinstance(inner_name, str) and inner_name in TARGET_TOOLS:
-            inner_args = tool_input.get("arguments")
-            return inner_name, inner_args if isinstance(inner_args, dict) else {}
+        if isinstance(inner_name, str):
+            inner_name = inner_name.strip()
+            if inner_name in TARGET_TOOLS:
+                inner_args = tool_input.get("arguments")
+                return inner_name, inner_args if isinstance(inner_args, dict) else {}
     return None
 
 

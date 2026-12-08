@@ -49,7 +49,19 @@ def _redact_response(response: object, scrub) -> tuple[object, bool, str, str]:
     raise ValueError("Unsupported Claude Code Bash tool_response shape")
 
 
-def _emit_replacement(updated_output: object, reason: str) -> None:
+def _emit_replacement(updated_output: object, reason: str, event_name: str = "PostToolUse") -> None:
+    if event_name == "PostToolUseFailure":
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUseFailure",
+                        "additionalContext": reason,
+                    }
+                }
+            )
+        )
+        return
     print(
         json.dumps(
             {
@@ -65,13 +77,30 @@ def _emit_replacement(updated_output: object, reason: str) -> None:
 
 
 def main() -> int:
+    event_name = "PostToolUse"
     try:
         scrub = _load_scrub_module()
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("Hook payload must be a JSON object")
+        raw_event = payload.get("hook_event_name")
+        if raw_event in ("PostToolUse", "PostToolUseFailure"):
+            event_name = raw_event
         tool_name = str(payload.get("tool_name", ""))
         if tool_name and tool_name != "Bash":
+            return 0
+        if event_name == "PostToolUseFailure":
+            raw_err = payload.get("error")
+            if not isinstance(raw_err, str):
+                return 0
+            clean_err, changed = scrub.redact(raw_err)
+            if changed:
+                limit = int(getattr(scrub, "PREVIEW_CHARACTERS", 6000))
+                reason = (
+                    "Failed Bash output contained secret-shaped text; treat raw error output as sensitive "
+                    "and use only the redacted preview below:\n" + clean_err[:limit]
+                )
+                _emit_replacement(clean_err, reason, event_name="PostToolUseFailure")
             return 0
         if "tool_response" not in payload:
             return 0
@@ -86,13 +115,14 @@ def main() -> int:
                 + f"\nRedacted stderr (first {limit} characters):\n"
                 + clean_stderr[:limit]
             )
-            _emit_replacement(updated, reason)
+            _emit_replacement(updated, reason, event_name="PostToolUse")
         return 0
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError, OSError, RecursionError):
         # Emit a Bash-shaped replacement so Claude Code hides the unparseable original tool output.
         _emit_replacement(
             {"stdout": "[REDACTED_OUTPUT]", "stderr": "", "interrupted": False},
             "Tool output withheld: output filter could not process the result.",
+            event_name=event_name,
         )
         return 0
 

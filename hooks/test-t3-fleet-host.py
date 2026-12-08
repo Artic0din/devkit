@@ -48,6 +48,7 @@ class T3FleetHostHookTest(unittest.TestCase):
 
     def test_deferred_tool_call_enforces_host_placement(self) -> None:
         self.assert_blocked(run(deferred_call("delegate_task", {"task": "x"})))
+        self.assert_blocked(run(deferred_call("  delegate_task  ", {"task": "x"})))
         self.assert_blocked(run(deferred_call("delegate_task", {"task": "x", "target": {"model": "m"}})))
         self.assert_blocked(run(deferred_call("delegate_task", None)))
         self.assert_allowed(run(deferred_call("delegate_task", {"task": "x", "target": {"environmentId": HOST}})))

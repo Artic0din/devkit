@@ -408,7 +408,19 @@ class FleetSyncSyntheticTests(unittest.TestCase):
         self.assertEqual(len(data["skills"]["macosOnly"]), 11)
         firecrawl_active = sorted(s for s in data["skills"]["crossOs"] if s.startswith("firecrawl"))
         self.assertEqual(firecrawl_active, ["firecrawl", "firecrawl-crawl", "firecrawl-scrape", "firecrawl-search"])
-        self.assertIn("firecrawl-fantasy-sports", data["skills"]["removed"])
+        expected_pruned_firecrawl = {
+            "firecrawl-agent", "firecrawl-alexandria", "firecrawl-business-contacts",
+            "firecrawl-company-directories", "firecrawl-competitive-intel", "firecrawl-dashboard-reporting",
+            "firecrawl-deep-research", "firecrawl-demo-walkthrough", "firecrawl-developer-index",
+            "firecrawl-download", "firecrawl-fantasy-sports", "firecrawl-interact",
+            "firecrawl-job-postings", "firecrawl-knowledge-base", "firecrawl-knowledge-ingest",
+            "firecrawl-lead-gen", "firecrawl-lead-research", "firecrawl-map",
+            "firecrawl-market-research", "firecrawl-monitor", "firecrawl-parse",
+            "firecrawl-qa", "firecrawl-research-index", "firecrawl-research-papers",
+            "firecrawl-seo-audit", "firecrawl-shop", "firecrawl-website-design-clone",
+            "firecrawl-workflows",
+        }
+        self.assertTrue(expected_pruned_firecrawl.issubset(set(data["skills"]["removed"])))
         all_names = set(data["skills"]["crossOs"]) | set(data["skills"]["macosOnly"]) | set(data["skills"]["removed"])
         self.assertNotIn("deploy-molt-nas", all_names)
         self.assertNotIn("s95c-tv", all_names)
