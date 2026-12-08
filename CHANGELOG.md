@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.30.0] - 2026-12-08
+
+### Features
+
+- **Guardrails**: Add Claude Bash scrub hook, deferred host guard, baseline secret scan, and manifest pruning ([#168](https://github.com/Artic0din/devkit/pull/168), [`dc314b57`](https://github.com/Artic0din/devkit/commit/dc314b57))
+
 ## [0.29.0] - 2026-12-08
 
 ### Features
