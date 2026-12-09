@@ -41,6 +41,9 @@ Known limits:
   sync replaced is reverted, not spread, until T3 on that Mac saves a fresh copy; setting a key
   back to one of those values before then is reverted too. Restart T3 on a Mac to see synced
   desktop settings.
+- An offline peer is skipped and logged; the process still exits 0. A missing local ssh binary,
+  a local helper timeout, bad settings data, or a failed write still exits 1 so LaunchAgent/systemd
+  can flag a real problem.
 """
 
 from __future__ import annotations
@@ -829,6 +832,37 @@ def sync(local: str, peers: list[str], apply: bool) -> int:
         return sync_locked(local, peers, apply)
 
 
+TRANSPORT_ERROR_MARKERS = (
+    "ssh:",
+    "timed out",
+    "no route to host",
+    "connection refused",
+    "network is unreachable",
+    "could not resolve hostname",
+    "name or service not known",
+    "host is down",
+    "connection reset",
+    "broken pipe",
+    "connection closed by remote host",
+    "connection closed by",
+)
+
+
+def is_transport_error(error: BaseException, *, remote: bool) -> bool:
+    """True for offline/unreachable peers after SSH was invoked.
+
+    Soft only for remote peers: SSH stderr markers, or a remote call that timed
+    out. Local helper timeouts and local launch failures (missing `ssh`) stay
+    hard. ConnectionError subclasses OSError, so never soft-exit on a bare OSError.
+    """
+    if isinstance(error, subprocess.TimeoutExpired):
+        return remote
+    if isinstance(error, OSError) and not isinstance(error, ConnectionError):
+        return False
+    msg = str(error).lower()
+    return remote and any(marker in msg for marker in TRANSPORT_ERROR_MARKERS)
+
+
 def sync_locked(local: str, peers: list[str], apply: bool) -> int:
     lines: list[str] = []
     failures = 0
@@ -839,7 +873,10 @@ def sync_locked(local: str, peers: list[str], apply: bool) -> int:
             raw = call(name, name == local, "read_host()")
             hosts.append(parse_host(name, raw, before, time.time()))
         except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
-            failures += 1
+            # Offline peers are expected (a sleeping Mac). Log and sync the rest; only hard
+            # errors (bad data, failed writes) make the timer/LaunchAgent exit non-zero.
+            if not is_transport_error(error, remote=(name != local)):
+                failures += 1
             lines.append(f"{name}\tunreachable or failed: {error}")
     changes, states, waiting = reconcile(hosts)
     lines += [f"{file}: waiting for an established Mac" for file in FILES if file in waiting]
@@ -864,8 +901,11 @@ def sync_locked(local: str, peers: list[str], apply: bool) -> int:
         try:
             result = call(host.name, host.name == local, f"write_host(json.loads({json.dumps(payload)!r}))")
         except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError) as error:
-            failures += 1
-            lines.append(f"{host.name}\twrite failed: {error}")
+            if is_transport_error(error, remote=(host.name != local)):
+                lines.append(f"{host.name}\tunreachable or failed: {error}")
+            else:
+                failures += 1
+                lines.append(f"{host.name}\twrite failed: {error}")
             continue
         lines += [line for file in result["written"] for line in report.get(file, [])]
         lines += [f"{host.name}\t{file}\tskipped: changed during sync, next run retries" for file in result["skipped"]]

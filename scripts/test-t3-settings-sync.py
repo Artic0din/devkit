@@ -645,12 +645,12 @@ class ConvergenceTest(FleetTestCase):
         self.seed_in_sync()
         self.fleet.down = {"max"}
         self.fleet.edit("ace", "client-settings.json", T0 + 100, fontSizeCode=14)
-        self.assertEqual(self.fleet.sync()[0], 1)  # ace and rex reach v2; 13 is stale on rex
+        self.assertEqual(self.fleet.sync()[0], 0)  # ace and rex reach v2; 13 is stale on rex
         self.fleet.down = {"max", "ace"}
         self.fleet.put("rex", "client-settings.json", {"fontSizeCode": 13}, time.time() + 1)  # T3 on rex saves its old copy
         before = self.fleet.state("rex")
         self.fleet.write_calls.clear()
-        self.assertEqual(self.fleet.sync(local="rex")[0], 1)
+        self.assertEqual(self.fleet.sync(local="rex")[0], 0)
         self.assertEqual(self.fleet.write_calls, [])
         self.assertEqual(self.fleet.state("rex"), before)
         self.assertEqual(self.fleet.get("rex", "client-settings.json"), {"fontSizeCode": 13})
@@ -669,7 +669,7 @@ class ConvergenceTest(FleetTestCase):
         shutil.rmtree(self.fleet.home("max") / ".t3")
         self.fleet.put("max", "client-settings.json", {"fontSizeCode": 12}, time.time())
         rex_state = self.fleet.state("rex")["client-settings.json"]
-        self.assertEqual(self.fleet.sync()[0], 1)
+        self.assertEqual(self.fleet.sync()[0], 0)
         self.assertEqual(self.fleet.state("rex")["client-settings.json"], rex_state)
         self.assertEqual(self.fleet.get("max", "client-settings.json"), {"fontSizeCode": 12})
         self.assertEqual(self.fleet.get("rex", "client-settings.json"), {"fontSizeCode": 13})
@@ -720,7 +720,7 @@ class ClockTest(FleetTestCase):
                         self.fleet.down.add("ace")
                         self.fleet.edit("ace", "settings.json", now + ace_edit, chatWidth=1100)
                         self.fleet.edit("max", "settings.json", now - 20, chatWidth=1000)
-                        self.assertEqual(self.fleet.sync(local="rex")[0], 1)
+                        self.assertEqual(self.fleet.sync(local="rex")[0], 0)
                         self.fleet.down.clear()
                         self.assertEqual(self.fleet.sync(local=second)[0], 0)
                         for host in sync.FLEET:
@@ -740,7 +740,7 @@ class ClockTest(FleetTestCase):
                         self.fleet.edit(host, "settings.json", now - ago, chatWidth=width)
                         if run:
                             self.fleet.down = {"max", "rex"} if host == "ace" else {"ace"}
-                            self.assertEqual(self.fleet.sync(local=host)[0], 1)
+                            self.assertEqual(self.fleet.sync(local=host)[0], 0)
 
                     if ace_last:
                         save("max", 1150, 50)
@@ -764,14 +764,14 @@ class ClockTest(FleetTestCase):
         def alone(host, width, ago):
             self.fleet.edit(host, "settings.json", now - ago, chatWidth=width)
             self.fleet.down = set(sync.FLEET) - {host}
-            self.assertEqual(self.fleet.sync(local=host)[0], 1)
+            self.assertEqual(self.fleet.sync(local=host)[0], 0)
 
         alone("max", 1100, 50)
         alone("ace", 1200, 40)
         alone("rex", 1150, 35)
         alone("rex", 1100, 30)
         self.fleet.down = {"ace"}
-        self.assertEqual(self.fleet.sync()[0], 1)
+        self.assertEqual(self.fleet.sync()[0], 0)
         self.fleet.down.clear()
         self.assertEqual(self.fleet.sync()[0], 0)
         for host in sync.FLEET:
@@ -797,7 +797,7 @@ class ClockTest(FleetTestCase):
         def max_writes_without_ace(at):
             self.fleet.down = {"ace"}
             self.fleet.put("max", "models.md", "# max\n", at)
-            self.assertEqual(self.fleet.sync(local="max")[0], 1)
+            self.assertEqual(self.fleet.sync(local="max")[0], 0)
 
         for ace_deletes_first in (True, False):
             with self.subTest(ace_deletes_first=ace_deletes_first):
@@ -809,7 +809,7 @@ class ClockTest(FleetTestCase):
                     max_writes_without_ace(T0 + 100)
                 self.fleet.path("ace", "models.md").unlink()
                 self.fleet.down = {"max", "rex"}
-                self.assertEqual(self.fleet.sync(local="ace")[0], 1)  # ace's own LaunchAgent, alone
+                self.assertEqual(self.fleet.sync(local="ace")[0], 0)  # ace's own LaunchAgent, alone
                 recorded = self.fleet.state("ace")["models.md"][sync.WHOLE]
                 self.assertEqual((recorded["hash"], recorded["v"]), (sync.digest(sync.MISSING), 2))
                 if ace_deletes_first:
@@ -827,7 +827,7 @@ class JoiningTest(FleetTestCase):
         self.fleet.put("ace", "settings.json", {"chatWidth": 700}, time.time())
         self.fleet.down |= {"max", "rex"}
         rc, out = self.fleet.sync(local="ace")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         self.assertEqual(self.fleet.write_calls, [])
         self.assertIn("settings.json: waiting for an established Mac", out)
         self.fleet.down.clear()
@@ -852,7 +852,7 @@ class JoiningTest(FleetTestCase):
         self.fleet.put("ace", "settings.json", {"chatWidth": 1100}, T0 + 200)
         self.fleet.down.add("max")
         rc, out = self.fleet.sync()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         self.assertEqual(self.fleet.write_calls, [])
         for file in sync.FILES:
             self.assertIn(f"{file}: waiting for an established Mac", out)
@@ -875,18 +875,67 @@ class JoiningTest(FleetTestCase):
 
 
 class FailureTest(FleetTestCase):
-    def test_an_unreachable_mac_is_skipped_and_the_run_fails_while_the_others_converge(self):
+    def test_an_unreachable_mac_is_skipped_while_the_others_converge(self):
         self.seed_in_sync()
         self.fleet.down.add("ace")
         self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
         rc, out = self.fleet.sync()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         self.assertIn("ace\tunreachable or failed: ssh: connect to host ace: Operation timed out", out)
         self.assertEqual(self.fleet.get("rex", "settings.json"), {"chatWidth": 1200})
         self.assertEqual(self.fleet.get("ace", "settings.json"), {"chatWidth": 900})
         self.fleet.down.clear()
         rc, out = self.fleet.sync()
         self.assertEqual((rc, changes(out)), (0, ["ace\tsettings.json\tchatWidth\tfrom max"]))
+
+    def test_a_missing_ssh_binary_is_a_hard_failure(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        real_run = self.fleet.run_on
+
+        def run_on(host, src, local):
+            if host == "ace" and not local:
+                raise FileNotFoundError(2, "No such file or directory", "ssh")
+            return real_run(host, src, local)
+
+        self.fleet.run_on = run_on  # type: ignore[method-assign]
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 1)
+        self.assertIn("ace\tunreachable or failed:", out)
+        self.assertIn("ssh", out)
+
+    def test_a_local_helper_timeout_is_a_hard_failure(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        real_run = self.fleet.run_on
+
+        def run_on(host, src, local):
+            if host == "rex" and local:
+                raise subprocess.TimeoutExpired(cmd=["python3"], timeout=120)
+            return real_run(host, src, local)
+
+        self.fleet.run_on = run_on  # type: ignore[method-assign]
+        rc, out = self.fleet.sync(local="rex")
+        self.assertEqual(rc, 1)
+        self.assertIn("rex\tunreachable or failed:", out)
+
+    def test_ssh_disconnect_markers_are_soft_failures(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        real_run = self.fleet.run_on
+
+        def run_on(host, src, local):
+            if host == "ace" and not local:
+                return subprocess.CompletedProcess(
+                    [host], 255, "", "ssh: Connection closed by remote host"
+                )
+            return real_run(host, src, local)
+
+        self.fleet.run_on = run_on  # type: ignore[method-assign]
+        rc, out = self.fleet.sync()
+        self.assertEqual(rc, 0)
+        self.assertIn("ace\tunreachable or failed: ssh: Connection closed by remote host", out)
+        self.assertEqual(self.fleet.get("rex", "settings.json"), {"chatWidth": 1200})
 
     def test_a_file_changed_during_the_run_is_skipped_then_converges_next_run(self):
         self.seed_in_sync()
@@ -1272,7 +1321,7 @@ class LinuxFleetTest(FleetTestCase):
         self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
         self.fleet.edit("max", "client-settings.json", T0 + 100, fontSizeCode=16)
         rc, out = self.fleet.sync(local="max")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         for host in macs:
             self.assertEqual(self.fleet.get(host, "settings.json"), {"chatWidth": 1200})
             self.assertEqual(self.fleet.get(host, "client-settings.json"), {"fontSizeCode": 16})
