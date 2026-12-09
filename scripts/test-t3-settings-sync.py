@@ -904,6 +904,21 @@ class FailureTest(FleetTestCase):
         self.assertIn("ace\tunreachable or failed:", out)
         self.assertIn("ssh", out)
 
+    def test_a_local_helper_timeout_is_a_hard_failure(self):
+        self.seed_in_sync()
+        self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)
+        real_run = self.fleet.run_on
+
+        def run_on(host, src, local):
+            if host == "rex" and local:
+                raise subprocess.TimeoutExpired(cmd=["python3"], timeout=120)
+            return real_run(host, src, local)
+
+        self.fleet.run_on = run_on  # type: ignore[method-assign]
+        rc, out = self.fleet.sync(local="rex")
+        self.assertEqual(rc, 1)
+        self.assertIn("rex\tunreachable or failed:", out)
+
     def test_ssh_disconnect_markers_are_soft_failures(self):
         self.seed_in_sync()
         self.fleet.edit("max", "settings.json", T0 + 100, chatWidth=1200)

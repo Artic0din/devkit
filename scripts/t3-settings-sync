@@ -42,7 +42,8 @@ Known limits:
   back to one of those values before then is reverted too. Restart T3 on a Mac to see synced
   desktop settings.
 - An offline peer is skipped and logged; the process still exits 0. A missing local ssh binary,
-  bad settings data, or a failed write still exits 1 so LaunchAgent/systemd can flag a real problem.
+  a local helper timeout, bad settings data, or a failed write still exits 1 so LaunchAgent/systemd
+  can flag a real problem.
 """
 
 from __future__ import annotations
@@ -847,20 +848,19 @@ TRANSPORT_ERROR_MARKERS = (
 )
 
 
-def is_transport_error(error: BaseException) -> bool:
+def is_transport_error(error: BaseException, *, remote: bool) -> bool:
     """True for offline/unreachable peers after SSH was invoked.
 
-    Soft only when the peer is gone (SSH stderr markers or the remote call timed
-    out). Local launch failures such as a missing `ssh` binary stay hard:
-    FileNotFoundError and PermissionError are OSErrors, and ConnectionError
-    subclasses OSError, so never soft-exit on a bare OSError.
+    Soft only for remote peers: SSH stderr markers, or a remote call that timed
+    out. Local helper timeouts and local launch failures (missing `ssh`) stay
+    hard. ConnectionError subclasses OSError, so never soft-exit on a bare OSError.
     """
     if isinstance(error, subprocess.TimeoutExpired):
-        return True
+        return remote
     if isinstance(error, OSError) and not isinstance(error, ConnectionError):
         return False
     msg = str(error).lower()
-    return any(marker in msg for marker in TRANSPORT_ERROR_MARKERS)
+    return remote and any(marker in msg for marker in TRANSPORT_ERROR_MARKERS)
 
 
 def sync_locked(local: str, peers: list[str], apply: bool) -> int:
@@ -875,7 +875,7 @@ def sync_locked(local: str, peers: list[str], apply: bool) -> int:
         except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
             # Offline peers are expected (a sleeping Mac). Log and sync the rest; only hard
             # errors (bad data, failed writes) make the timer/LaunchAgent exit non-zero.
-            if not is_transport_error(error):
+            if not is_transport_error(error, remote=(name != local)):
                 failures += 1
             lines.append(f"{name}\tunreachable or failed: {error}")
     changes, states, waiting = reconcile(hosts)
@@ -901,7 +901,7 @@ def sync_locked(local: str, peers: list[str], apply: bool) -> int:
         try:
             result = call(host.name, host.name == local, f"write_host(json.loads({json.dumps(payload)!r}))")
         except (ConnectionError, OSError, subprocess.TimeoutExpired, ValueError) as error:
-            if is_transport_error(error):
+            if is_transport_error(error, remote=(host.name != local)):
                 lines.append(f"{host.name}\tunreachable or failed: {error}")
             else:
                 failures += 1
