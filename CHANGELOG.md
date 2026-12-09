@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file.
 
 <!-- changelog:releases -->
 
+## [0.30.2] - 2026-12-09
+
+### Fixes
+
+- **T3 Settings Sync**: Soft-exit when fleet peers are offline ([#175](https://github.com/Artic0din/devkit/pull/175), [`4e7954d8`](https://github.com/Artic0din/devkit/commit/4e7954d8))
+
+### Documentation
+
+- **Agents**: Update AGENTS.MD for cross-OS paths and T3 fleet names ([#173](https://github.com/Artic0din/devkit/pull/173), [`5e1dbdb4`](https://github.com/Artic0din/devkit/commit/5e1dbdb4))
+
 ## [0.30.1] - 2026-12-08
 
 ### Fixes
